@@ -1,8 +1,10 @@
 # Open design questions
 
-Building and reviewing phase 1 turned up decisions the plan leaves open. Each one is Alan's to make. The code does something simple for each so that it runs, and that placeholder is named here so it is not mistaken for a decision. The options and trade-offs are listed without a recommendation, as the plan's design loop asks.
+Building and reviewing turned up decisions the plan leaves open. This file is the record of each: why it comes up, the options and what they cost, and what the code does.
 
-Questions 10 and 11 are written differently. On 28 December 2026 Alan asked for the design the evidence best supports, and not one that waits for his decision. So each of them says which option the code takes and what the evidence is. They are still his to overrule.
+Questions 1 to 9 are from phase 1. They list options without a recommendation, and the code does something simple for each, named there as a placeholder so that it is not mistaken for a decision.
+
+On 28 December 2026 Alan asked for the design the evidence best supports, and not one that waits for his decision. So from question 10 on, each question says which option the code takes and what the evidence is, with the alternatives beside it. Any of them is still his to overrule, and a choice that cannot be undone or that spends money goes to him first.
 
 ## 1. What is the waiting line made of in Redis?
 
