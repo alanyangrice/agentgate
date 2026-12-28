@@ -322,45 +322,71 @@ type cluster struct {
 	fakes    []*fakeserver.Server
 	admitter admission.Admitter
 	dead     *deadLetters
+	behavior fakeserver.Behavior
+	running  []*httptest.Server
+}
+
+// setup says what cluster a test runs on.
+type setup struct {
+	servers  int                 // model servers listed in the gateway's config
+	slots    int                 // requests each one runs at once; 0 means serverSlots
+	behavior fakeserver.Behavior // how they behave
+	policy   admission.Policy    // the waiting line's numbers; the zero value means the usual ones
+	upstream *http.Client        // between the gateway and the model servers; nil means a plain one
 }
 
 // start runs n fake model servers and a gateway in front of them.
 func start(t *testing.T, n int, b fakeserver.Behavior) *cluster {
 	t.Helper()
-	return startWith(t, n, b, &http.Client{})
+	return startCluster(t, setup{servers: n, behavior: b})
 }
 
 // startWith is start with a chosen HTTP client between the gateway and the
 // model servers.
 func startWith(t *testing.T, n int, b fakeserver.Behavior, upstream *http.Client) *cluster {
 	t.Helper()
-	c := &cluster{dead: &deadLetters{}}
+	return startCluster(t, setup{servers: n, behavior: b, upstream: upstream})
+}
+
+func startCluster(t *testing.T, s setup) *cluster {
+	t.Helper()
+	if s.slots == 0 {
+		s.slots = serverSlots
+	}
+	if s.policy == (admission.Policy{}) {
+		s.policy = admission.Policy{ReplyReserveTokens: 100, Headroom: 0.1}
+	}
+	if s.upstream == nil {
+		s.upstream = &http.Client{}
+	}
+	c := &cluster{dead: &deadLetters{}, behavior: s.behavior}
 	var servers []core.Server
-	var running []*httptest.Server
 	t.Cleanup(func() {
 		// Cut every connection before waiting for any server to stop, so
 		// a failing test reports its failure and does not hang on a
 		// request that is stuck between the gateway and a model server.
-		for _, ts := range running {
+		for _, ts := range c.running {
 			ts.CloseClientConnections()
 		}
-		for _, ts := range running {
+		for _, ts := range c.running {
 			ts.Close()
 		}
 	})
-	for i := range n {
-		fake := fakeserver.New(fakeserver.Config{Model: model, Behavior: b})
-		ts := httptest.NewServer(fake.Handler())
-		running = append(running, ts)
+	for i := range s.servers {
+		fake, url := c.fake()
 		c.fakes = append(c.fakes, fake)
-		servers = append(servers, core.Server{ID: fmt.Sprintf("fake-%d", i+1), URL: ts.URL, Slots: serverSlots, CacheTokens: serverCacheTokens})
+		servers = append(servers, core.Server{ID: fmt.Sprintf("fake-%d", i+1), URL: url, Slots: s.slots, CacheTokens: serverCacheTokens})
 	}
 	keys, err := auth.NewKeyring(map[string]core.Source{laptopKey: {Name: "laptop", Priority: core.Interactive}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	reg := prometheus.NewRegistry()
-	c.admitter = admission.NewMemory(registry.Static(servers), admission.Policy{ReplyReserveTokens: 100, Headroom: 0.1})
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+	// The servers above are on the list for good, as servers in the config
+	// file are. A test adds others with join.
+	live := registry.NewLive(servers, dropAfter, quiet)
+	c.admitter = admission.NewMemory(live, s.policy)
 	c.gateway = httptest.NewUnstartedServer(gateway.New(gateway.Deps{
 		Keys:         keys,
 		Admitter:     c.admitter,
@@ -368,15 +394,24 @@ func startWith(t *testing.T, n int, b fakeserver.Behavior, upstream *http.Client
 		Estimator:    tokens.Rough{},
 		Metrics:      metrics.New(reg),
 		Gatherer:     reg,
+		Heartbeats:   live.Handler(serverKey),
 		Models:       []string{model},
 		MaxBodyBytes: 1 << 20,
-		Upstream:     upstream,
-		Log:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Upstream:     s.upstream,
+		Log:          quiet,
 	}))
 	c.gateway.Config.ErrorLog = log.New(io.Discard, "", 0)
 	c.gateway.Start()
-	running = append(running, c.gateway)
+	c.running = append(c.running, c.gateway)
 	return c
+}
+
+// fake runs one more fake model server and returns it with its address.
+func (c *cluster) fake() (*fakeserver.Server, string) {
+	fake := fakeserver.New(fakeserver.Config{Model: model, Behavior: c.behavior})
+	ts := httptest.NewServer(fake.Handler())
+	c.running = append(c.running, ts)
+	return fake, ts.URL
 }
 
 // chat sends one chat request through the gateway.

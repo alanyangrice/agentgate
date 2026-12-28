@@ -52,6 +52,19 @@ func TestParseWithoutRedis(t *testing.T) {
 	}
 }
 
+func TestParseServersThatRegisterThemselves(t *testing.T) {
+	// No server is listed: they are all expected to register.
+	text := strings.Replace(valid, `servers:
+  - {id: s1, url: "http://localhost:9001", slots: 4, cache_tokens: 100000}`, `registration: {key_env: SERVER_KEY, drop_after: 2s}`, 1)
+	cfg, err := Parse([]byte(text), env(map[string]string{"SWARM_KEY": "k-swarm", "SERVER_KEY": "k-servers"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Servers) != 0 || cfg.ServerKey != "k-servers" || cfg.DropAfter != 2*time.Second {
+		t.Errorf("servers %+v, server key %q, drop after %v; want none, k-servers, 2s", cfg.Servers, cfg.ServerKey, cfg.DropAfter)
+	}
+}
+
 func env(vars map[string]string) func(string) string {
 	return func(k string) string { return vars[k] }
 }
@@ -96,6 +109,10 @@ func TestParseRejects(t *testing.T) {
 		{"a misspelled setting", "listen:", "lisen:", swarmKey, "lisen"},
 		{"more tries than makes sense", "max_attempts: 5", "max_attempts: 50", swarmKey, "max_attempts"},
 		{"a time without a unit", "idle_timeout: 90s", "idle_timeout: 90", swarmKey, "time.Duration"},
+		{"no server and no way to register one", `servers:
+  - {id: s1, url: "http://localhost:9001", slots: 4, cache_tokens: 100000}`, "", swarmKey, "registration.key"},
+		{"a server key that is also a source's key", "models:", "registration: {key: k-laptop}\nmodels:", swarmKey, "already used by a source"},
+		{"a server key_env that is not set", "models:", "registration: {key_env: SERVER_KEY}\nmodels:", swarmKey, "SERVER_KEY"},
 		{"a negative number of kept slots", "headroom: 0.1", "headroom: 0.1, interactive_slots: -1", swarmKey, "interactive_slots"},
 	}
 	for _, tt := range tests {

@@ -3,13 +3,16 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"log/slog"
 	"net/http"
 	"os"
 	"time"
 
+	"github.com/alanyangrice/agentgate/internal/core"
 	"github.com/alanyangrice/agentgate/internal/fakeserver"
+	"github.com/alanyangrice/agentgate/internal/registry"
 )
 
 func main() {
@@ -21,12 +24,29 @@ func main() {
 	flag.Float64Var(&cfg.Behavior.PromptTokensPerSecond, "prompt-tokens-per-second", 0, "prompt reading speed; 0 for instant")
 	flag.IntVar(&cfg.Behavior.ReplyTokens, "reply-tokens", 64, "reply length when the request sets no cap")
 	flag.IntVar(&cfg.CacheTokens, "cache-tokens", 0, "tokens the running requests may hold in memory together; 0 for no limit")
+	// With -register the server adds itself to a gateway's list and keeps
+	// itself there with heartbeats, in place of being listed in the
+	// gateway's config file.
+	gateway := flag.String("register", "", "gateway address to register with, such as http://localhost:8080; empty for none")
+	key := flag.String("server-key", "", "the gateway's registration key")
+	self := core.Server{}
+	flag.StringVar(&self.ID, "id", "", "name to register under, such as fake-1")
+	flag.StringVar(&self.URL, "url", "", "address the gateway reaches this server at, such as http://localhost:9001")
+	flag.IntVar(&self.Slots, "slots", 2, "how many requests at once to tell the gateway this server runs")
+	interval := flag.Duration("heartbeat", time.Second, "time between heartbeats to the gateway")
 	flag.Parse()
 
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	fake := fakeserver.New(cfg)
+	if *gateway != "" {
+		// The size it reports is its real memory limit, so -cache-tokens
+		// must be set for a server that registers.
+		self.CacheTokens = cfg.CacheTokens
+		go registry.Announce(context.Background(), *gateway, *key, self, fake.Ready, *interval, log)
+	}
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           fakeserver.New(cfg).Handler(),
+		Handler:           fake.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	log.Info("fake model server listening", "addr", *addr, "model", cfg.Model)

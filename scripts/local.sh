@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # Runs the real gateway and two real fake model servers on this machine.
+# In "run" and "verify" the model servers register themselves with the
+# gateway. In "load" they are listed in the gateway's config file, so both
+# ways onto the list are run for real.
 #
 #   scripts/local.sh run      start them and leave them running until Ctrl-C
 #   scripts/local.sh verify   start them, check the request path from outside
@@ -30,30 +33,51 @@ cleanup() {
 trap cleanup EXIT
 
 go build -o "$work/" ./cmd/...
-sed -e "s/:8080/:$gw/" -e "s/:9001/:$f1/" -e "s/:9002/:$f2/" config.example.yaml > "$work/config.yaml"
+url="http://127.0.0.1:$gw"
+sed -e "s/:8080/:$gw/" config.example.yaml > "$work/config.yaml"
 if [ "$mode" = verify ] && [ -n "${REDIS_URL:-}" ]; then
   # Given a Redis, verify runs every check through the Redis-backed waiting
   # line. The short lease keeps "wait for a crashed gateway's slots" quick.
   printf 'redis:\n  url: "%s"\n  lease_ttl_seconds: 2\n' "$REDIS_URL" >> "$work/config.yaml"
 fi
 
-fake=(-reply-tokens 20 -tokens-per-second 100)
+# Each model server tells the gateway its own address and size: 2 requests
+# at once and 200,000 tokens of memory.
+fake=(-reply-tokens 20 -tokens-per-second 100 -cache-tokens 200000 -slots 2 -register "$url" -server-key dev-server-key)
+if [ "$mode" = verify ]; then
+  # Quick heartbeats and a short limit, so that waiting for a killed server
+  # to be dropped does not slow the checks down.
+  sed -i "s/drop_after: 3s/drop_after: 2s/" "$work/config.yaml"
+  fake+=(-heartbeat 200ms)
+fi
 if [ "$mode" = load ]; then
   # Many slots and little memory, so that tokens and not slots decide how
   # many requests run at once. The gateway is told each server holds 8,000
   # tokens, and by default the fake servers really do. Set
-  # FAKE_CACHE_TOKENS lower to see what an overfilled server does.
-  sed -i -e "s/slots: 2/slots: 8/" -e "s/cache_tokens: 200000/cache_tokens: 8000/" "$work/config.yaml"
+  # FAKE_CACHE_TOKENS lower to see what an overfilled server does. That is
+  # why these servers are listed in the config and do not register: a
+  # server that registers reports its true size.
+  cat >> "$work/config.yaml" <<EOF
+servers:
+  - {id: fake-1, url: "http://127.0.0.1:$f1", slots: 8, cache_tokens: 8000}
+  - {id: fake-2, url: "http://127.0.0.1:$f2", slots: 8, cache_tokens: 8000}
+EOF
   fake=(-reply-tokens 64 -tokens-per-second 200 -prompt-tokens-per-second 20000 -cache-tokens "${FAKE_CACHE_TOKENS:-8000}")
 fi
-"$work/fakeserver" -addr "127.0.0.1:$f1" "${fake[@]}" 2> "$work/fake-1.log" & pids+=($!); fake1=$!
-"$work/fakeserver" -addr "127.0.0.1:$f2" "${fake[@]}" 2> "$work/fake-2.log" & pids+=($!); fake2=$!
+start_fake() { # start_fake <number> <port>: runs one model server and sets $fake_pid
+  "$work/fakeserver" -addr "127.0.0.1:$2" -id "fake-$1" -url "http://127.0.0.1:$2" "${fake[@]}" 2>> "$work/fake-$1.log" &
+  fake_pid=$!; pids+=("$fake_pid")
+}
+start_fake 1 "$f1"; fake1=$fake_pid
+start_fake 2 "$f2"; fake2=$fake_pid
 "$work/gateway" -config "$work/config.yaml" 2> "$work/gateway.log" & pids+=($!)
 
-url="http://127.0.0.1:$gw"
 key="dev-laptop-key"
+snapshot() { curl -s "$url/debug/admission" -H "Authorization: Bearer $key"; }
+listed() { local snap; snap="$(snapshot)"; grep -q "\"id\":\"$1\"" <<<"$snap"; }
 for _ in $(seq 100); do
-  curl -sf "$url/healthz" >/dev/null && curl -sf "http://127.0.0.1:$f1/health" && curl -sf "http://127.0.0.1:$f2/health" && break
+  curl -sf "$url/healthz" >/dev/null && curl -sf "http://127.0.0.1:$f1/health" && curl -sf "http://127.0.0.1:$f2/health" \
+    && listed fake-1 && listed fake-2 && break
   sleep 0.1
 done
 
@@ -67,6 +91,9 @@ Gateway on $url, fake model servers on ports $f1 and $f2. Try:
 
   curl -s $url/debug/admission -H "Authorization: Bearer $key"
   curl -s $url/metrics | grep ^gateway_
+
+The model servers registered themselves. Stop one (its process is
+"fakeserver -addr 127.0.0.1:$f1") and it leaves the list above within 3 s.
 
 Ctrl-C stops everything.
 EOF
@@ -84,7 +111,6 @@ chat() { # chat <curl options...> -- sends a streamed chat request
   curl -sN "$url/v1/chat/completions" -H "Authorization: Bearer $key" \
     -d '{"model":"fake-model","stream":true,"messages":[{"role":"user","content":"hello"}]}' "$@"
 }
-snapshot() { curl -s "$url/debug/admission" -H "Authorization: Bearer $key"; }
 wait_until() { # wait_until <description> <command...>
   local what="$1"; shift
   for _ in $(seq 50); do "$@" && return 0; sleep 0.1; done
@@ -145,6 +171,10 @@ fi
 [ "$(curl -s "$url/healthz")" = ok ] || fail "the gateway is not healthy"
 pass "gateway is up"
 
+! grep -q '^servers:' "$work/config.yaml" && listed fake-1 && listed fake-2 \
+  || fail "the two model servers are not on the gateway's list by their own heartbeats: $(snapshot)"
+pass "both model servers registered themselves; the gateway's config file names none"
+
 code="$(curl -s -o /dev/null -w '%{http_code}' "$url/v1/chat/completions" -d '{}')"
 [ "$code" = 401 ] || fail "a request with no key got $code, want 401"
 pass "a request with no key is refused (401)"
@@ -169,6 +199,10 @@ if [ -n "${REDIS_URL:-}" ]; then
   # free by itself when the dead gateway's lease runs out.
   gw2=$((gw + 1))
   sed "s/^listen: .*/listen: \":$gw2\"/" "$work/config.yaml" > "$work/config-2.yaml"
+  # Model servers send their heartbeats to the first gateway only, so the
+  # second one is given the list in its config file. How two gateways share
+  # one list is an open question (docs/open-questions.md, question 10).
+  printf 'servers:\n  - {id: fake-1, url: "http://127.0.0.1:%s", slots: 2, cache_tokens: 200000}\n  - {id: fake-2, url: "http://127.0.0.1:%s", slots: 2, cache_tokens: 200000}\n' "$f1" "$f2" >> "$work/config-2.yaml"
   "$work/gateway" -config "$work/config-2.yaml" 2> "$work/gateway-2.log" & second=$!; pids+=($second)
   wait_until "the second gateway is up" curl -sf -o /dev/null "http://127.0.0.1:$gw2/healthz"
   (url="http://127.0.0.1:$gw2"; chat >/dev/null) &
@@ -201,7 +235,8 @@ pass "killing a model server mid-reply ends the stream with an error event, no h
 # One model server is now dead. Two requests at once cannot both land on
 # the live one first, so at least one is refused by the dead server and has
 # to be retried on the other.
-if [ "$victim" = "$fake1" ]; then dead=fake-1; alive=$f2; else dead=fake-2; alive=$f1; fi
+if [ "$victim" = "$fake1" ]; then dead=fake-1; dead_n=1; dead_port=$f1; alive=$f2; else dead=fake-2; dead_n=2; dead_port=$f2; alive=$f1; fi
+failures() { curl -s "$url/metrics" | sed -n "s/^gateway_server_failures_total{server=\"$dead\"} //p"; }
 curl -sf -X PUT "http://127.0.0.1:$alive/fake/behavior" -d '{"reply_tokens":20,"tokens_per_second":100}'
 chat > "$work/retry-1.txt" & first=$!
 chat > "$work/retry-2.txt" & second=$!
@@ -211,15 +246,29 @@ for file in "$work/retry-1.txt" "$work/retry-2.txt"; do
   grep -q '"content":"tok19 "' <<<"$out" && [ "$(tail -n 1 <<<"$out")" = "data: [DONE]" ] \
     || fail "with one model server dead, a reply is not whole; it ends: $(tail -c 300 <<<"$out")"
 done
-failures="$(curl -s "$url/metrics" | sed -n "s/^gateway_server_failures_total{server=\"$dead\"} //p")"
-[ "${failures:-0}" -ge 2 ] || fail "/metrics counts ${failures:-0} failed tries on $dead, want the killed reply and at least one refused retry"
+before="$(failures)"
+[ "${before:-0}" -ge 2 ] || fail "/metrics counts ${before:-0} failed tries on $dead, want the killed reply and at least one refused retry"
 pass "with one model server dead, new requests are retried on the other and arrive whole"
 
+# The dead server sends no more heartbeats, so the gateway takes it off its
+# list. From then on no request is tried on it, so none pays for a retry.
+gone() { ! listed "$dead"; }
+wait_until "the killed model server is off the gateway's list" gone
+pass "a killed model server is dropped from the list once its heartbeats stop"
+out="$(chat)"
+[ "$(tail -n 1 <<<"$out")" = "data: [DONE]" ] || fail "with the dead server dropped, a reply is not whole; it ends: $(tail -c 300 <<<"$out")"
+[ "$(failures)" = "$before" ] || fail "a request was tried on $dead after it was dropped: $(failures) failed tries, was $before"
+pass "once it is dropped, no request is tried on it"
+
+start_fake "$dead_n" "$dead_port"
+wait_until "the model server that was started again is on the list" listed "$dead"
+pass "a model server that is started again registers itself and is listed again"
+
 metrics="$(curl -s "$url/metrics")"
-for line in 'outcome="completed",source="laptop"} 3' 'outcome="canceled",source="laptop"} 1' 'outcome="server_failed",source="laptop"} 1'; do
+for line in 'outcome="completed",source="laptop"} 4' 'outcome="canceled",source="laptop"} 1' 'outcome="server_failed",source="laptop"} 1'; do
   grep -q "^gateway_requests_total{$line$" <<<"$metrics" \
     || fail "/metrics has no gateway_requests_total{$line: $(grep ^gateway_requests_total <<<"$metrics")"
 done
-pass "/metrics counts three completed, one canceled and one server_failed request"
+pass "/metrics counts four completed, one canceled and one server_failed request"
 
 echo "verify: all checks passed"

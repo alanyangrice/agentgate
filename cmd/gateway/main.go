@@ -49,6 +49,15 @@ func run(configPath string, log *slog.Logger) error {
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 
+	// The list of model servers: those in the config file, which never
+	// leave it, and, when the config has a server key, those that register
+	// themselves and stay only while they keep sending heartbeats.
+	servers := registry.NewLive(cfg.Servers, cfg.DropAfter, log)
+	var heartbeats http.Handler
+	if cfg.ServerKey != "" {
+		heartbeats = servers.Handler(cfg.ServerKey)
+	}
+
 	// Without a Redis address the waiting line keeps its slot counts in
 	// this process only. With one, the counts are also recorded in Redis,
 	// so they free themselves if this gateway crashes and a second
@@ -57,7 +66,7 @@ func run(configPath string, log *slog.Logger) error {
 	var admitter admission.Admitter
 	var deadLetters admission.DeadLetters
 	if cfg.RedisURL == "" {
-		admitter = admission.NewMemory(registry.Static(cfg.Servers), cfg.Admission)
+		admitter = admission.NewMemory(servers, cfg.Admission)
 		deadLetters = admission.LoggedDeadLetters{Log: log}
 	} else {
 		rdb, err := redisstore.Connect(cfg.RedisURL)
@@ -67,7 +76,7 @@ func run(configPath string, log *slog.Logger) error {
 		defer func() { _ = rdb.Close() }()
 		// Renewing five times per lease leaves room for a few slow or
 		// lost renewals before the slots are given up.
-		admitter = admission.NewShared(registry.Static(cfg.Servers), cfg.Admission,
+		admitter = admission.NewShared(servers, cfg.Admission,
 			redisstore.NewSlots(rdb, cfg.LeaseTTL), cfg.LeaseTTL/5, log)
 		deadLetters = redisstore.DeadLetters{Redis: rdb, Log: log}
 	}
@@ -82,6 +91,7 @@ func run(configPath string, log *slog.Logger) error {
 			Estimator:    tokens.Rough{},
 			Metrics:      metrics.New(reg),
 			Gatherer:     reg,
+			Heartbeats:   heartbeats,
 			Models:       cfg.Models,
 			MaxBodyBytes: cfg.MaxBodyBytes,
 			Upstream:     &http.Client{}, // no overall timeout: replies stream for minutes
@@ -98,7 +108,7 @@ func run(configPath string, log *slog.Logger) error {
 	defer stop()
 	served := make(chan error, 1)
 	go func() { served <- srv.ListenAndServe() }()
-	log.Info("gateway listening", "addr", cfg.Listen, "servers", len(cfg.Servers), "sources", len(cfg.Keys), "redis", cfg.RedisURL != "")
+	log.Info("gateway listening", "addr", cfg.Listen, "fixed_servers", len(cfg.Servers), "servers_may_register", cfg.ServerKey != "", "sources", len(cfg.Keys), "redis", cfg.RedisURL != "")
 
 	select {
 	case err := <-served:
