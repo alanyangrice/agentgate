@@ -366,3 +366,25 @@ That is `TestOneRequestThatFailsOnEveryServerGetsNoServerSetAside` run at each l
 
 - *A real vLLM server* has no drain flag. The program beside it that sends heartbeats would hold it. Phase 2.
 - *A conversation's cache* on a drained server is lost when it stops. The agent's next turn is read in full by another server. Moving the busiest conversations first, or draining the server with the fewest, is the autoscaler's choice (question 12).
+
+## 18. What does the autoscaler do about what it cannot see or remember?
+
+**Why it comes up.** The decision was chosen on a simulator, where every count is exact and nothing is forgotten. The program that carries it out reads its counts over HTTP from gateways that can be down, starts servers that can fail to come up, and can itself be restarted. The plan says "leader election" and "no orphaned servers" and leaves the rest open.
+
+**What the code does.** `docs/autoscaling.md`, "The program that carries it out", has each rule and its reason. The choices that could have gone another way:
+
+| Choice | Taken | The other way | Why |
+| --- | --- | --- | --- |
+| One of two gateways does not answer | Change nothing | Decide from the gateway that answers | With one gateway in use at a time, the silent one may hold every request. Deciding from the other would stop the servers under them. Tested |
+| When to stop a draining server | After it has shown nothing running for `-empty-for` (5 s), or at the drain deadline | At the first empty reading | The failover work found that a request handed over just before a drain is counted late, by up to a second with Redis. Tested |
+| A server the gateway set aside | Counts as on | Counts as failed, start another | It is still paid for, and the gateway tries it again by itself. Starting another for every breaker trip would start servers in bursts |
+| The autoscaler is shut down | Servers stay on | Stop them | Replies are running. The next autoscaler finds them through the pool's files |
+| Who acts, of two autoscalers | A claim in Redis that runs out | Both act, since `Reconcile` gives both the same steps | Both acting is safe only if both see the same counts at the same moment, and they do not. Nobody acts while Redis is down, which leaves the servers as they are |
+| Where the quiet-period memory lives | In the autoscaler | In Redis | Losing it only delays a removal by one quiet period |
+
+**Still open.**
+
+- **The money spent is kept in the autoscaler's memory, so a restart sets the spending cap back to zero.** This is a known hole and must be closed before the cap guards real money. The two ways are to keep the bill in Redis beside the claim, or to ask the cloud what was billed, which is the only number that is true.
+- The plan's exit test, a week with no orphaned servers, has not been run. What exists is one check in `make verify` that no server process is left after a scale-down.
+- An autoscaler killed in the instant between starting a server's process and writing down its number leaves a process the pool does not know: an orphan. Nothing finds it today. On AWS the same gap is closed by tagging the instance in the call that starts it and listing by tag, which is how the pool should work there.
+- On real GPUs a start costs minutes and money, so the retry of a server that never came up needs a limit on how often it is tried. Today it is tried again at once, for ever.

@@ -1,8 +1,8 @@
 # Autoscaling
 
-The autoscaler decides how many model servers run: none when nobody is working, up to three when the agents need them. This note covers the part that is built: the decision, and the simulator that was used to choose it. Starting and stopping real servers, reading live counts from the gateway and leader election are the next part.
+The autoscaler decides how many model servers run: none when nobody is working, up to three when the agents need them. This note covers the decision, the simulator that was used to choose it, and the program that carries it out on the fake model servers.
 
-Everything here ran on a model of the system, not on a GPU. The last section says what that means for the numbers.
+The measurements here ran on a model of the system, not on a GPU. The last section says what that means for the numbers. The program itself has only ever started fake servers on one machine. Nothing in it creates a real one.
 
 ## The decision in one page
 
@@ -100,6 +100,30 @@ The numbers that were swept, each for every rule:
 
 To repeat any of it: `go run ./cmd/scalesim -setting fastest`, `-quiet 10m`, `-active 5m`, `-startup 5m`, `-cache 4000000`, `-load 6 -events` for each server's changes on one load, `-seeds 20` for more seeds.
 
+## The program that carries it out
+
+`cmd/autoscaler` looks once every interval (`internal/autoscale/control`). One look is:
+
+1. **Who exists.** The pool (`internal/autoscale/pool`) says which servers have a process. It keeps one small file per server it started, so an autoscaler that is restarted finds its servers again. Here a server is a fake model server process. On AWS it would be a stopped instance.
+2. **What they are doing.** Each gateway is asked for `/debug/admission` (who waits, how long, which conversations it has seen and their sizes) and `/debug/servers` (each server's state and how many requests run on it). The answers are added up, never compared, because with two gateways one takes the requests and the other has nothing to count. A process no gateway lists yet is still starting.
+3. **Decide and act.** `Decide` and `Reconcile` are the same functions the simulator ran. A start or a stop goes to the pool. A drain or a resume is `PUT /fake/drain` on the server itself, at the address it gave the gateway, and the gateway learns of it from the server's next heartbeat.
+
+It remembers nothing it could not get back by looking again, with the two exceptions under "What it forgets" below. What it does when it cannot see:
+
+- **A gateway does not answer.** Nothing is started, drained or stopped, and nothing is removed until a whole quiet period of good answers has passed again. One silent gateway is enough, because it may be the one with all the requests.
+- **A server never comes up.** A process that no gateway lists after `-start-timeout` is stopped. If the load still needs a server, the same look starts one again.
+- **A draining server looks empty.** One reading of "nothing running" is not proof. A request handed to the server just before the drain is counted only once its try begins. So a draining server is stopped only after it has shown nothing running for `-empty-for` with every gateway answering, or at the drain deadline. Stopping too soon would lose no reply, because another server carries a cut reply on (design note 19), but it would throw away work.
+- **The gateway has set a server aside for failing.** It still counts as on, because it is still paid for. Whether it comes back is the gateway's business.
+- **The autoscaler is stopped.** It leaves the servers running. Stopping this program is no reason to cut replies, and the next autoscaler finds the servers by looking.
+
+**Two autoscalers.** Each is given the same Redis and its own `-id`. One holds a claim (the key `gateway:autoscaler:leader`) that runs out after `-claim` unless renewed, and only the holder acts. It takes no step after the moment its claim would have run out, in case it was paused. One that is shut down gives the claim up at once. If Redis is down nobody holds the claim and nobody acts: the servers that are on stay on, and requests keep flowing, because the gateways do not need the autoscaler to serve. An autoscaler that gets the claim, for the first time or again, has not been watching, so it removes nothing until it has seen a whole quiet period itself.
+
+**What an operator sees.** `GET /debug/autoscaler` on the autoscaler (`-addr`, port 8090 by default) gives the last look: whether this one is acting, whether the counts were missing, how many servers it wants and why, who waits, how many agents are active, dollars spent, every server with its state, and each step taken with its error if it failed. Each step is also a log line.
+
+**What it forgets.** Two things live only in the autoscaler's memory, and a restart or a takeover loses them. The first is how long fewer servers have been enough. Losing it is safe: a whole quiet period must pass again. The second is the money spent. Losing it is not safe: the spending cap starts again from zero. This has to be fixed before the cap guards real money, by keeping the bill beside the claim in Redis or by asking the cloud what was billed. It is open question 18.
+
+**Left for later.** A real vLLM server sends no heartbeats and has no drain switch, so it needs a small program beside it (the same gap as in open question 10). The fake servers register with one gateway. How many tokens each server holds for each conversation is not reported by the gateway, so the server to drain is the least busy one, not the one that holds least. And two things about the counts: agents that open with the same first user message are one conversation to the gateway, and so one agent to the forecast. The longest wait counts from when a request's latest try joined the line, so a request that is retried looks newer than it is.
+
 ## What is tested
 
 Every case is a test in `internal/autoscale` or `internal/autoscale/sim`, and each was broken on purpose once to see the test fail. The groups are the test plan's.
@@ -140,7 +164,26 @@ Every case is a test in `internal/autoscale` or `internal/autoscale/sim`, and ea
 | The model | A person asks while the swarm fills a server | One slot is kept for them and they go ahead of the swarm |
 | Always true | Every run | Never more than three servers billed. Every move is one a server's life allows. Asking for the steps twice gives the same steps |
 
-Not in this part, because they need the real programs: servers that fail to start or die, two autoscalers and the lease, orphaned servers, requests during a change, the operator's view, and AWS.
+The program is tested against a real gateway and real fake-server processes (`internal/autoscale/control`, `internal/autoscale/pool`, `internal/autoscale/leader`), with short times so that a quiet period passes in a second. Each was broken on purpose once.
+
+| Group | Scenario | Expected |
+| --- | --- | --- |
+| Zero servers | Nobody asks for a second, then one request arrives with no server on | Nothing is started while nobody asks. Then exactly one server is started, and the request, which waited in line, is answered whole |
+| Scaling down | The agent goes quiet | Nothing goes before the time an agent counts for and the quiet period are both over. The server is drained first and stopped last, nothing is started, and it stays stopped |
+| Scaling down | A drained server shows nothing running | It is not stopped at the first such look, only after it has been seen empty for the set time |
+| Scaling down | A request arrives while the only server is draining | The request waits in line, the server is resumed and serves it. Nothing is started or stopped |
+| Lost counts | One of two gateways does not answer, long past the quiet period | No step is taken and the server stays on. The operator's view says the counts are missing and why |
+| Failures | A server process runs and never registers | It is given the whole start limit, then stopped, and a server is started again in the same look |
+| Limits | The spending cap is reached while an agent is active | Every server is drained and stopped for that reason, and nothing more is started |
+| Two autoscalers | Both look at the same waiting request | Only the one with the claim acts: one server is started, not two |
+| Two autoscalers | The first gives the claim up, and later gets it back | The second takes over at its next look and leaves the server on. The first, back in charge, removes nothing until it has watched a whole quiet period again |
+| Two gateways | One gateway says the server is draining with one request, the other says serving with two; each has its own waiting requests and agents | Three running, three waiting, two agents, and the server counts as draining. It is resumed by a call to the server's own address |
+| The claim | Eight cases in `internal/autoscale/leader` | One holder at a time, renewed only by its holder, taken over when it runs out or is given up, and nobody holds it while Redis is down |
+| The pool | Cases in `internal/autoscale/pool` | A server is started once, found again by a new pool, stopped politely and then by force, and a dead process is not counted as running |
+
+`make verify` runs the real `autoscaler` program: with no server on, a request starts one server and is answered whole, and once the agent has gone quiet the server is drained, stopped, and no server process is left.
+
+Not tested yet: an autoscaler killed in mid-step, a week of running with no orphaned server (the plan's exit test), and anything on AWS.
 
 ## What the model is and is not
 
