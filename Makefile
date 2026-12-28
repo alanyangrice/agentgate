@@ -1,6 +1,6 @@
 # Everyday commands. "make check" is what CI runs.
 
-.PHONY: build test test-redis redis redis-down lint verify verify-redis load scale model check run
+.PHONY: build test test-redis redis redis-down lint verify verify-redis load scale model check run k8s-up k8s-verify k8s-down
 
 build: ## Build both programs into bin/
 	go build -o bin/ ./cmd/...
@@ -38,6 +38,15 @@ model: ## Check the model of two gateways sharing slots, in every order of steps
 	scripts/model.sh
 
 check: lint test verify load ## Everything CI runs, except the Redis tests and the model
+
+k8s-up: ## Run everything on a local Kubernetes cluster (docs/kubernetes.md)
+	scripts/k8s.sh up
+
+k8s-verify: ## The same, then check it from outside, including replacing the gateway under load
+	scripts/k8s.sh verify
+
+k8s-down: ## Delete the local cluster
+	scripts/k8s.sh down
 
 run: ## Run the gateway and two fake model servers until Ctrl-C
 	scripts/local.sh run

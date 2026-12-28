@@ -1,0 +1,32 @@
+name: Kubernetes
+
+# Runs the gateway, Redis and the fake model servers on a Kubernetes cluster
+# inside the CI machine, and checks them from outside (docs/kubernetes.md).
+# It is its own workflow so that the quicker checks in ci.yml do not wait
+# for it.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      # GitHub's Linux machines come with Docker, kind, kubectl and helm.
+      - name: Tool versions
+        run: |
+          kind version
+          kubectl version --client
+          helm version --short
+      - name: Verify on a local cluster
+        run: make k8s-verify
