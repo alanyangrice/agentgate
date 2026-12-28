@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -220,5 +221,71 @@ func TestHeartbeatIsRefusedWithoutTheServerKeyOrWithABadBody(t *testing.T) {
 	}
 	if got := put(serverKey, good); got != http.StatusNoContent || !c.lists(t, "rogue") {
 		t.Errorf("a good heartbeat got %d and listed=%v, want 204 and listed", got, c.lists(t, "rogue"))
+	}
+}
+
+// A gateway that has just started has an empty list until the first
+// heartbeats arrive. What a client gets in that moment is a placeholder
+// (docs/open-questions.md, question 10): a 503 that says when to try again.
+func TestRequestIsRefusedWhileNoServerIsListedAndServedOnceOneRegisters(t *testing.T) {
+	c := start(t, 0, fakeserver.Behavior{})
+	resp := c.chat(t, context.Background(), laptopKey, hello)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("with no server listed the request got %d and Retry-After %q, want 503 and a time to try again",
+			resp.StatusCode, resp.Header.Get("Retry-After"))
+	}
+	c.join(t, "fake-1")
+	if status, reply := c.ask(t); status != http.StatusOK || !reply.done {
+		t.Fatalf("after a server registered the request got %d and a whole reply = %v, want 200 and whole", status, reply.done)
+	}
+}
+
+func TestHeartbeatMayNotTakeTheNameOfAServerInTheConfigFile(t *testing.T) {
+	c := start(t, 1, fakeserver.Behavior{}) // fake-1 is listed in the config
+	req, _ := http.NewRequest(http.MethodPut, c.gateway.URL+"/servers/fake-1",
+		strings.NewReader(`{"url":"http://127.0.0.1:1","slots":1,"cache_tokens":1000}`))
+	req.Header.Set("Authorization", "Bearer "+serverKey)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("a heartbeat under a configured server's name got %d, want 400", resp.StatusCode)
+	}
+	// Had it been accepted, requests would now go to the dead address.
+	if status, reply := c.ask(t); status != http.StatusOK || !reply.done {
+		t.Fatalf("the request got %d and a whole reply = %v, want 200 and whole from the configured server", status, reply.done)
+	}
+}
+
+func TestModelServerThatReportsANewSizeIsListedWithIt(t *testing.T) {
+	c := start(t, 0, fakeserver.Behavior{})
+	report := func(slots int) {
+		req, _ := http.NewRequest(http.MethodPut, c.gateway.URL+"/servers/grows",
+			strings.NewReader(fmt.Sprintf(`{"url":"http://127.0.0.1:1","slots":%d,"cache_tokens":1000}`, slots)))
+		req.Header.Set("Authorization", "Bearer "+serverKey)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	slots := func() int {
+		for _, u := range c.snapshot(t).Servers {
+			if u.ID == "grows" {
+				return u.Slots
+			}
+		}
+		return 0
+	}
+	report(1)
+	if got := slots(); got != 1 {
+		t.Fatalf("listed with %d slots, want the 1 it reported", got)
+	}
+	report(3)
+	if got := slots(); got != 3 {
+		t.Fatalf("listed with %d slots after it reported 3", got)
 	}
 }
