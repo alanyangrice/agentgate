@@ -219,6 +219,29 @@ func TestWhatIf(t *testing.T) {
 			}
 		}
 	})
+	// At the fastest setting a second server is worth it once the
+	// conversations pass about 2,530,000 tokens together. Twenty of
+	// 110,000 that grow by 50 a second are 2,380,000 by the startup time
+	// and 2,680,000 by the quiet period after it.
+	growing := Observation{Agents: agents(20, 110_000, 50), Startup: 3 * time.Minute, Service: 20 * time.Second}
+	t.Run("a server that will be worth it again within the quiet period is kept", func(t *testing.T) {
+		cfg := testConfig(t, 0, 3)
+		cfg.Setting = Fastest
+		obs := growing
+		obs.Servers = busy(10, Ready, Ready)
+		if got, why := (WhatIf{}).Need(cfg, obs); got != 2 {
+			t.Errorf("need = %d (%s), want 2", got, why)
+		}
+	})
+	t.Run("but it is not started for a need that far away", func(t *testing.T) {
+		cfg := testConfig(t, 0, 3)
+		cfg.Setting = Fastest
+		obs := growing
+		obs.Servers = busy(10, Ready)
+		if got, why := (WhatIf{}).Need(cfg, obs); got != 1 {
+			t.Errorf("need = %d (%s), want 1", got, why)
+		}
+	})
 	t.Run("a long wait starts a server whatever the estimate says", func(t *testing.T) {
 		cfg := testConfig(t, 0, 3)
 		cfg.Setting = Cheapest
