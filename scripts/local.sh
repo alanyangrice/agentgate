@@ -118,15 +118,15 @@ if [ "$mode" = load ]; then
     st="$(stats "$port")"
     grep -q '"in_flight":0' <<<"$st" && grep -q '"tokens_held":0' <<<"$st" \
       || fail "the model server on port $port is still working on something: $st"
-    grep -q '"preemptions":0' <<<"$st" \
-      || fail "the model server on port $port ran out of memory and paused requests, which admission by tokens should prevent: $st"
+    grep -q '"waited":0' <<<"$st" && grep -q '"preemptions":0' <<<"$st" \
+      || fail "the model server on port $port ran out of memory: requests waited inside it or were preempted, which admission by tokens should prevent: $st"
     started=$((started + $(grep -o '"started":[0-9]*' <<<"$st" | cut -d: -f2)))
     whole=$((whole + $(grep -o '"completed":[0-9]*' <<<"$st" | cut -d: -f2)))
   done
   [ "$started" = "$finished" ] && [ "$whole" = "$finished" ] \
     || fail "the gateway finished $finished requests, and the model servers started $started and completed $whole"
   pass "the model servers started and completed the same $finished requests, and are idle"
-  pass "no model server ran out of memory (0 preemptions)"
+  pass "no model server ran out of memory (no request waited inside one, none preempted)"
 
   # Not a check: the share of prompt tokens the model servers already
   # held. It is the number that cache-aware routing (phase 3) should raise.

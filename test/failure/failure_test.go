@@ -174,23 +174,24 @@ func TestClientsCancelAtRandomMoments(t *testing.T) {
 // as many tokens as it really can.
 //
 // What must hold: with the true number, admission keeps the server within
-// its memory and it never pauses a request. With the wrong number nothing
-// fails and every reply still arrives whole, but the server runs out of
-// memory and pauses requests, and the only sign is its preemption count.
+// its memory: no request waits inside the server and none is preempted.
+// With the wrong number nothing fails and every reply still arrives whole,
+// but requests wait inside the server and running ones are preempted, and
+// the only signs are the server's own counts.
 func TestGatewayToldServersHaveTwiceTheirMemory(t *testing.T) {
 	const (
 		requests     = 8
-		replyTokens  = 100
+		replyTokens  = 500
 		serverMemory = 4000
 	)
-	// Like a coding agent's request: a long prompt and a short reply.
-	// About 1,500 prompt tokens, so a request holds about 1,600 by its
-	// end. Two fit in the server's memory and three do not.
-	prompt := strings.Repeat("word ", 1200)
-	run := func(gatewayBelieves int) (preemptions int, took time.Duration) {
+	// About 1,000 prompt tokens, so a request holds about 1,500 by its
+	// end. Two fit in the server's memory to the end. Three fit when they
+	// start and not once their replies have grown.
+	prompt := strings.Repeat("word ", 800)
+	run := func(gatewayBelieves int) (stats fakeserver.Stats, took time.Duration) {
 		c := start(t, setup{servers: 1, slots: 4, serverMemory: serverMemory, gatewayBelieves: gatewayBelieves, replyReserve: replyTokens})
-		// Half a second to read a prompt, half a second to write a reply.
-		c.behaveAll(fakeserver.Behavior{ReplyTokens: replyTokens, TokensPerSecond: 200, PromptTokensPerSecond: 3000})
+		// A third of a second to read a prompt, half a second to write a reply.
+		c.behaveAll(fakeserver.Behavior{ReplyTokens: replyTokens, TokensPerSecond: 1000, PromptTokensPerSecond: 3000})
 		begin := time.Now()
 		for _, r := range c.collect(c.chatAll(context.Background(), requests, laptopKey, prompt), requests, 60*time.Second) {
 			if !r.whole(replyTokens) {
@@ -199,20 +200,22 @@ func TestGatewayToldServersHaveTwiceTheirMemory(t *testing.T) {
 		}
 		took = time.Since(begin)
 		c.wantNothingHeld()
-		return c.stats(c.fakes[0]).Preemptions, took
+		return c.stats(c.fakes[0]), took
 	}
 
-	t.Logf("the server holds %d tokens and the gateway is told %d: %d requests of about 1,600 tokens each", serverMemory, serverMemory, requests)
-	preemptions, took := run(serverMemory)
-	t.Logf("all replies whole after %v, the server paused a request %d times", took.Round(10*time.Millisecond), preemptions)
-	if preemptions != 0 {
-		t.Errorf("with the true memory size the server paused requests %d times, want 0", preemptions)
+	t.Logf("the server holds %d tokens and the gateway is told %d: %d requests of about 1,500 tokens each", serverMemory, serverMemory, requests)
+	stats, took := run(serverMemory)
+	t.Logf("all replies whole after %v; inside the server %d requests waited for memory and %d were preempted",
+		took.Round(10*time.Millisecond), stats.Waited, stats.Preemptions)
+	if stats.Waited != 0 || stats.Preemptions != 0 {
+		t.Errorf("with the true memory size %d requests waited inside the server and %d were preempted, want 0 and 0", stats.Waited, stats.Preemptions)
 	}
 
 	t.Logf("the same again, with the gateway told %d", 2*serverMemory)
-	preemptions, took = run(2 * serverMemory)
-	t.Logf("all replies whole after %v, the server paused a request %d times", took.Round(10*time.Millisecond), preemptions)
-	if preemptions == 0 {
-		t.Error("with twice the true memory size the server never ran out of memory, so this test shows nothing")
+	stats, took = run(2 * serverMemory)
+	t.Logf("all replies whole after %v; inside the server %d requests waited for memory and %d were preempted",
+		took.Round(10*time.Millisecond), stats.Waited, stats.Preemptions)
+	if stats.Preemptions == 0 {
+		t.Error("with twice the true memory size no request was preempted, so this test shows nothing")
 	}
 }

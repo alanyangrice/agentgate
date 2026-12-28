@@ -56,9 +56,10 @@ go test ./test/failure -run TestClientsCancelAtRandomMoments -v
 
 ### 4. The gateway is told the servers have twice their memory
 
-One model server that can hold 4,000 tokens. Eight requests arrive at once, each about 1,600 tokens by its end, like a coding agent's long prompt and short reply. First the gateway is told the truth. Then it is told the server holds 8,000 tokens.
+One model server that can hold 4,000 tokens. Eight requests arrive at once, each a 1,000-token prompt with a 500-token reply. First the gateway is told the truth. Then it is told the server holds 8,000 tokens.
 
 - With the wrong number, does any request fail or come back cut short?
+- What does the model server do with requests it has no room for?
 - Do the eight requests take longer in total?
 - Where would an operator see that something is wrong?
 
@@ -73,8 +74,8 @@ go test ./test/failure -run TestGatewayToldServersHaveTwiceTheirMemory -v
 The load test: 20 agents and one person, for 20 seconds, against two model servers. Run it once as it is. Then run it with model servers that hold half of what the gateway is told.
 
 - How does the number of finished requests change?
-- How long does the slowest request take in each run?
-- Which requests suffer most: the oldest on a server or the newest?
+- How do the request times change, for the swarm and for the person?
+- Where do requests wait in each run, and why does that matter to the person?
 
 Your prediction:
 

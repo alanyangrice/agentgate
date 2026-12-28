@@ -43,29 +43,40 @@ In one run, 32 clients got a whole reply and 48 gave up first. The gateway count
 
 ## 4. The gateway is told the servers have twice their memory
 
-| Gateway is told | Replies | Total time | Requests the server paused |
-| --- | --- | --- | --- |
-| 4,000 tokens (the truth) | 8 of 8 whole | 4.13 s | 0 |
-| 8,000 tokens | 8 of 8 whole | 4.16 s | 2 or 3 |
+| Gateway is told | Replies | Total time | Requests that waited inside the server | Requests preempted |
+| --- | --- | --- | --- | --- |
+| 4,000 tokens (the truth) | 8 of 8 whole | 3.7 s | 0 | 0 |
+| 8,000 tokens | 8 of 8 whole | 3.2 s | 5 | 2 |
 
-Nothing failed and nothing was cut short. The total time barely moved. The only sign was the model server's preemption count.
+Nothing failed and nothing was cut short. The wrong number was even a little quicker. The only signs were two counts on the model server.
 
-**Why it was no slower.** With the true number, two requests ran at a time and the rest waited in the gateway's line. With the wrong number, four were sent at once, the server ran out of memory, paused the newest ones and made them wait inside the server. The waiting moved from the gateway into the GPU. For a short burst the total work is the same, plus the cost of reading a paused request's prompt again.
+**What the server does with a request it has no room for.** It makes it wait, in one of two ways.
 
-**Why it still matters.** A request waiting in the gateway's line costs nothing and can be reordered, so a person's question can go first. A request paused inside the server has already taken a slot, cannot be reordered, and has to be computed again. Scenario 5 shows what that does when the load does not stop.
+- A request starts only when its whole prompt fits, in order of arrival. The gateway sent four at once, three prompts fitted, and the fourth waited inside the server. Everything that arrived behind it waited too.
+- Three prompts fitted, but three finished replies did not. When the growing replies passed 4,000 tokens, the server preempted the newest running request: it threw away what that request had computed, put it at the front of its line, and computed it again from the start later.
+
+With the true number, the gateway let two requests through at a time and neither of these happened.
+
+**Why it was no slower.** The same work was done either way. The waiting moved out of the gateway's line and into the server's, and for a short burst three requests sharing the server beat two.
+
+**Why it still matters.** A request waiting in the gateway's line costs nothing and can be reordered, so a person's question can go first. A request waiting inside the server has already been given a slot by the gateway, is served strictly in order of arrival, and cannot be overtaken. A preempted one also has to be computed twice. Scenario 5 shows what that costs when the load does not stop.
 
 ## 5. The same mistake under a steady load
 
-| Model servers really hold | Requests finished in 20 s | Slowest swarm request | 95th percentile, swarm | Requests paused |
-| --- | --- | --- | --- | --- |
-| 8,000 tokens (what the gateway is told) | 983 | 0.70 s | 0.51 s | 0 |
-| 4,000 tokens | 527 | 13.2 s | 1.27 s | 22 on one server |
+| Model servers really hold | Requests finished in 20 s | Swarm, 95th percentile | Swarm, slowest | Person, average | Waited inside a server | Preempted |
+| --- | --- | --- | --- | --- | --- | --- |
+| 8,000 tokens (what the gateway is told) | 1,007 | 0.53 s | 0.63 s | 0.25 s | 0 | 0 |
+| 4,000 tokens | 575 | 0.93 s | 1.04 s | 0.58 s | 286 of 290 on one server | 1 |
 
-No request failed in either run. With half the memory, about half as many requests finished, and one request took 13 seconds where the slowest had been under one.
+No request failed in either run. With half the memory, a little over half as many requests finished and every request took about twice as long.
 
-**The newest request is the one that suffers.** When memory runs out the server pauses its newest request. Under a steady load there is always a newer one arriving, the server stays full, and the same unlucky request can be paused again and again while older ones finish. Most requests are a little slower and a few are terribly slow. An average would hide this, which is why the table has the slowest request beside the 95th percentile.
+**Almost every request waited twice.** The gateway believed there was room, so it gave out slots freely, and the requests then queued again inside the model servers. 286 of the 290 requests on one server could not start when they arrived.
 
-**It reports no errors.** Every reply arrived whole and every status was `200`. A dashboard of error rates would show a healthy cluster. The signs are the preemption count and the long tail of request times.
+**The person waited as long as the swarm.** Their average went from a quarter of a second to over half a second. The gateway's line can put a person first. The line inside a model server is first come, first served, and by then the gateway has no say. An overfilled server quietly switches the fairness rule off.
+
+**It reports no errors.** Every reply arrived whole and every status was `200`. A dashboard of error rates would show a healthy cluster. The signs are requests waiting inside the model servers, the preemption count, and request times.
+
+**Few preemptions, because replies here are short.** A preemption needs running replies to outgrow memory. In this load a reply is 30 tokens on a prompt of over a thousand, so requests mostly failed to start, and only one was preempted. Long replies on a full server would shift the balance toward preemptions, as in scenario 4.
 
 ## 6 to 12
 
@@ -73,4 +84,4 @@ Not run yet. They wait for retries and timeouts in the gateway, and for the Redi
 
 ## What the fake model server assumes
 
-These results are only as true as the fake. It assumes that a vLLM server out of memory pauses its newest request and recomputes it in full once there is room, that it never fails or cuts a reply for lack of memory, and that a repeated start of a prompt costs no time to read. The first two follow vLLM's documentation and source. None of the three has been checked on a real GPU. That check belongs to phase 2.
+These results are only as true as the fake. It follows the rules of vLLM's scheduler as read from its source on 28 Dec 2026: a request starts only when its whole prompt fits, requests start in order of arrival, a running request that cannot grow makes the newest running request give way, and a preempted request goes to the front of the line and is computed again from the start. It also assumes that a repeated start of a prompt costs no time to read. None of this has been checked on a real GPU. That check belongs to phase 2.
