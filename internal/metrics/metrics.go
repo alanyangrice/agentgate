@@ -25,6 +25,10 @@ type Metrics struct {
 	OutputTokens *prometheus.CounterVec
 	// InFlight is how many requests are running on each server now.
 	InFlight *prometheus.GaugeVec
+	// ServerFailures counts tries that failed on each server. One request
+	// can fail on several servers before it succeeds or is given up, so
+	// this shows a sick server even when retries hide it from clients.
+	ServerFailures *prometheus.CounterVec
 }
 
 // New creates the collectors and registers them with reg.
@@ -68,8 +72,12 @@ func New(reg prometheus.Registerer) *Metrics {
 			Name: "gateway_inflight_requests",
 			Help: "Requests running on each model server now.",
 		}, []string{"server"}),
+		ServerFailures: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gateway_server_failures_total",
+			Help: "Tries that failed on each model server, whether or not a retry then succeeded.",
+		}, []string{"server"}),
 	}
 	reg.MustRegister(m.Requests, m.QueueWait, m.FirstToken, m.Duration,
-		m.PromptTokens, m.CachedTokens, m.OutputTokens, m.InFlight)
+		m.PromptTokens, m.CachedTokens, m.OutputTokens, m.InFlight, m.ServerFailures)
 	return m
 }
