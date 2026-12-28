@@ -30,6 +30,8 @@ import (
 	"github.com/alanyangrice/agentgate/internal/admission"
 	"github.com/alanyangrice/agentgate/internal/fakeserver"
 	"github.com/alanyangrice/agentgate/internal/openai"
+	"github.com/alanyangrice/agentgate/internal/redistest"
+	"github.com/redis/go-redis/v9"
 )
 
 const (
@@ -71,6 +73,15 @@ type setup struct {
 	gatewayBelieves int
 	// replyReserve is the gateway's guess of a reply's length.
 	replyReserve int
+	// interactiveSlots is how many slots, across all servers, background
+	// sources never take.
+	interactiveSlots int
+	// redis is the address of a Redis for the gateway to record its slots
+	// and dead letters in. Empty means the gateway runs with no Redis.
+	redis string
+	// leaseSeconds is how long a crashed gateway's slots stay held in
+	// Redis.
+	leaseSeconds int
 }
 
 // cluster is one gateway in front of some fake model servers, each a
@@ -115,9 +126,12 @@ sources:
   - {name: laptop, priority: interactive, key: %s}
   - {name: swarm, priority: background, key: %s}
 models: [fake-model]
-admission: {reply_reserve_tokens: %d, headroom: 0.1}
-servers:
-`, listen, laptopKey, swarmKey, s.replyReserve)
+admission: {reply_reserve_tokens: %d, headroom: 0.1, interactive_slots: %d}
+`, listen, laptopKey, swarmKey, s.replyReserve, s.interactiveSlots)
+	if s.redis != "" {
+		config += fmt.Sprintf("redis: {url: %q, lease_ttl_seconds: %d}\n", s.redis, s.leaseSeconds)
+	}
+	config += "servers:\n"
 	for i := range s.servers {
 		addr := freeAddr(t)
 		fake := c.run(fmt.Sprintf("fake-%d", i+1), "fakeserver", "-addr", addr, "-tokens-per-second", "0",
@@ -299,6 +313,7 @@ func (c *cluster) eventually(what string, ok func() bool) {
 
 // reply is everything a client saw of one streamed chat request.
 type reply struct {
+	id      string        // the gateway's X-Request-Id for the request
 	status  int           // the HTTP status, or 0 if no reply began
 	text    string        // all reply text, in order
 	done    bool          // the stream ended with [DONE]
@@ -327,17 +342,26 @@ func (r reply) String() string {
 // chat sends one streamed chat request through the gateway and reads the
 // reply to its end. prompt is the user's message.
 func (c *cluster) chat(ctx context.Context, key, prompt string) reply {
+	return c.ask(ctx, key, prompt, 0)
+}
+
+// ask is chat with the client's own cap on the reply length. 0 sets none.
+func (c *cluster) ask(ctx context.Context, key, prompt string, maxTokens int) reply {
 	start := time.Now()
-	r := c.readChat(ctx, key, prompt)
+	r := c.readChat(ctx, key, prompt, maxTokens)
 	r.took = time.Since(start)
 	return r
 }
 
-func (c *cluster) readChat(ctx context.Context, key, prompt string) (r reply) {
-	body, _ := json.Marshal(map[string]any{
+func (c *cluster) readChat(ctx context.Context, key, prompt string, maxTokens int) (r reply) {
+	request := map[string]any{
 		"model": "fake-model", "stream": true,
 		"messages": []map[string]string{{"role": "user", "content": prompt}},
-	})
+	}
+	if maxTokens > 0 {
+		request["max_tokens"] = maxTokens
+	}
+	body, _ := json.Marshal(request)
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, c.url+"/v1/chat/completions", bytes.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+key)
 	resp, err := http.DefaultClient.Do(req)
@@ -346,7 +370,7 @@ func (c *cluster) readChat(ctx context.Context, key, prompt string) (r reply) {
 		return r
 	}
 	defer resp.Body.Close()
-	r.status = resp.StatusCode
+	r.status, r.id = resp.StatusCode, resp.Header.Get("X-Request-Id")
 	if resp.StatusCode != http.StatusOK {
 		var failed openai.ErrorBody
 		if json.NewDecoder(resp.Body).Decode(&failed) == nil && failed.Error.Type != "" {
@@ -439,4 +463,80 @@ func freeAddr(t *testing.T) string {
 	}
 	defer func() { _ = l.Close() }()
 	return l.Addr().String()
+}
+
+// redisDB is the numbered database of the test Redis this package's
+// gateways use, so they do not disturb other packages' tests (see
+// redistest.ClientDB).
+const redisDB = 3
+
+// testRedis returns the address of the test Redis and a client for this
+// package's database, emptied. Without REDIS_URL the test is skipped, and
+// in CI it fails instead, as in package redistest.
+func testRedis(t *testing.T) (addr string, client *redis.Client) {
+	t.Helper()
+	client = redistest.ClientDB(t, redisDB)
+	return client.Options().Addr, client
+}
+
+// link is a connection to Redis that a test can cut and restore. The
+// gateway is given the link's address and never talks to Redis directly,
+// so cutting the link looks to it exactly like Redis stopping, without the
+// test having to stop a Redis that other tests are using.
+type link struct {
+	t      *testing.T
+	target string
+	addr   string
+	listen net.Listener
+	conns  chan net.Conn // every connection opened through the link
+}
+
+// linkTo opens a link to the Redis at target and returns it with the URL
+// a gateway should use.
+func linkTo(t *testing.T, target string) (*link, string) {
+	t.Helper()
+	l := &link{t: t, target: target, addr: freeAddr(t), conns: make(chan net.Conn, 1024)}
+	l.restore()
+	t.Cleanup(l.cut)
+	return l, fmt.Sprintf("redis://%s/%d", l.addr, redisDB)
+}
+
+// restore starts passing connections through.
+func (l *link) restore() {
+	l.t.Helper()
+	listen, err := net.Listen("tcp", l.addr)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	l.listen = listen
+	go func() {
+		for {
+			in, err := listen.Accept()
+			if err != nil {
+				return
+			}
+			out, err := net.Dial("tcp", l.target)
+			if err != nil {
+				_ = in.Close()
+				continue
+			}
+			l.conns <- in
+			l.conns <- out
+			go func() { _, _ = io.Copy(out, in); _ = out.Close() }()
+			go func() { _, _ = io.Copy(in, out); _ = in.Close() }()
+		}
+	}()
+}
+
+// cut closes every connection and refuses new ones.
+func (l *link) cut() {
+	_ = l.listen.Close()
+	for {
+		select {
+		case c := <-l.conns:
+			_ = c.Close()
+		default:
+			return
+		}
+	}
 }
