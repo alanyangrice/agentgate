@@ -31,6 +31,7 @@ func Client(t *testing.T) *redis.Client {
 //
 //	2  internal/admission/redisstore
 //	3  test/failure
+//	4  internal/autoscale/leader
 func ClientDB(t *testing.T, db int) *redis.Client {
 	t.Helper()
 	url := os.Getenv("REDIS_URL")

@@ -473,3 +473,32 @@ A is taken because the front door already keeps one gateway in use, and for that
 
 - *Seeing it.* A gateway that cannot reach Redis says so in its log, once when it starts serving from its own count and once when Redis is back. `/debug/admission` and `/metrics` do not show it, and nothing counts how often a server was overfilled. A metric would be a change to a shared contract.
 - *Option B for Redis coming back empty* is the likely choice once there is a real Redis to configure, in phase 2.
+
+## 20. What does the autoscaler do about what it cannot see or remember?
+
+**Why it comes up.** The decision was chosen on a simulator, where every count is exact and nothing is forgotten. The program that carries it out reads its counts over HTTP from gateways that can be down, starts servers that can fail to come up, and can itself be restarted. The plan says "leader election" and "no orphaned servers" and leaves the rest open.
+
+**What the code does.** `docs/autoscaling.md`, "The program that carries it out", has each rule and its reason. The choices that could have gone another way:
+
+| Choice | Taken | The other way | Why |
+| --- | --- | --- | --- |
+| One of two gateways does not answer | Change nothing | Decide from the gateway that answers | With one gateway in use at a time, the silent one may hold every request. Deciding from the other would stop the servers under them. Tested |
+| When to stop a draining server | After it has shown nothing running for `-empty-for` (5 s), or at the drain deadline | At the first empty reading | The failover work found that a request handed over just before a drain is counted late, by up to a second with Redis. Tested |
+| A running server no gateway lists | Stopped once that has lasted `-start-timeout` over looks that saw every gateway. A look that could not see starts the count again | Count from when the server was last seen ready, or from when it was started | A gateway that was down or has just been started again lists no server either. Counting the outage stopped a healthy server in 5 of 6 rounds on the real programs (found in review). Tested |
+| What a look that cannot see every gateway learns about a server | Nothing. A running server is taken to be doing what it was last seen doing | Call it starting, as a process no gateway lists | The second way timed gateway outages as server starts and handed the forecast a startup time of 4 ms, or of 1.1 s, with no server started (found in review). Tested |
+| Which starts are timed | Only those this autoscaler made and watched to the end | Any server seen going from starting to ready | See the row above. A resumed server and a gateway restart are not starts. Tested |
+| The spending cap while a gateway is silent | Stop every server outright | Change nothing, as for everything else | A silent gateway would otherwise keep three GPUs on past the cap for as long as it stays silent. Tested |
+| How the pool knows a process is its server | The process shows the command line written down when it was started | It shows the command line today's flags would give | An autoscaler restarted with a server setting changed lost every running server the second way: they ran on uncounted and unstopped, and 24 more starts in 12 s failed on the taken port (found in review). Tested |
+| A server the gateway set aside | Counts as on | Counts as failed, start another | It is still paid for, and the gateway tries it again by itself. Starting another for every breaker trip would start servers in bursts |
+| The autoscaler is shut down | Servers stay on | Stop them | Replies are running. The next autoscaler finds them through the pool's files |
+| Who acts, of two autoscalers | A claim in Redis that runs out | Both act, since `Reconcile` gives both the same steps | Both acting is safe only if both see the same counts at the same moment, and they do not. Nobody acts while Redis is down, which leaves the servers as they are |
+| Where the quiet-period memory and what was watched of each server live | In the autoscaler, dropped while another holds the claim | In Redis | Losing them only delays a removal or a stop by one wait. Keeping them across a time standing by stopped a drained server on the first reading back (found in review). Tested |
+
+**Still open.**
+
+- **The money spent is kept in the autoscaler's memory, so a restart sets the spending cap back to zero, and of two autoscalers each counts only what was on while it held the claim.** This is a known hole and must be closed before the cap guards real money. The two ways are to keep the bill in Redis beside the claim, or to ask the cloud what was billed, which is the only number that is true. Either covers the restart and the handover.
+- **The cap is not a hard stop.** At the cap servers are drained and then stopped, so the bill passes the cap by what they cost while they drain (question 14). On the real programs a cap of $0.002 ended at $0.0075 spent.
+- The autoscaler's keys are flags (`-key`, `-server-key`), which every user of the machine can read in the process list, and the server key is copied onto each server's command line and into the pool's records. That is fine for the fake servers. Before a real key they have to come from environment variables, as the gateway's do.
+- The plan's exit test, a week with no orphaned servers, has not been run. What exists is one check in `make verify` that no server process is left after a scale-down.
+- An autoscaler killed in the instant between starting a server's process and writing down its number leaves a process the pool does not know: an orphan. Nothing finds it today. On AWS the same gap is closed by tagging the instance in the call that starts it and listing by tag, which is how the pool should work there.
+- On real GPUs a start costs minutes and money, so the retry of a server that never came up needs a limit on how often it is tried. Today it is tried again at once, for ever.

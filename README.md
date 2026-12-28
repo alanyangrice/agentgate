@@ -66,12 +66,13 @@ The keys in `config.example.yaml` are for local use only. For real keys, copy th
 | --- | --- |
 | `cmd/gateway`, `cmd/fakeserver` | The gateway and the fake model server |
 | `cmd/frontdoor` | The program a client runs when there are two gateways |
+| `cmd/autoscaler` | Starts and stops fake model servers to follow the load, from the gateways' counts |
 | `cmd/scalesim` | Compares scaling rules on simulated load (`make scale`) |
 | `internal/gateway` | The gateway's HTTP handlers and the path of one request |
 | `internal/frontdoor` | Which gateway a request goes to, and what a client sees when a gateway dies |
 | `internal/admission` | The waiting line: its interface, the line and its ordering rule, the Redis store, and the test suite every version must pass |
 | `internal/fakeserver` | The stand-in for a vLLM model server |
-| `internal/autoscale` | How many model servers should run: the decision as plain functions, and a simulator to try rules on |
+| `internal/autoscale` | How many model servers should run: the decision as plain functions, a simulator to try rules on, and the loop, pool and claim that carry it out |
 | `internal/openai` | The part of the OpenAI chat API both sides agree on |
 | `internal/core`, `internal/registry`, `internal/auth`, `internal/config`, `internal/tokens`, `internal/metrics` | Shared types, the server list, keys, config, token estimates, metric names |
 | `test/e2e` | Tests of the gateway and fake servers together over real HTTP |
