@@ -108,9 +108,9 @@ func TestACountIsAlwaysInsideTheLimits(t *testing.T) {
 			t.Errorf("Count(%d) = %d, want %d", n, got, want)
 		}
 	}
-	// A Count made without the limits is zero servers, never more.
-	if got := (Count{}).Int(); got != 0 {
-		t.Errorf("the zero Count is %d servers, want 0", got)
+	// The only counts made without the limits are no servers at all.
+	if got := (Count{}).Int() + None().Int(); got != 0 {
+		t.Errorf("None and the zero Count are %d servers, want 0", got)
 	}
 }
 

@@ -137,12 +137,16 @@ func (l Limits) Min() int { return l.min }
 // Max is the largest number of servers allowed.
 func (l Limits) Max() int { return l.max }
 
-// Count turns any number into a number of servers inside the limits. It is
-// the only way to make a Count, so a Count is always one that is allowed.
+// Count turns any number into a number of servers inside the limits.
 func (l Limits) Count(n int) Count { return Count{n: min(max(n, l.min), l.max)} }
 
-// Count is a number of servers that is inside the limits.
+// Count is a number of servers that is allowed. There are two ways to make
+// one: Limits.Count, which is always inside the limits, and None.
 type Count struct{ n int }
+
+// None is no servers at all. It is the one count that may be below the
+// fewest allowed, and it is for the spending cap, which stops everything.
+func None() Count { return Count{} }
 
 // Int is the number.
 func (c Count) Int() int { return c.n }

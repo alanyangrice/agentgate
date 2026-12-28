@@ -148,6 +148,21 @@ func TestTheSpendingCapStopsEverything(t *testing.T) {
 	}
 }
 
+// The autoscaler knows what it has spent without the gateway, so a gateway
+// that cannot be reached must not switch the money limit off.
+func TestTheSpendingCapHoldsWhenCountsAreMissing(t *testing.T) {
+	cfg := testConfig(t, 1, 3)
+	cfg.SpendingCap = 10
+	obs := Observation{At: t0, Stale: true, Servers: fleet(Ready, Ready), Spent: 10}
+	if d, _ := Decide(cfg, Fixed(2), obs, Memory{}); d.Want.Int() != 0 || d.Reason != CapReached {
+		t.Errorf("counts missing and the cap reached: want = %d (%v), want 0 (cap_reached)", d.Want.Int(), d.Reason)
+	}
+	obs.Spent = 9.99
+	if d, _ := Decide(cfg, Fixed(0), obs, Memory{}); d.Want.Int() != 2 || d.Reason != StaleCounts {
+		t.Errorf("counts missing under the cap: want = %d (%v), want 2 (stale_counts)", d.Want.Int(), d.Reason)
+	}
+}
+
 func TestNoCapMeansNoCap(t *testing.T) {
 	cfg := testConfig(t, 0, 3)
 	d, _ := Decide(cfg, Fixed(2), Observation{At: t0, Servers: fleet(Ready), Spent: 1e9}, Memory{})
