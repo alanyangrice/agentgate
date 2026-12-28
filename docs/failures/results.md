@@ -139,11 +139,20 @@ Read it with `redis-cli XRANGE gateway:dead_letters - +`.
 
 ## 10. Redis is stopped under load
 
-All 16 replies arrived whole: the four that were streaming, the four that were waiting, and the eight sent while Redis was gone. `/debug/admission` kept answering. Nothing was held afterwards. A request sent after Redis came back got a whole reply. The gateway's log said that the ledger could not be reached, and later that it was back.
+| Redis | Replies | The last of the eight sent while it was lost took | The gateway's slots in Redis before, during, after |
+| --- | --- | --- | --- |
+| Stops | 16 of 16 whole | 4.09 s | 4, none, 2 |
+| Stays up and stops answering | 16 of 16 whole | 4.44 s | 4, none, 2 |
+
+All 16 replies arrived whole both times: the four that were streaming, the four that were waiting, and the eight sent while Redis was lost. `/debug/admission` kept answering. Nothing was held afterwards. Sixteen one-second replies on four slots take four seconds, so the stopped Redis cost the clients nothing that can be measured.
+
+Before Redis was lost, it recorded the four slots in use. While it was lost the gateway could not renew its list, and after the two-second lease the list was gone from Redis. When Redis came back, two more clients asked, and their two slots appeared in Redis while the replies were still running.
 
 **Nothing was lost, because Redis never held the line.** A waiting request is an open connection to one gateway, so the line stays in that gateway's memory. Redis holds only a copy of which slots each gateway has taken. While Redis was gone, the gateway decided from its own list, in the same order as before. With one gateway its own list is the whole truth.
 
-**Coming back needed no repair.** The gateway's next call published its whole list again. That would also work if Redis had restarted empty.
+**Coming back needed no repair.** The gateway keeps trying Redis in the background, and the first call that gets through publishes its whole list again. Redis had in fact forgotten the gateway by then, which is the same as a Redis that restarted empty.
+
+**A Redis that stops answering is worse than one that stops.** A stopped Redis refuses a connection at once, so the gateway knows at once. One that has stopped answering holds each call until the gateway's own limit of one second runs out. Only the call that is under way when Redis freezes has to wait that out. After it the gateway serves from its own list and tries Redis only in the background. In this run the last reply arrived about a third of a second later than with a stopped Redis. A dependency that is slow costs more than one that is down, and only a time limit on every call turns the first into the second.
 
 **With two gateways this would not be safe.** Each one would count only its own slots, and together they could give out every slot twice. A server would be overfilled, which is the mistake of scenarios 4 and 5. What two gateways should do while Redis is down is a phase 3 question.
 
@@ -153,7 +162,7 @@ All 16 replies arrived whole: the four that were streaming, the four that were w
 | --- | --- | --- |
 | One of four slots kept for people (the test) | 0.05 s | 17 |
 | No slot kept for people | 1.04 s | 12 |
-| The person asks with the swarm's key | 5.15 s | 0 |
+| The person asks with the swarm's key (one slot still kept for people) | 6.21 s | 0 |
 
 The swarm finished in every run, and all 20 replies arrived whole.
 
@@ -161,7 +170,7 @@ The swarm finished in every run, and all 20 replies arrived whole.
 
 **Going first in line is not enough.** With no slot kept, the person still went ahead of all the waiting swarm requests, and still had to wait for a running swarm reply to finish. Here that is one second. A real agent's reply can run for minutes. A priority line shortens the wait to one reply. Only a free slot removes it.
 
-**Without priority the person is one more agent.** With the swarm's key the question waited behind all twenty requests.
+**Without priority the person is one more agent.** With the swarm's key the question waited behind all twenty requests, which ran three at a time while the slot kept for people stood empty.
 
 **What the kept slot costs.** The swarm ran three at a time, and its 20 replies took about seven seconds where four at a time takes five. That slot is idle whenever no person is asking.
 

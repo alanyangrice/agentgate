@@ -259,52 +259,75 @@ func TestRequestThatAlwaysFailsIsKeptAsADeadLetter(t *testing.T) {
 	c.wantNothingHeld()
 }
 
-// Scenario 10. Redis stops while requests are running and more keep
-// arriving, and later comes back.
+// Scenario 10. The gateway loses Redis while requests are running and
+// more keep arriving, and later gets it back. Redis is lost in two ways:
+// it stops, or it stays up and stops answering.
 //
 // What must hold: replies already streaming finish whole, new requests
 // are still served, the operator's view of the line still works, and
-// nothing is left held once the load ends.
+// nothing is left held once the load ends. The gateway's slots are in
+// Redis before, are gone from it while it is lost, and are back after.
 func TestRedisStoppedUnderLoad(t *testing.T) {
 	const replyTokens = 100
-	addr, _ := testRedis(t)
-	redisLink, url := linkTo(t, addr)
-	c := start(t, setup{servers: 2, slots: 2, redis: url, leaseSeconds: 2})
-	c.behaveAll(fakeserver.Behavior{ReplyTokens: replyTokens, TokensPerSecond: 100}) // 1 second a reply
+	for name, lose := range map[string]func(*link){
+		"it stops":                        (*link).cut,
+		"it stays up and stops answering": (*link).freeze,
+	} {
+		t.Run(name, func(t *testing.T) {
+			addr, rdb := testRedis(t)
+			redisLink, url := linkTo(t, addr)
+			c := start(t, setup{servers: 2, slots: 2, redis: url, leaseSeconds: 2})
+			c.behaveAll(fakeserver.Behavior{ReplyTokens: replyTokens, TokensPerSecond: 100}) // 1 second a reply
 
-	t.Log("8 clients ask at once: 4 replies stream, 4 requests wait")
-	before := c.chatAll(context.Background(), 8, laptopKey, "before")
-	c.eventually("four replies have started and four requests wait", func() bool {
-		snap, err := c.line()
-		return err == nil && snap.Waiting == 4 && c.counted("gateway_time_to_first_token_seconds_count") == 4
-	})
+			t.Log("8 clients ask at once: 4 replies stream, 4 requests wait")
+			before := c.chatAll(context.Background(), 8, laptopKey, "before")
+			c.eventually("four replies have started and four requests wait", func() bool {
+				snap, err := c.line()
+				return err == nil && snap.Waiting == 4 && c.counted("gateway_time_to_first_token_seconds_count") == 4
+			})
+			c.eventually("the 4 slots in use are recorded in Redis", func() bool { return slotsInRedis(t, rdb) == 4 })
 
-	t.Log("Redis stops")
-	redisLink.cut()
-	t.Log("8 more clients ask while Redis is down")
-	during := c.chatAll(context.Background(), 8, laptopKey, "during")
-	if _, err := c.line(); err != nil {
-		t.Errorf("the gateway's view of the line while Redis is down: %v, want it to answer", err)
-	}
-	for _, r := range c.collect(before, 8, 30*time.Second) {
-		if !r.whole(replyTokens) {
-			t.Errorf("a request from before Redis stopped: %v, want a whole reply", r)
-		}
-	}
-	for _, r := range c.collect(during, 8, 30*time.Second) {
-		if !r.whole(replyTokens) {
-			t.Errorf("a request sent while Redis was down: %v, want a whole reply", r)
-		}
-	}
-	t.Log("all 16 replies arrived whole")
-	c.wantNothingHeld()
+			t.Log("the gateway loses Redis")
+			lose(redisLink)
+			t.Log("8 more clients ask while Redis is lost")
+			during := c.chatAll(context.Background(), 8, laptopKey, "during")
+			if _, err := c.line(); err != nil {
+				t.Errorf("the gateway's view of the line while Redis is lost: %v, want it to answer", err)
+			}
+			for _, r := range c.collect(before, 8, 30*time.Second) {
+				if !r.whole(replyTokens) {
+					t.Errorf("a request from before Redis was lost: %v, want a whole reply", r)
+				}
+			}
+			slowest := time.Duration(0)
+			for _, r := range c.collect(during, 8, 30*time.Second) {
+				if !r.whole(replyTokens) {
+					t.Errorf("a request sent while Redis was lost: %v, want a whole reply", r)
+				}
+				slowest = max(slowest, r.took)
+			}
+			t.Logf("all 16 replies arrived whole; the last of the 8 sent while Redis was lost took %v", slowest.Round(10*time.Millisecond))
+			c.wantNothingHeld()
+			// The gateway could not renew its list, so the list ran out.
+			c.eventually("the gateway's list is gone from Redis", func() bool {
+				n, err := rdb.Exists(context.Background(), "gateway:slots").Result()
+				return err == nil && n == 0
+			})
 
-	t.Log("Redis comes back")
-	redisLink.restore()
-	if r := c.chat(context.Background(), laptopKey, "after"); !r.whole(replyTokens) {
-		t.Errorf("a request after Redis came back: %v, want a whole reply", r)
+			t.Log("Redis comes back, and 2 clients ask for a long reply")
+			redisLink.restore()
+			c.behaveAll(fakeserver.Behavior{ReplyTokens: 3 * replyTokens, TokensPerSecond: 100})
+			after := c.chatAll(context.Background(), 2, laptopKey, "after")
+			c.eventually("the gateway records its 2 slots in Redis again", func() bool { return slotsInRedis(t, rdb) == 2 })
+			t.Log("the gateway's 2 slots are in Redis again")
+			for _, r := range c.collect(after, 2, 30*time.Second) {
+				if !r.whole(3 * replyTokens) {
+					t.Errorf("a request after Redis came back: %v, want a whole reply", r)
+				}
+			}
+			c.wantNothingHeld()
+		})
 	}
-	c.wantNothingHeld()
 }
 
 // Scenario 11. A swarm of 20 requests fills every slot it may take, and a

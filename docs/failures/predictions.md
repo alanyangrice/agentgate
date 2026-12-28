@@ -92,7 +92,7 @@ One model server. A client asks for a 50-token reply. After 5 tokens the server 
 
 - What should the client see, and how does it tell this from a complete reply?
 - What does the gateway count the request as?
-- Why can the gateway not try the request again on its own?
+- What can the gateway do about it by itself?
 
 Your prediction:
 
@@ -143,10 +143,14 @@ REDIS_URL=redis://localhost:6379/0 go test ./test/failure -run TestRequestThatAl
 
 ### 10. Redis is stopped under load
 
-Two model servers with two slots each, and the slots are recorded in Redis. Eight clients ask at once, so four replies stream and four requests wait. Each reply takes a second. Then the gateway loses Redis. Eight more clients ask while it is gone. Later Redis comes back.
+Two model servers with two slots each, and the slots are recorded in Redis. Eight clients ask at once, so four replies stream and four requests wait. Each reply takes a second. Then the gateway loses Redis. Eight more clients ask while it is gone. Later Redis comes back and two more clients ask.
+
+The test does this twice. The first time Redis stops, so the gateway's connections are refused. The second time Redis stays up and stops answering, so the gateway's calls are accepted and never return.
 
 - Do the replies in flight finish? Are the new requests served?
 - What does the gateway use to decide who runs while Redis is gone?
+- What is in Redis before, during and after?
+- Which of the two ways of losing Redis is worse for a client, and why?
 - What could go wrong during that time if there were two gateways?
 
 Your prediction:
@@ -155,7 +159,7 @@ Your prediction:
 REDIS_URL=redis://localhost:6379/0 go test ./test/failure -run TestRedisStoppedUnderLoad -v
 ```
 
-The test cuts the connection between the gateway and Redis and leaves Redis running, so that other tests can share it. The gateway cannot tell the difference.
+The test stands between the gateway and Redis and cuts or freezes that connection. Redis itself keeps running, so that other tests can share it.
 
 ### 11. A person asks a quick question while a 20-agent swarm fills the servers
 
