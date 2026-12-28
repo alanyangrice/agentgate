@@ -159,6 +159,15 @@ What the numbers say:
 - A fixed time as the margin makes a short question wait for a busy server to save a few milliseconds of reading. The person's question repeats, so it has a server of its own, and it waited up to the whole margin for it. A multiple of the reading has no such case: little to read again means little to wait for.
 - Between 3 and 7 nothing changes, and 1 is too little. 3 is the smallest value that reached the ceiling.
 
+The same with long replies, where a full server stays full: replies of 3 seconds and prompts read at 2,000 tokens a second, for 60 seconds (`LOAD_REPLY_SPEED=10 LOAD_READ_SPEED=2000 DURATION=60s`).
+
+| `move_margin` | 6 agents | 8 agents | 12 agents |
+| --- | --- | --- | --- |
+| 0 | 80%, 241 ms | 72%, 774 ms | 58%, 2,694 ms |
+| 3 | 80%, 241 ms | 77%, 727 ms | 74%, 2,511 ms |
+
+The worst case of the margin is not in these tables. When a conversation's server stays full and another server is free, the request waits up to (1 + `move_margin`) times the extra reading before it moves: at 3, up to 3.2 seconds to save 0.8. The line's guess of the wait shortens that only when it has seen how long replies take. Open question 11 has the numbers for a long conversation.
+
 Two limits of the measurement. With two servers of four slots the margin made no difference (80% with 0 and with 3), so it matters more the more servers there are. And when the servers' memory cannot hold the agents' conversations at all, which is the default shape of `make load`, about 1% is found cached under every rule: routing cannot save a cache that is too small, and that is a signal for adding servers (phase 4). All of it is on fake servers. The reading speed and the margin are to be measured again on a real GPU (open question 11).
 
 ## What the skeleton does not do

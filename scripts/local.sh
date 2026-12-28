@@ -9,6 +9,10 @@
 #   LOAD_SERVERS, LOAD_SLOTS, LOAD_CACHE_TOKENS   how many model servers,
 #       and the slots and memory of each (default 2, 8 and 8000)
 #   LOAD_AGENTS   how many agents run at once (default 20)
+#   LOAD_REPLY_SPEED, LOAD_READ_SPEED   tokens a second at which a model
+#       server writes its reply and reads prompt it has not cached
+#       (default 200 and 20000)
+#   DURATION      how long the load runs (default 20s)
 #   MOVE_MARGIN   routing.move_margin in the gateway's config
 #
 #   scripts/local.sh run      start them and leave them running until Ctrl-C
@@ -74,9 +78,10 @@ if [ "$mode" = load ]; then
   done
   # These servers read faster than the ones "make run" starts, and the
   # routing rule is told so.
-  sed -i -e "s/prompt_tokens_per_second: 5000/prompt_tokens_per_second: 20000/" \
+  read_speed="${LOAD_READ_SPEED:-20000}"
+  sed -i -e "s/prompt_tokens_per_second: 5000/prompt_tokens_per_second: $read_speed/" \
     ${MOVE_MARGIN:+-e "s/move_margin: .*/move_margin: $MOVE_MARGIN/"} "$work/config.yaml"
-  fake=(-reply-tokens 64 -tokens-per-second 200 -prompt-tokens-per-second 20000 -cache-tokens "${FAKE_CACHE_TOKENS:-$memory}")
+  fake=(-reply-tokens 64 -tokens-per-second "${LOAD_REPLY_SPEED:-200}" -prompt-tokens-per-second "$read_speed" -cache-tokens "${FAKE_CACHE_TOKENS:-$memory}")
 fi
 start_fake() { # start_fake <number> <port>: runs one model server and sets $fake_pid
   "$work/fakeserver" -addr "127.0.0.1:$2" -id "fake-$1" -url "http://127.0.0.1:$2" "${fake[@]}" 2>> "$work/fake-$1.log" &

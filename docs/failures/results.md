@@ -16,11 +16,11 @@ Observed on 28 Dec 2026 on phase 1 as merged: one gateway, the priority waiting 
 
 Afterwards the gateway held no slot and no tokens. No client hung.
 
-**The two that were waiting were sent to the dead server first.** When the killed server's two replies ended, its two slots were freed. The line gave them to the next two requests, and it picks the server with the most free room. A dead server always has the most free room. Both were refused at once ("connection refused"). Neither had been sent any of its reply, so the gateway put each one back in line and told the line to avoid the dead server. They waited three seconds for the two replies on the live server to finish, then ran there for three more.
+**The two that were waiting were sent to the dead server first.** When the killed server's two replies ended, its two slots were freed. The line gave them to the next two requests, because the dead server was now the only one with a free slot, and nothing had taken it off the list. Both were refused at once ("connection refused"). Neither had been sent any of its reply, so the gateway put each one back in line and told the line to avoid the dead server. They waited three seconds for the two replies on the live server to finish, then ran there for three more.
 
 **Before the gateway retried, those two failed.** They got `502 upstream_error` within a few milliseconds of the kill, although a healthy server was running. Until something marks a dead server as dead, it swallows every request sent its way, faster than a healthy server could, because failing is quick. This is why the review of the skeleton found that one dead server took the whole gateway down (six of six requests failed).
 
-**Retries hide the dead server. They do not remove it.** Every new request is still sent there first and pays one refused try, which shows as `gateway_server_failures_total` climbing while clients see nothing. Health checks that drop a dead server from the list are phase 3. The two replies that had already begun cannot be retried without the client noticing, because their first tokens were already sent. Hiding that is the failover work of phase 3.
+**Retries hide the dead server. They do not remove it.** A new request is still sent there whenever it is the server with room, or the one the request's conversation prefers, and pays one refused try, which shows as `gateway_server_failures_total` climbing while clients see nothing. Since phase 3 a server that registered itself is dropped from the list after three seconds of silence (design note 15). The servers in this scenario are named in the config file, and those are never dropped. Dropping a server because its requests fail is part of the failover work. The two replies that had already begun cannot be retried without the client noticing, because their first tokens were already sent. Hiding that is the failover work of phase 3.
 
 ## 2. The gateway is killed while replies stream through it
 
@@ -69,18 +69,20 @@ With the true number, the gateway let two requests through at a time and neither
 
 | Model servers really hold | Requests finished in 20 s | Swarm, 95th percentile | Swarm, slowest | Person, average | Waited inside a server | Preempted |
 | --- | --- | --- | --- | --- | --- | --- |
-| 8,000 tokens (what the gateway is told) | 970 | 0.54 s | 0.62 s | 0.03 s | 0 | 0 |
-| 4,000 tokens | 575 | 0.94 s | 1.06 s | 0.15 s | 283 of 287 on one server | 0 on that server |
+| 8,000 tokens (what the gateway is told) | 850 | 0.68 s | 0.71 s | 0.03 s | 0 | 0 |
+| 4,000 tokens | 484 | 1.24 s | 1.38 s | 0.20 s | 243 of 247 on one server | 1 on that server |
 
 No request failed in either run. With half the memory, a little over half as many requests finished and a swarm request took almost twice as long.
 
-**Almost every request waited twice.** The gateway believed there was room, so it gave out slots freely, and the requests then queued again inside the model servers. 283 of the 287 requests on one server could not start when they arrived.
+These numbers were measured again after the fake's prompt cache was limited by its memory (phase 3). At these sizes a server can no longer keep the agents' conversations, so almost nothing is found cached (2% of prompt tokens) and both rows are slower than they were when the fake remembered everything.
 
-**The person waited five times as long, though the gateway put them first.** In the first run the person's question goes to the front of the gateway's line and is answered in 0.03 seconds, which is what it takes on an idle server. In the second run it still goes to the front of the gateway's line, and then waits inside the model server behind swarm requests that got there first: 0.15 seconds on average and 0.32 at worst. The line inside a model server is first come, first served, and by then the gateway has no say. An overfilled server quietly weakens the fairness rule.
+**Almost every request waited twice.** The gateway believed there was room, so it gave out slots freely, and the requests then queued again inside the model servers. 243 of the 247 requests on one server could not start when they arrived.
+
+**The person waited seven times as long, though the gateway put them first.** In the first run the person's question goes to the front of the gateway's line and is answered in 0.03 seconds, which is what it takes on an idle server. In the second run it still goes to the front of the gateway's line, and then waits inside the model server behind swarm requests that got there first: 0.20 seconds on average and 0.44 at worst. The line inside a model server is first come, first served, and by then the gateway has no say. An overfilled server quietly weakens the fairness rule.
 
 **It reports no errors.** Every reply arrived whole and every status was `200`. A dashboard of error rates would show a healthy cluster. The signs are requests waiting inside the model servers, the preemption count, and request times.
 
-**No preemptions, because replies here are short.** A preemption needs running replies to outgrow memory. In this load a reply is 30 tokens on a prompt of over a thousand, so requests failed to start and none had to be preempted. Long replies on a full server would shift the balance toward preemptions, as in scenario 4.
+**Almost no preemptions, because replies here are short.** A preemption needs running replies to outgrow memory. In this load a reply is 30 tokens on a prompt of over a thousand, so requests failed to start and only one or two in a run had to be preempted. Long replies on a full server would shift the balance toward preemptions, as in scenario 4.
 
 ## 6. A model server fails the way vLLM does
 
@@ -108,7 +110,7 @@ With the limit on silence set to 500 ms, the client saw `200`, the first five to
 
 No client noticed anything except time. Every failure came before any reply text, so the gateway tried the request again on the other server.
 
-**Ten of twelve requests went to the broken server first.** A server that fails fast gives its slot back at once, so it always has the most free room, and the line keeps choosing it. Each of those requests paid for a failed try and a wait of up to a quarter of a second before the next one.
+**Ten of twelve requests went to the broken server first.** A server that fails fast gives its slot back at once, so it always has room. When two servers have room, a hash of the conversation picks one (design note 16). The twelve clients here send the same prompt, so to the line they are one conversation, and its hash puts the broken server first. With twelve different prompts about half would be expected to try it first. That was not measured. Each of those requests paid for a failed try and a wait of up to a quarter of a second before the next one.
 
 **The silent server spoiled only two tries, and it is still the worst of the three.** Its two slots stayed taken by the two requests that were stuck on it, so the line sent everyone else to the healthy server. But those two clients waited out the whole limit on silence before their second try. Here that was 300 ms. With the default it is two minutes.
 
@@ -188,4 +190,4 @@ The model servers stopped generating as soon as the gateway died, as in scenario
 
 ## What the fake model server assumes
 
-These results are only as true as the fake. It follows the rules of vLLM's scheduler as read from its source on 28 Dec 2026: a request starts only when its whole prompt fits, requests start in order of arrival, a running request that cannot grow makes the newest running request give way, and a preempted request goes to the front of the line and is computed again from the start. It also assumes that a repeated start of a prompt costs no time to read. None of this has been checked on a real GPU. That check belongs to phase 2.
+These results are only as true as the fake. It follows the rules of vLLM's scheduler as read from its source on 28 Dec 2026: a request starts only when its whole prompt fits, requests start in order of arrival, a running request that cannot grow makes the newest running request give way, and a preempted request goes to the front of the line and is computed again from the start. It also assumes that a repeated start of a prompt costs no time to read, and that the cache shares the server's memory and lets go of what was used longest ago. None of this has been checked on a real GPU. That check belongs to phase 2.
