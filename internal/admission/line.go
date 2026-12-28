@@ -46,9 +46,13 @@ type Policy struct {
 	// conversation goes back to the server that holds it only when that
 	// server has room.
 	PromptTokensPerSecond float64
-	// MoveMargin is how much sooner another server must be expected to
-	// answer before a conversation leaves the server that holds it.
-	MoveMargin time.Duration
+	// MoveMargin is how clear the gain must be before a conversation
+	// leaves the server that holds it: another server must be expected
+	// to answer sooner by more than MoveMargin times the extra reading
+	// the move costs. It is a multiple and not a length of time, so that
+	// a conversation that costs little to read again never waits long
+	// (route.go). At 0 a conversation moves for any gain.
+	MoveMargin float64
 }
 
 // Held is one slot a gateway holds on a server.

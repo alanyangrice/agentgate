@@ -259,7 +259,7 @@ func TestConversationPushedOutOfMemoryIsNoLongerCached(t *testing.T) {
 	if n := cached(opening("second") + next); n < 90 {
 		t.Fatalf("with two conversations in memory, the second one's next turn found %d tokens cached, want its opening", n)
 	}
-	cached(opening("third")) // the first conversation is the one used longest ago
+	cached(opening("third"))                          // the first conversation is the one used longest ago
 	if n := cached(opening("first") + next); n > 10 { // every opening starts with the same few bytes of JSON
 		t.Errorf("the conversation pushed out of memory still had %d tokens cached, want about none", n)
 	}

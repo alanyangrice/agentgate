@@ -346,8 +346,9 @@ func Run(t *testing.T, newAdmitter Factory) {
 
 	t.Run("a conversation waits for the busy server that holds it rather than move for a small gain, and a new agent does not", func(t *testing.T) {
 		p := policy
-		p.MoveMargin = time.Hour // nothing is a clear enough gain
-		a := build(t, two, p)    // one slot each
+		p.PromptTokensPerSecond = 1000 // moving x's second turn adds 0.1 s of reading
+		p.MoveMargin = 1000            // and the gain must be a thousand times that
+		a := build(t, two, p)          // one slot each
 		done(read(t, a, turn("x", 1), "a"))
 		done(read(t, a, turn("y", 1), "b"))
 		busy := read(t, a, turn("z", 1), "a") // a is full, and it has read the shared instructions
@@ -424,6 +425,24 @@ func Run(t *testing.T, newAdmitter Factory) {
 			t.Fatalf("x's second turn never left the line: %v", got.err)
 		}
 		on(t, got.lease, "b", "a never had room")
+	})
+
+	t.Run("a conversation that costs little to read again does not wait for its busy server", func(t *testing.T) {
+		p := policy
+		p.PromptTokensPerSecond = 1_000_000 // moving x's second turn adds 0.1 ms of reading
+		p.MoveMargin = 1000                 // so a gain of 0.1 s is clear enough
+		a := build(t, pair, p)
+		done(read(t, a, turn("x", 1), "a"))
+		done(read(t, a, turn("y", 1), "b"))
+		read(t, a, turn("p", 1), "a")
+		read(t, a, turn("q", 1), "a") // a is full, and stays full
+
+		start := time.Now()
+		next := admit(t, a, turn("x", 2))
+		on(t, next, "b", "a never had room")
+		if waited := time.Since(start); waited > 2*time.Second {
+			t.Fatalf("x waited %v for a busy server to save 0.1 ms of reading", waited)
+		}
 	})
 
 	t.Run("a conversation a server no longer has room to hold is not waited for there", func(t *testing.T) {
