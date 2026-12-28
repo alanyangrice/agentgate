@@ -348,6 +348,57 @@ func TestServerOnTrialIsBackInServiceWhenItBeginsAReply(t *testing.T) {
 	}
 }
 
+// A server breaks while it is writing a long reply: every new request fails
+// there, and the reply that was already running still ends well. That old
+// reply says nothing about how the server is now, so when it ends the
+// server must stay set aside.
+func TestReplyThatWasAlreadyRunningDoesNotPutABrokenServerBack(t *testing.T) {
+	c := startCluster(t, setup{
+		servers: 2, slots: 2, tries: 3, behavior: fakeserver.Behavior{ReplyTokens: 40, TokensPerSecond: 20}, // two seconds a reply
+		setAside: registry.Limits{SetAsideAfter: 3, SetAsideFor: time.Minute},
+	})
+	old := make(chan stream, 1)
+	go func() {
+		resp, err := c.do(context.Background(), laptopKey, question(0))
+		if err != nil {
+			old <- stream{}
+			return
+		}
+		defer resp.Body.Close()
+		old <- readStream(t, resp.Body)
+	}()
+	eventually(t, "the long reply is running", func() bool { return c.fakes[0].Stats().InFlight+c.fakes[1].Stats().InFlight == 1 })
+	sick, well, id := c.fakes[0], c.fakes[1], core.ServerID("fake-1")
+	if well.Stats().InFlight == 1 {
+		sick, well, id = well, sick, "fake-2"
+	}
+
+	// It breaks for new requests. The other server answers them quickly.
+	sick.SetBehavior(fakeserver.Behavior{FailStatus: http.StatusInternalServerError})
+	well.SetBehavior(fakeserver.Behavior{ReplyTokens: 5})
+	for i := 1; sick.Stats().Refused < 3; i++ {
+		if i == 200 {
+			t.Fatalf("after 200 requests the broken server has been tried only %d times", sick.Stats().Refused)
+		}
+		resp := c.chat(t, context.Background(), laptopKey, question(i))
+		if got := readStream(t, resp.Body); got.text != fakeserver.Reply(5) || !got.done {
+			t.Fatalf("request %d got %q done=%v, want a whole reply from the other server", i, got.text, got.done)
+		}
+		resp.Body.Close()
+	}
+	if s := c.servers(t)[id]; s.State != registry.SetAside || s.Running != 1 {
+		t.Fatalf("the broken server is shown as %q with %d running, want set_aside with its old reply still running", s.State, s.Running)
+	}
+
+	if got := <-old; got.text != fakeserver.Reply(40) || !got.done {
+		t.Fatalf("the reply that was already running got %q done=%v, want it whole", got.text, got.done)
+	}
+	eventually(t, "the old reply is no longer counted as running", func() bool { return c.servers(t)[id].Running == 0 })
+	if s := c.servers(t)[id]; s.State != registry.SetAside {
+		t.Errorf("after its old reply ended well the broken server is shown as %q, want it still set_aside", s.State)
+	}
+}
+
 // A client that hangs up says nothing about the server. Clients leaving in
 // the middle of their replies must not get a healthy server set aside.
 func TestClientsLeavingDoNotGetAServerSetAside(t *testing.T) {
