@@ -258,6 +258,10 @@ func (m *Line) run() {
 		t := time.NewTicker(m.every)
 		defer t.Stop()
 		tick = t.C
+		// Look at the ledger once before anything else, so that a
+		// gateway that has just started already shows the slots that
+		// others hold, such as those of the gateway it replaced.
+		m.dispatch(true)
 	}
 	for {
 		renew := false

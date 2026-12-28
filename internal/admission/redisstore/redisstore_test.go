@@ -82,6 +82,18 @@ func TestASecondGatewayWaitsForASlotTheFirstOneHolds(t *testing.T) {
 	}
 }
 
+func TestAGatewayThatHasJustStartedShowsTheSlotsOthersHold(t *testing.T) {
+	rdb := redistest.ClientDB(t, 2)
+	servers := []core.Server{{ID: "a", URL: "http://a", Slots: 2, CacheTokens: 1000}}
+	admit(t, gateway(t, rdb, servers, time.Hour), "r1")
+
+	// No renewal and no request happens at the new gateway during the test.
+	started := gatewayRenewing(t, rdb, servers, time.Hour, time.Hour)
+	eventually(t, "the new gateway shows the slot", func() bool {
+		return snapshot(t, started).Servers[0].SlotsInUse == 1
+	})
+}
+
 func TestACrashedGatewaysSlotsFreeThemselvesWhenTheLeaseRunsOut(t *testing.T) {
 	rdb := redistest.ClientDB(t, 2)
 	servers := []core.Server{{ID: "a", URL: "http://a", Slots: 1, CacheTokens: 1000}}
