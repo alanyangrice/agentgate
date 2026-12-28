@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -486,36 +487,67 @@ func testRedis(t *testing.T) (addr string, client *redis.Client) {
 	return client.Options().Addr, client
 }
 
-// link is a connection to Redis that a test can cut and restore. The
-// gateway is given the link's address and never talks to Redis directly,
-// so cutting the link looks to it exactly like Redis stopping, without the
+// slotsInRedis is how many slots the gateways have recorded in Redis, as
+// "redis-cli HGETALL gateway:slots" shows them.
+func slotsInRedis(t *testing.T, rdb *redis.Client) int {
+	t.Helper()
+	lists, err := rdb.HGetAll(context.Background(), "gateway:slots").Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, list := range lists {
+		var gateway struct {
+			Held []json.RawMessage `json:"held"`
+		}
+		// A gateway that holds nothing is written with {} for its list,
+		// which does not decode as a list. That counts as no slots.
+		_ = json.Unmarshal([]byte(list), &gateway)
+		n += len(gateway.Held)
+	}
+	return n
+}
+
+// link is a connection to Redis that a test can cut, freeze and restore.
+// The gateway is given the link's address and never talks to Redis
+// directly. Cutting the link looks to it like Redis stopping, and freezing
+// it looks like a Redis that is up and has stopped answering, without the
 // test having to stop a Redis that other tests are using.
 type link struct {
 	t      *testing.T
 	target string
 	addr   string
-	listen net.Listener
-	conns  chan net.Conn // every connection opened through the link
+
+	mu     sync.Mutex
+	listen net.Listener  // nil while the link is cut
+	conns  []net.Conn    // every connection open through the link
+	thawed chan struct{} // closed unless the link is frozen
 }
 
 // linkTo opens a link to the Redis at target and returns it with the URL
 // a gateway should use.
 func linkTo(t *testing.T, target string) (*link, string) {
 	t.Helper()
-	l := &link{t: t, target: target, addr: freeAddr(t), conns: make(chan net.Conn, 1024)}
+	l := &link{t: t, target: target, addr: freeAddr(t)}
 	l.restore()
 	t.Cleanup(l.cut)
 	return l, fmt.Sprintf("redis://%s/%d", l.addr, redisDB)
 }
 
-// restore starts passing connections through.
+// restore starts passing connections through, as a Redis that has just
+// started would: connections from before are gone.
 func (l *link) restore() {
 	l.t.Helper()
+	l.cut()
 	listen, err := net.Listen("tcp", l.addr)
 	if err != nil {
 		l.t.Fatal(err)
 	}
-	l.listen = listen
+	thawed := make(chan struct{})
+	close(thawed)
+	l.mu.Lock()
+	l.listen, l.thawed = listen, thawed
+	l.mu.Unlock()
 	go func() {
 		for {
 			in, err := listen.Accept()
@@ -527,23 +559,67 @@ func (l *link) restore() {
 				_ = in.Close()
 				continue
 			}
-			l.conns <- in
-			l.conns <- out
-			go func() { _, _ = io.Copy(out, in); _ = out.Close() }()
-			go func() { _, _ = io.Copy(in, out); _ = in.Close() }()
+			l.mu.Lock()
+			if l.listen != listen { // cut while this connection was being set up
+				l.mu.Unlock()
+				_ = in.Close()
+				_ = out.Close()
+				continue
+			}
+			l.conns = append(l.conns, in, out)
+			l.mu.Unlock()
+			go l.pass(out, in)
+			go l.pass(in, out)
 		}
 	}()
 }
 
-// cut closes every connection and refuses new ones.
-func (l *link) cut() {
-	_ = l.listen.Close()
+// pass copies what arrives on from to to, and holds it back while the link
+// is frozen.
+func (l *link) pass(to, from net.Conn) {
+	defer func() { _ = to.Close() }()
+	buf := make([]byte, 32<<10)
 	for {
-		select {
-		case c := <-l.conns:
-			_ = c.Close()
-		default:
+		n, err := from.Read(buf)
+		l.mu.Lock()
+		thawed := l.thawed
+		l.mu.Unlock()
+		<-thawed
+		if n > 0 {
+			if _, err := to.Write(buf[:n]); err != nil {
+				return
+			}
+		}
+		if err != nil {
 			return
 		}
 	}
+}
+
+// cut closes every connection and refuses new ones.
+func (l *link) cut() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.listen == nil {
+		return
+	}
+	_ = l.listen.Close()
+	l.listen = nil
+	for _, c := range l.conns {
+		_ = c.Close()
+	}
+	l.conns = nil
+	select {
+	case <-l.thawed:
+	default:
+		close(l.thawed) // let what was held back run into the closed connections
+	}
+}
+
+// freeze keeps every connection open, still accepts new ones, and passes
+// nothing on in either direction.
+func (l *link) freeze() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.thawed = make(chan struct{})
 }
