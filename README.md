@@ -12,11 +12,12 @@ This is the skeleton. One request can travel the whole path, and the seams where
 - One gateway key per source (laptop, phone, swarm), each mapped to a priority.
 - A waiting line that admits by tokens and by slots, kept in memory for now.
 - A client that disconnects stops generation on the model server and frees its slot.
-- A model server that fails or dies mid-reply produces a clear error, never a hung request.
+- A model server that fails before any of its reply reached the client is retried on another server, with backoff. The client sees one normal reply.
+- A model server that fails, dies or goes silent mid-reply produces a clear error, never a hung request.
 - Prometheus metrics from the first request: queue wait, time to first token, tokens, outcomes.
 - A fake model server whose speed, reply length and failures can be changed while it runs.
 
-Not built yet: the Redis waiting line with priorities and fairness, retries with backoff, timeouts, the dead-letter store, load tests and dashboards. [docs/design.md](docs/design.md) says where each one plugs in.
+Not built yet: the Redis waiting line with priorities and fairness, the dead-letter store, load tests and dashboards. [docs/design.md](docs/design.md) says where each one plugs in.
 
 ## Try it
 
