@@ -30,6 +30,7 @@ func Client(t *testing.T) *redis.Client {
 // each package that keeps state in Redis takes a number of its own:
 //
 //	2  internal/admission/redisstore
+//	3  test/failure
 func ClientDB(t *testing.T, db int) *redis.Client {
 	t.Helper()
 	url := os.Getenv("REDIS_URL")
