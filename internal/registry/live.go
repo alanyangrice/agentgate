@@ -9,9 +9,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -224,9 +227,91 @@ func (r *Live) Handler(key string) http.Handler {
 // model says Starting, and one that has been told to wind down says
 // Draining.
 //
+// The gateway's name may stand for several gateways: on Kubernetes one name
+// lists every gateway pod, and while the gateway is being replaced there
+// are two. Each gateway keeps its own list, so each must hear the
+// heartbeat. Announce looks the name up again every interval and keeps one
+// sender going for each address it finds. A gateway that has just started
+// is on the list before it takes its first request, and one that is
+// finishing its last replies still knows the servers it needs for them.
+//
 // vLLM does not do this by itself. On a real GPU machine a small program
 // beside vLLM would call Announce. The fake model server calls it directly.
 func Announce(ctx context.Context, gatewayURL, key string, self core.Server, state func() State, interval time.Duration, log *slog.Logger) {
+	senders := map[string]context.CancelFunc{} // by the address each one sends to
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+	lost := false
+	for {
+		found, err := resolve(ctx, gatewayURL)
+		// A name that cannot be looked up for a moment changes nothing:
+		// the senders there are carry on. Otherwise a hiccup of the name
+		// service would take every model server off every gateway's list.
+		if (err != nil) != lost && ctx.Err() == nil {
+			lost = err != nil
+			if lost {
+				log.Warn("cannot look up the gateway's name; trying again", "gateway", gatewayURL, "error", err)
+			}
+		}
+		if err == nil {
+			for addr, stop := range senders {
+				if !slices.Contains(found, addr) {
+					stop()
+					delete(senders, addr)
+				}
+			}
+			for _, addr := range found {
+				if _, ok := senders[addr]; !ok {
+					one, stop := context.WithCancel(ctx)
+					senders[addr] = stop
+					go announceTo(one, addr, key, self, state, interval, log)
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+// resolve turns the gateway's address into one address for every gateway
+// its name stands for. Tests replace it.
+var resolve = func(ctx context.Context, gatewayURL string) ([]string, error) {
+	u, err := url.Parse(gatewayURL)
+	if err != nil || u.Hostname() == "" {
+		// Not an address this can take apart. Send to it as it is, and
+		// let the sender report what is wrong with it.
+		return []string{gatewayURL}, nil
+	}
+	ips, err := net.DefaultResolver.LookupHost(ctx, u.Hostname())
+	if err != nil {
+		return nil, err
+	}
+	return addresses(u, ips), nil
+}
+
+// addresses is the gateway's address once for each of ips, with the IP in
+// place of the name.
+func addresses(u *url.URL, ips []string) []string {
+	out := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		one := *u
+		if port := u.Port(); port != "" {
+			one.Host = net.JoinHostPort(ip, port)
+		} else if strings.Contains(ip, ":") {
+			one.Host = "[" + ip + "]" // an IPv6 address needs brackets in a URL
+		} else {
+			one.Host = ip
+		}
+		out = append(out, one.String())
+	}
+	return out
+}
+
+// announceTo sends heartbeats to one gateway until ctx ends.
+func announceTo(ctx context.Context, gatewayURL, key string, self core.Server, state func() State, interval time.Duration, log *slog.Logger) {
 	client := &http.Client{Timeout: interval}
 	beat := func() error {
 		body, _ := json.Marshal(heartbeat{URL: self.URL, Slots: self.Slots, CacheTokens: self.CacheTokens, State: string(state())})
@@ -255,9 +340,9 @@ func Announce(ctx context.Context, gatewayURL, key string, self core.Server, sta
 		if err := beat(); (err != nil) != refused && ctx.Err() == nil {
 			refused = err != nil
 			if refused {
-				log.Warn("heartbeat to the gateway failed; trying again", "error", err)
+				log.Warn("heartbeat to the gateway failed; trying again", "gateway", gatewayURL, "error", err)
 			} else {
-				log.Info("the gateway has this model server on its list", "server", self.ID)
+				log.Info("the gateway has this model server on its list", "gateway", gatewayURL, "server", self.ID)
 			}
 		}
 		select {
