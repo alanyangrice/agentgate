@@ -135,6 +135,10 @@ func TestAServerThatDiedIsListedAsNotRunningAndCanBeStartedAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	pid := list(t, p)["gpu-1"].PID
+	if pid <= 0 {
+		// Process 0 means "everything in my group", this test included.
+		t.Fatalf("gpu-1 was started and is listed with process %d", pid)
+	}
 	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
 		t.Fatal(err)
 	}
