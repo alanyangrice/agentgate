@@ -176,32 +176,46 @@ func TestStalledReplySendsNothingMoreUntilTheCallerLeaves(t *testing.T) {
 // of a reply. The server must have counted that reply out by then, or its
 // own count would show one request too many for an instant.
 func TestReplyIsCountedOutBeforeItsClosingEventIsSent(t *testing.T) {
-	fake := New(Config{Behavior: Behavior{ReplyTokens: 3}})
-	ts := httptest.NewServer(fake.Handler())
-	defer ts.Close()
+	fake := countedAtDone(t, Behavior{ReplyTokens: 3}, func(s Stats) int { return s.Completed })
+	if s := fake.Stats(); s.PeakInFlight != 1 {
+		t.Fatalf("replies asked for one after another peaked at %d in flight, want 1", s.PeakInFlight)
+	}
+}
 
+// The same for a reply that fails in the middle the way vLLM's do. The
+// gateway frees the slot when it reads the error event.
+func TestFailedReplyIsCountedOutBeforeItsErrorEventIsSent(t *testing.T) {
+	countedAtDone(t, Behavior{ReplyTokens: 10, ErrorAfterTokens: 2}, func(s Stats) int { return s.Errored })
+}
+
+// countedAtDone asks for 200 streamed replies one after another and reads
+// the server's stats the moment each [DONE] arrives, before the connection
+// has ended. Each time nothing may be in flight, and ended, which picks the
+// count the reply belongs in, must have gone up by one.
+func countedAtDone(t *testing.T, b Behavior, ended func(Stats) int) *Server {
+	t.Helper()
+	fake := New(Config{Behavior: b})
+	ts := httptest.NewServer(fake.Handler())
+	t.Cleanup(ts.Close)
 	for i := range 200 {
 		resp := post(t, ts.URL+"/v1/chat/completions", streamBody)
 		r := openai.NewEventReader(resp.Body)
 		for {
 			data, err := r.Next()
 			if err != nil {
-				t.Fatalf("reply %d ended without [DONE]: %v", i, err)
+				t.Fatalf("reply %d ended without [DONE]: %v", i+1, err)
 			}
 			if string(data) == openai.Done {
 				break
 			}
 		}
-		// Asked before the connection has ended.
 		s := fake.Stats()
 		resp.Body.Close()
-		if s.InFlight != 0 || s.Completed != i+1 {
-			t.Fatalf("at the [DONE] of reply %d the server counts %d in flight and %d completed, want 0 and %d", i+1, s.InFlight, s.Completed, i+1)
+		if s.InFlight != 0 || ended(s) != i+1 {
+			t.Fatalf("at the [DONE] of reply %d the server counts %d in flight and %d ended, want 0 and %d (%+v)", i+1, s.InFlight, ended(s), i+1, s)
 		}
 	}
-	if s := fake.Stats(); s.PeakInFlight != 1 {
-		t.Fatalf("replies asked for one after another peaked at %d in flight, want 1", s.PeakInFlight)
-	}
+	return fake
 }
 
 func TestStatsKeepTheMostRepliesGeneratedAtOnce(t *testing.T) {
