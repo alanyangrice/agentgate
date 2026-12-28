@@ -16,9 +16,8 @@
 //     It skips the part of a prompt it still holds from the conversation's
 //     last turn. It holds conversations until its memory is full, and then
 //     lets go of the one used longest ago.
-//   - A request goes to the server that would start its reply soonest, and
-//     waits a while for the server that holds its conversation before it
-//     moves to another (docs/design.md, note 16).
+//   - A request goes to the server with room that has the most of its
+//     conversation, so that it reads the least.
 //   - A person's request goes ahead of a swarm's, and one slot is kept for
 //     a person.
 //   - A server takes time to start and is billed from the moment it is
@@ -26,7 +25,11 @@
 //
 // What it leaves out: fair turns between sources, a server pausing a
 // request when replies outgrow its memory, retries, and requests slowing
-// each other down on one GPU. None of the numbers has been measured on a
+// each other down on one GPU. Two parts of the gateway's routing were in an
+// earlier version and were taken out, because the results moved by less
+// than 2% with or without them: a request waiting a while for a full server
+// that holds its conversation, and the instructions that all agents share
+// being read once per server. None of the numbers has been measured on a
 // real GPU yet. docs/autoscaling.md says how the model is to be checked
 // against the real programs before its results are relied on.
 package sim
@@ -60,13 +63,6 @@ type Model struct {
 	// Both are the gateway's admission rule.
 	Headroom     float64
 	ReplyReserve autoscale.Tokens
-	// Shared is the instructions every agent's prompt starts with. A
-	// server that has served anyone has read them.
-	Shared autoscale.Tokens
-	// MoveMargin is the gateway's routing margin: a request waits for
-	// the server that holds its conversation for up to this many times
-	// the extra reading another server would cost.
-	MoveMargin float64
 	// Interval is how often the autoscaler looks.
 	Interval time.Duration
 	// ActiveFor is how long an agent may be quiet and still count.
@@ -84,8 +80,6 @@ func Default() Model {
 		PricePerHour: 3.36,
 		Headroom:     0.10,
 		ReplyReserve: 1024,
-		Shared:       10_000,
-		MoveMargin:   3,
 		Interval:     5 * time.Second,
 		ActiveFor:    10 * time.Minute,
 	}
@@ -197,8 +191,6 @@ type server struct {
 	// cache is the conversations it holds, and cached their total.
 	cache  map[string]*entry
 	cached autoscale.Tokens
-	// served means it has read the shared instructions.
-	served bool
 }
 
 type entry struct {
@@ -403,27 +395,18 @@ func (w *world) admit() {
 			left = append(left, r)
 			continue
 		}
-		switch w.place(r) {
-		case placed:
-		case stuck:
+		if !w.place(r) {
 			blocked = blocked || !r.agent.Person
-			left = append(left, r)
-		case choosing:
 			left = append(left, r)
 		}
 	}
 	w.queue = left
 }
 
-type verdict int
-
-const (
-	placed   verdict = iota
-	stuck            // no server has room
-	choosing         // a server has room, and it is waiting for a better one
-)
-
-func (w *world) place(r *request) verdict {
+// place gives the request a slot on the server that has the most of its
+// conversation, among those with a free slot and room in memory for its
+// prompt and reply. It reports false when no server has room.
+func (w *world) place(r *request) bool {
 	free := 0
 	for _, s := range w.servers {
 		if s.state == autoscale.Ready {
@@ -432,48 +415,34 @@ func (w *world) place(r *request) verdict {
 	}
 	// Keep one slot for a person, as the gateway does.
 	if !r.agent.Person && free-1 < 1 {
-		return stuck
+		return false
 	}
 
-	var best, home *server
-	var bestRead, homeRead float64
+	var best *server
+	var bestHeld autoscale.Tokens
 	limit := autoscale.Tokens(float64(w.m.Shape.Cache) * (1 - w.m.Headroom))
 	for _, s := range w.servers {
-		if s.state != autoscale.Ready {
+		if s.state != autoscale.Ready || s.busy == w.m.Shape.Slots || s.held+r.prompt+w.m.ReplyReserve > limit {
 			continue
 		}
-		held := w.holds(s, r)
-		read := float64(r.prompt-held) / w.m.ReadSpeed
-		if e := s.cache[r.agent.Name]; e != nil && (home == nil || read < homeRead) {
-			home, homeRead = s, read
-		}
-		room := s.busy < w.m.Shape.Slots && s.held+r.prompt+w.m.ReplyReserve <= limit
-		if room && (best == nil || read < bestRead || (read == bestRead && s.busy < best.busy)) {
-			best, bestRead = s, read
+		if held := w.holds(s, r); best == nil || held > bestHeld || (held == bestHeld && s.busy < best.busy) {
+			best, bestHeld = s, held
 		}
 	}
 	if best == nil {
-		return stuck
-	}
-	if home != nil && home != best {
-		// Its own server is full. Moving costs the extra reading, so
-		// wait a multiple of that for a slot there first.
-		if extra := bestRead - homeRead; w.now.Sub(r.arrived).Seconds() < w.m.MoveMargin*extra {
-			return choosing
-		}
+		return false
 	}
 
 	s := best
-	held := w.holds(s, r)
-	if r.before > held {
-		w.res.Reread += r.before - held
+	if r.before > bestHeld {
+		w.res.Reread += r.before - bestHeld
 	}
+	read := float64(r.prompt-bestHeld) / w.m.ReadSpeed
 	r.on, r.started = s, w.now
-	r.first = w.now.Add(time.Duration(bestRead * float64(time.Second)))
+	r.first = w.now.Add(time.Duration(read * float64(time.Second)))
 	r.done = r.first.Add(time.Duration(float64(r.reply) / w.m.WriteSpeed * float64(time.Second)))
 	s.busy++
 	s.held += r.prompt + w.m.ReplyReserve
-	s.served = true
 	e := s.cache[r.agent.Name]
 	if e == nil {
 		e = &entry{}
@@ -484,16 +453,13 @@ func (w *world) place(r *request) verdict {
 	e.inUse++
 	w.evict(s)
 	w.running = append(w.running, r)
-	return placed
+	return true
 }
 
 // holds is how much of the request's prompt the server already has.
 func (w *world) holds(s *server, r *request) autoscale.Tokens {
 	if e := s.cache[r.agent.Name]; e != nil {
 		return min(e.size, r.prompt)
-	}
-	if s.served {
-		return min(w.m.Shared, r.prompt)
 	}
 	return 0
 }
@@ -573,7 +539,7 @@ func (w *world) apply(a autoscale.Action, why string) {
 				w.queue = append(w.queue, r)
 			}
 			w.running = still
-			s.busy, s.held, s.cached, s.served = 0, 0, 0, false
+			s.busy, s.held, s.cached = 0, 0, 0
 			s.cache = map[string]*entry{}
 		case autoscale.Drain, autoscale.Resume:
 		}
