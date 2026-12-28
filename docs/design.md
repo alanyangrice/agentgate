@@ -116,7 +116,6 @@ These are deliberate gaps, each owned by one of the next pieces.
 | A request's conversation, and how much of its prompt is probably cached | Not on `admission.Request`, because nothing in the gateway knows it yet. Until then "small" is judged by the whole prompt | Phase 3 routing, as a contract change |
 | Idempotency keys | No key is read. The gateway's own retries never run twice (note 13) | Open question 4 |
 | A server that just failed is avoided by other requests | Only the request it failed avoids it. Every other request still tries it first and pays one failed try | Phase 3 health checks and circuit breakers |
-| Failure tests that need retries, timeouts, priorities or Redis | Written as scenarios 6 to 12 in `docs/failures/predictions.md`, not yet as tests | Fake servers and failure tests, as each piece is merged |
 | A model server whose machine vanishes without closing its connections | Cannot be staged on one laptop. `kill -9` still lets the kernel close them | Phase 2 |
 | Prometheus and Grafana containers, dashboards | `/metrics` only | Not assigned yet |
 

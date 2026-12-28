@@ -2,7 +2,7 @@
 
 > **Stop.** This file says what happened in each scenario of [predictions.md](predictions.md). Write your prediction first.
 
-Observed on 28 Dec 2026 with one gateway and the in-memory waiting line. Scenario 1 was run again after the gateway learned to retry (three tries per request, and a model server may be silent for two minutes). Scenarios 2 to 5 were observed before that and not run again; no model server fails in them, so retries should not change them. Results will change again with the Redis line, and this file is updated then. Times are from one laptop-sized machine and will differ on yours.
+Observed on 28 Dec 2026 on phase 1 as merged: one gateway, the priority waiting line, up to three tries per request before any reply text, and a limit on how long a model server may stay silent. Scenarios 9, 10 and 12 run with Redis, where the gateway records the slots it holds. The others run without it. Times are from one laptop-sized machine and will differ on yours.
 
 <br><br><br><br><br><br><br><br><br><br><br><br><br><br><br><br><br><br><br><br>
 
@@ -29,13 +29,15 @@ Afterwards the gateway held no slot and no tokens. No client hung.
 | The four with replies streaming | `200`, then the connection closed in mid-stream: no error event and no `[DONE]` |
 | The two waiting in line | The connection closed with no reply at all |
 
+The test kills the gateway once the first text of all four replies has gone out. The gateway sends a client nothing before the first text of its reply, so a client whose reply had not started yet sees the same as the two in line.
+
 Both model servers stopped generating within a few milliseconds and counted two canceled replies each. The restarted gateway held nothing, and the first request after the restart got a whole reply in a few milliseconds.
 
 **A dead gateway cannot say goodbye.** The clients get no error event, because the program that would write it is gone. All a client can go on is that the stream ended without `[DONE]`, which is why that closing line matters.
 
 **The model servers stopped only because the operating system was still alive.** `kill -9` ends the program, and the kernel then closes its connections, which tells the model servers their caller has left. If the gateway's whole machine lost power or its network, nothing would be sent, and a model server would keep generating for a caller that no longer exists until some timeout noticed. This test cannot stage that on one machine. It matters from phase 2 on, when the gateway and the GPU are different machines.
 
-**The restart was clean because the line lives in the gateway's memory**, so it died with the gateway. With the Redis line, the dead gateway's slots stay in Redis until their leases run out. That is scenario 12.
+**The restart was clean because this test runs without Redis.** The count of slots in use was in the gateway's memory and died with it. With Redis, the dead gateway's slots stay recorded there until their leases run out. That is scenario 12.
 
 ## 3. Eighty clients give up at random moments
 
@@ -80,9 +82,100 @@ No request failed in either run. With half the memory, a little over half as man
 
 **Few preemptions, because replies here are short.** A preemption needs running replies to outgrow memory. In this load a reply is 30 tokens on a prompt of over a thousand, so requests mostly failed to start, and only one was preempted. Long replies on a full server would shift the balance toward preemptions, as in scenario 4.
 
-## 6 to 12
+## 6. A model server fails the way vLLM does
 
-Not run yet. They wait for retries and timeouts in the gateway, and for the Redis waiting line.
+The client saw `200`, the first five tokens, then an `upstream_error` event that said "the model server failed: it reported: fake server told to fail mid-reply", and the end of the stream with no `[DONE]`. The gateway counted the request as `server_failed` and not as completed. The slot came back.
+
+**A healthy connection and a closing `[DONE]` do not make a reply complete.** The model server sent both. The gateway reads every event for an `error` field, and once it has seen one it never passes the server's `[DONE]` on. Before this check existed, the gateway passed the stream through as it came and counted it as completed. A client would have taken five tokens for the whole answer.
+
+**The gateway did not try again.** Five tokens were already with the client. A second try would write a different reply, and it cannot be glued onto the first five tokens. So the client has to ask again. For an unattended swarm that means the agent must retry by itself when it sees this error event. That has not been checked against real OpenCode yet. It is listed in `docs/design.md`.
+
+## 7. A model server goes silent in mid-reply
+
+With the limit on silence set to 500 ms, the client saw `200`, the first five tokens, and 504 ms after it asked an `upstream_error` event that said "the model server failed: it sent nothing for 500ms". The stream ended with no `[DONE]`. The model server counted one canceled reply and stopped. The slot came back.
+
+**Only a clock ends a silence.** The connection was healthy the whole time. The network had nothing to report, and neither side would ever have closed it. Without the limit, the client waits forever and the slot is never freed.
+
+**The limit is a trade-off, and the default is two minutes.** A model server reading a very long prompt also sends nothing until its first token, and so does one that has been preempted. A short limit would cut those off though they are alive. A long limit means a client of a stuck server waits that long before it hears anything. With the default, the client in this scenario would have waited two minutes.
+
+## 8. One of two model servers is broken
+
+| The broken server | Clients | Tries that failed on it |
+| --- | --- | --- |
+| Answers `500` to everything | 12 of 12 got a whole reply | 10 |
+| Accepts requests and never answers (silence limit 300 ms) | 12 of 12 got a whole reply | 2 |
+| Is dead | 12 of 12 got a whole reply | 10 |
+
+No client noticed anything except time. Every failure came before any reply text, so the gateway tried the request again on the other server.
+
+**Ten of twelve requests went to the broken server first.** A server that fails fast gives its slot back at once, so it always has the most free room, and the line keeps choosing it. Each of those requests paid for a failed try and a wait of up to a quarter of a second before the next one.
+
+**The silent server spoiled only two tries, and it is still the worst of the three.** Its two slots stayed taken by the two requests that were stuck on it, so the line sent everyone else to the healthy server. But those two clients waited out the whole limit on silence before their second try. Here that was 300 ms. With the default it is two minutes.
+
+**What is missing is the same as in scenario 1.** The gateway learns that a server is broken one failed try at a time and forgets it for the next request. Health checks are phase 3.
+
+## 9. Every model server fails every request
+
+The client got `502 upstream_error`, "the model server failed: it answered 500 Internal Server Error", 0.63 seconds after it asked. The model servers were asked three times.
+
+Afterwards the request was in Redis, as one entry in the stream `gateway:dead_letters`:
+
+```
+request_id     req_d124b53baa29768e31dd2a6e   (the X-Request-Id the client was sent)
+source         laptop
+priority       interactive
+model          fake-model
+attempts       3
+prompt_tokens  9
+reason         it answered 500 Internal Server Error
+failed_at      2026-12-28T05:26:05Z
+```
+
+Read it with `redis-cli XRANGE gateway:dead_letters - +`.
+
+**Three tries, then stop.** A request that can never succeed must not go round forever, taking a slot each time. The wait between tries doubles, up to a quarter of a second and then up to half a second, and a random part of each wait is cut off so that requests that failed together do not all come back together.
+
+**The dead letter is evidence for a person. It is not a second chance.** Nothing reads the stream and tries the request again. The record holds no prompt text, only who asked, how big it was and why it failed. The client was told `502` and has to decide for itself what to do.
+
+## 10. Redis is stopped under load
+
+All 16 replies arrived whole: the four that were streaming, the four that were waiting, and the eight sent while Redis was gone. `/debug/admission` kept answering. Nothing was held afterwards. A request sent after Redis came back got a whole reply. The gateway's log said that the ledger could not be reached, and later that it was back.
+
+**Nothing was lost, because Redis never held the line.** A waiting request is an open connection to one gateway, so the line stays in that gateway's memory. Redis holds only a copy of which slots each gateway has taken. While Redis was gone, the gateway decided from its own list, in the same order as before. With one gateway its own list is the whole truth.
+
+**Coming back needed no repair.** The gateway's next call published its whole list again. That would also work if Redis had restarted empty.
+
+**With two gateways this would not be safe.** Each one would count only its own slots, and together they could give out every slot twice. A server would be overfilled, which is the mistake of scenarios 4 and 5. What two gateways should do while Redis is down is a phase 3 question.
+
+## 11. A person asks a quick question while a 20-agent swarm fills the servers
+
+| Setup | The person waited | Swarm requests still waiting then |
+| --- | --- | --- |
+| One of four slots kept for people (the test) | 0.05 s | 17 |
+| No slot kept for people | 1.04 s | 12 |
+| The person asks with the swarm's key | 5.15 s | 0 |
+
+The swarm finished in every run, and all 20 replies arrived whole.
+
+**The kept slot is what makes it instant.** The swarm may take three of the four slots, so one was free when the person asked.
+
+**Going first in line is not enough.** With no slot kept, the person still went ahead of all the waiting swarm requests, and still had to wait for a running swarm reply to finish. Here that is one second. A real agent's reply can run for minutes. A priority line shortens the wait to one reply. Only a free slot removes it.
+
+**Without priority the person is one more agent.** With the swarm's key the question waited behind all twenty requests.
+
+**What the kept slot costs.** The swarm ran three at a time, and its 20 replies took about seven seconds where four at a time takes five. That slot is idle whenever no person is asking.
+
+The second and third rows were made by changing the test by hand. The test fails on both. How fast "promptly" must be is open question 8.
+
+## 12. The gateway is killed while it holds slots in Redis
+
+The model servers stopped generating as soon as the gateway died, as in scenario 2. The restarted gateway still saw all four slots as taken, though it was running nothing. The one new request waited 2.05 seconds, which is the lease of two seconds, and then got a whole reply. Nothing was held afterwards.
+
+**Nobody freed the slots.** Each gateway's list of slots in Redis counts only until a use-by time, and the gateway pushes that time forward while it is alive. The dead gateway stopped, its list went out of date, and the restarted gateway ignored it from then on. No one had to notice the crash or clean up after it.
+
+**The price is idle capacity after a crash.** For up to one lease, slots that nobody is using stay booked. With the default lease of fifteen seconds, every request that arrives after a crash and restart can wait that long while the model servers sit idle.
+
+**A short lease has its own danger.** A gateway that is alive but stalls for longer than the lease looks dead. Its slots are given away while it is still using them, and the server is overfilled. How long the lease should be is open question 7.
 
 ## What the fake model server assumes
 
