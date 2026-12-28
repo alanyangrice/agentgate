@@ -168,18 +168,18 @@ func (g *gateway) handleServers(w http.ResponseWriter, _ *http.Request, _ core.S
 	_ = json.NewEncoder(w).Encode(map[string]any{"servers": servers})
 }
 
-// tried tells the list of servers how a try went, so that a server that
-// keeps failing is set aside (registry.Live.Tried).
-func (g *gateway) tried(server core.ServerID, outcome admission.Outcome) {
+// tried tells the list of servers how a try went and when it began, so
+// that a server that keeps failing is set aside (registry.Live.Tried).
+func (g *gateway) tried(server core.ServerID, began time.Time, outcome admission.Outcome) {
 	if g.Servers == nil {
 		return
 	}
 	switch outcome {
 	case admission.ServerFailed:
-		g.Servers.Tried(server, true)
+		g.Servers.Tried(server, began, true)
 	case admission.Completed, admission.Rejected:
 		// A server that refuses a request as invalid is working.
-		g.Servers.Tried(server, false)
+		g.Servers.Tried(server, began, false)
 	case admission.Canceled:
 		// The client left. That says nothing about the server.
 	}
@@ -374,6 +374,7 @@ var errQuiet = errors.New("the model server went quiet")
 func (g *gateway) attempt(w http.ResponseWriter, r *http.Request, lease admission.Lease, body []byte, streamed bool, areq admission.Request, start time.Time, out *delivered) (res admission.Result, cause string) {
 	server := lease.Server()
 	g.count(server.ID, 1)
+	sent := time.Now()
 	// The slot goes back however this function ends. If the code below
 	// panics, the result still says ServerFailed because nothing better
 	// is known.
@@ -382,7 +383,7 @@ func (g *gateway) attempt(w http.ResponseWriter, r *http.Request, lease admissio
 		// The list of servers hears how the try went before the slot
 		// is free, so that the request which takes the slot next is
 		// not sent to a server that has just been found failing.
-		g.tried(server.ID, res.Outcome)
+		g.tried(server.ID, sent, res.Outcome)
 		lease.Release(res)
 		g.count(server.ID, -1)
 	}()
@@ -422,7 +423,7 @@ func (g *gateway) attempt(w http.ResponseWriter, r *http.Request, lease admissio
 				limit = g.StallTimeout
 			}
 			if g.Servers != nil {
-				g.Servers.Began(server.ID)
+				g.Servers.Began(server.ID, sent)
 			}
 		}
 	}

@@ -359,6 +359,7 @@ That is `TestOneRequestThatFailsOnEveryServerGetsNoServerSetAside` run at each l
 
 **Still open.**
 
+- *Old evidence.* A result from a try that began before the server was last set aside is ignored (design note 21). Before a server is set aside the first time, a long reply that ends well between two failures still starts the count again. A server that fails new requests fast reaches three in a row long before that matters. What counts is when the try began on the server, not when the request reached the gateway: a request that stood in line through the time aside and is tried afterwards is new evidence. A try that begins at the very instant the server is set aside counts as new; either reading would do.
 - *Several bad requests at once.* The limit of 3 is argued from one request that fails on every server. A swarm that sends the same bad prompt from several agents sends several at once, and together they can set a healthy server aside. Offering every server when all are set aside keeps that from becoming an outage.
 - *No off switch in the config file.* `set_aside_after: 0` means the default, 3. A very large number switches the breaker off, which is how the "never" row above was measured.
 - *The time aside on a real GPU.* 5 and 40 seconds are placeholders, not measured: on the fakes any value works. A vLLM that crashes and restarts takes minutes to load, and should say `starting` for that time (question 17), which the breaker never sees.
@@ -387,6 +388,7 @@ That is `TestOneRequestThatFailsOnEveryServerGetsNoServerSetAside` run at each l
 
 **Still open.**
 
+- *"Draining and nothing running" can be read a moment too early.* A request given the server just before the drain shows as running only when its try starts (design note 22). The autoscaler should see the server empty for a few seconds before it stops it. A count that goes up at the moment the line chooses a server would close the gap, and the line has one (`slots_in_use`), but `/debug/admission` leaves draining servers out.
 - *A real vLLM server* has no drain flag. The program beside it that sends heartbeats would hold it. Phase 2.
 - *A conversation's cache* on a drained server is lost when it stops. The agent's next turn is read in full by another server. Moving the busiest conversations first, or draining the server with the fewest, is the autoscaler's choice (question 12).
 
@@ -442,7 +444,7 @@ Measured with `make load` against an address where no Redis answers (`REDIS_URL=
 | While Redis is down | One gateway in use | Both gateways in use |
 | --- | --- | --- |
 | No outage, for comparison | 840 replies, first token 372 ms | 840 replies, 378 ms |
-| **A. Own count** (taken) | 840 replies, 372 ms. The same as no outage | Servers filled twice over: 956 of 970 requests waited inside a model server and 11 were paused and computed again. Every reply still arrived whole |
+| **A. Own count** (taken) | 840 replies, 372 ms. The same as no outage | Servers filled past their slots: 956 of 970 requests waited inside a model server and 11 were paused and computed again, and one server worked on 11 at once with 8 slots. Every reply still arrived whole. `make load` ends this run with a failure that gives these numbers, which is right: its checks say a server must never be given more than its slots |
 | **B. A fixed half each** ¹ | 360 replies, 985 ms. Half the servers stand idle for the whole outage | 720 replies, 428 ms, and no server overfilled |
 
 ¹ Measured with a one-off change that is not in the code.

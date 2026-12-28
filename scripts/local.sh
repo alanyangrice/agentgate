@@ -264,15 +264,24 @@ if [ "$mode" = load ]; then
     st="$(stats "$port")"
     grep -q '"in_flight":0' <<<"$st" && grep -q '"tokens_held":0' <<<"$st" \
       || fail "the model server on port $port is still working on something: $st"
+    # No client leaves during the load, so a server must never have had
+    # more requests at once than the slots the gateway was told it has.
+    peak="$(count peak_in_flight)"
+    [ -n "$peak" ] || fail "the model server on port $port does not report its peak: $st"
+    most=$((peak > ${most:-0} ? peak : ${most:-0}))
     started=$((started + $(count started))); whole=$((whole + $(count completed)))
     waited=$((waited + $(count waited))); preempted=$((preempted + $(count preemptions)))
   done
-  [ "$waited" = 0 ] && [ "$preempted" = 0 ] \
-    || fail "the model servers ran out of memory, which admission by tokens should prevent: $waited requests waited inside one and $preempted were preempted, of $started started"
+  # The totals are checked after the loop, so that a run that overfills on
+  # purpose (two gateways on their own counts, Redis unreachable) ends with
+  # all its numbers in one line.
+  [ "$waited" = 0 ] && [ "$preempted" = 0 ] && [ "$most" -le "${LOAD_SLOTS:-8}" ] \
+    || fail "the model servers were given more than they can hold, which admission should prevent: $waited requests waited inside one and $preempted were preempted, of $started started, and one worked on $most at once with ${LOAD_SLOTS:-8} slots"
   [ "$started" = "$finished" ] && [ "$whole" = "$finished" ] \
     || fail "the gateway finished $finished requests, and the model servers started $started and completed $whole"
   pass "the model servers started and completed the same $finished requests, and are idle"
   pass "no model server ran out of memory (no request waited inside one, none preempted)"
+  pass "no model server worked on more requests at once than its ${LOAD_SLOTS:-8} slots (the most was $most)"
 
   # Not checks: the numbers the routing rule is there to move. The share of
   # prompt tokens the model servers already held, and how long the first

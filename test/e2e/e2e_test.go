@@ -293,6 +293,36 @@ func TestRequestBeyondCapacityWaitsItsTurn(t *testing.T) {
 	c.wantIdle(t)
 }
 
+// The promise behind every slot count: while no client leaves, a model
+// server is never working on more requests than it has slots, however many
+// clients ask at once. The server's own count is the witness, not the
+// gateway's.
+func TestModelServerIsNeverSentMoreRequestsAtOnceThanItHasSlots(t *testing.T) {
+	const slots, clients = 2, 12
+	c := startCluster(t, setup{servers: 1, slots: slots, behavior: fakeserver.Behavior{ReplyTokens: 20, TokensPerSecond: 400}})
+
+	var wg sync.WaitGroup
+	for range clients {
+		wg.Go(func() {
+			resp, err := c.do(context.Background(), laptopKey, `{"model":"fake-model","stream":true,"messages":[{"role":"user","content":"hello"}]}`)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer resp.Body.Close()
+			if got := readStream(t, resp.Body); got.text != fakeserver.Reply(20) || !got.done {
+				t.Errorf("reply is %q done=%v, want the whole 20-token reply", got.text, got.done)
+			}
+		})
+	}
+	wg.Wait()
+
+	c.wantIdle(t)
+	if s := c.fakes[0].Stats(); s.Completed != clients || s.PeakInFlight != slots {
+		t.Fatalf("the model server completed %d replies and worked on at most %d at once, want %d and exactly its %d slots: fewer wastes a slot, more breaks the promise (%+v)", s.Completed, s.PeakInFlight, clients, slots, s)
+	}
+}
+
 func TestModelsListsConfiguredModels(t *testing.T) {
 	c := start(t, 1, fakeserver.Behavior{})
 	req, _ := http.NewRequest(http.MethodGet, c.gateway.URL+"/v1/models", nil)
