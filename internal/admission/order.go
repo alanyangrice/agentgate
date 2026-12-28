@@ -28,11 +28,12 @@ import (
 //
 // The request this picks is the head of the line. If it has no room yet,
 // nobody behind it is served, so a large request cannot be overtaken
-// forever by small ones. There are two exceptions. Interactive requests go
-// around a background request that is stuck at the head, which is the
-// reason the line has priorities at all. And a request that could start
-// now but chooses to wait for the server that holds its conversation lets
-// those behind it go ahead.
+// forever by small ones. There are three exceptions. Interactive requests
+// go around a background request that is stuck at the head, which is the
+// reason the line has priorities at all. A request that could start now
+// but chooses to wait for the server that holds its conversation lets
+// those behind it go ahead. And a request that no listed server can hold
+// is not waiting for room at all, so it holds nobody back.
 
 // next picks the request to serve now and the server to put it on. It
 // returns nil when nobody can be served. The caller holds m.mu.
@@ -40,10 +41,13 @@ import (
 // It walks the line in order and asks the routing rule (route.go) about
 // each request in turn. Most of the time it stops at the head: either the
 // head is placed, or it has no room and everybody waits behind it. It goes
-// further in two cases. A request that could start now and chooses to wait
-// for a busy server is passed over, because nobody is holding it back. And
-// when a background request is stuck at the head, only interactive
-// requests are looked at behind it.
+// further in three cases. A request that could start now and chooses to
+// wait for a busy server is passed over, because nobody is holding it
+// back. When a background request is stuck at the head, only interactive
+// requests are looked at behind it. And a request that no listed server
+// can hold is passed over: the only server large enough has left the list,
+// and no reply ending would make room for it (judge decides how long it
+// may wait for that server to come back).
 func (m *Line) next(servers []core.Server, now time.Time) (*waiter, core.Server) {
 	if len(servers) == 0 {
 		return nil, core.Server{}
@@ -63,6 +67,9 @@ func (m *Line) next(servers []core.Server, now time.Time) (*waiter, core.Server)
 	interactiveOnly := false
 	for _, w := range line {
 		if interactiveOnly && w.req.Source.Priority != core.Interactive {
+			continue
+		}
+		if !m.fits(servers, w.need) {
 			continue
 		}
 		switch s, v := m.place(servers, use, queued, w, now); v {
