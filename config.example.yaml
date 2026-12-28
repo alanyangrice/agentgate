@@ -1,0 +1,45 @@
+# Example gateway config for running everything on one laptop.
+# Copy it to config.yaml (which git ignores) before putting real keys in it.
+
+listen: ":8080"
+
+# One gateway key per source. The key says who is asking, and the priority
+# says how urgent that source's requests are: interactive or background.
+# These are the gateway's own keys, not OpenAI or Anthropic keys.
+#
+# The keys below are for local development only. For real use, set key_env
+# to the name of an environment variable that holds the key.
+sources:
+  - name: laptop
+    priority: interactive
+    key: dev-laptop-key
+  - name: phone
+    priority: interactive
+    key: dev-phone-key
+  - name: swarm
+    priority: background
+    key: dev-swarm-key
+    # key_env: GATEWAY_KEY_SWARM
+
+# The model servers. In phase 1 these are fake servers (make run-fakes).
+#   slots:        how many requests the server runs at once
+#   cache_tokens: how many tokens of conversation it can hold in memory
+servers:
+  - id: fake-1
+    url: http://localhost:9001
+    slots: 2
+    cache_tokens: 200000
+  - id: fake-2
+    url: http://localhost:9002
+    slots: 2
+    cache_tokens: 200000
+
+# Model names reported by GET /v1/models.
+models:
+  - fake-model
+
+# The admission rule: each request reserves its prompt plus a guessed reply
+# length, and a share of each server's cache is never reserved.
+admission:
+  reply_reserve_tokens: 1024
+  headroom: 0.10

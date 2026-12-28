@@ -1,0 +1,80 @@
+package config
+
+import (
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/alanyangrice/agentgate/internal/core"
+)
+
+const valid = `
+listen: ":9999"
+sources:
+  - {name: laptop, priority: interactive, key: k-laptop}
+  - {name: swarm, priority: background, key_env: SWARM_KEY}
+servers:
+  - {id: s1, url: "http://localhost:9001", slots: 4, cache_tokens: 100000}
+models: [m]
+admission: {reply_reserve_tokens: 1024, headroom: 0.1}
+`
+
+func env(vars map[string]string) func(string) string {
+	return func(k string) string { return vars[k] }
+}
+
+func TestParse(t *testing.T) {
+	cfg, err := Parse([]byte(valid), env(map[string]string{"SWARM_KEY": "k-swarm"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Listen != ":9999" || cfg.MaxBodyBytes != 32<<20 || cfg.Admission.ReplyReserveTokens != 1024 {
+		t.Errorf("unexpected config: %+v", cfg)
+	}
+	if got := cfg.Keys["k-laptop"]; got != (core.Source{Name: "laptop", Priority: core.Interactive}) {
+		t.Errorf("laptop key maps to %+v", got)
+	}
+	if got := cfg.Keys["k-swarm"]; got != (core.Source{Name: "swarm", Priority: core.Background}) {
+		t.Errorf("swarm key (from the environment) maps to %+v", got)
+	}
+	if len(cfg.Servers) != 1 || cfg.Servers[0] != (core.Server{ID: "s1", URL: "http://localhost:9001", Slots: 4, CacheTokens: 100000}) {
+		t.Errorf("servers: %+v", cfg.Servers)
+	}
+}
+
+func TestParseRejects(t *testing.T) {
+	swarmKey := map[string]string{"SWARM_KEY": "k-swarm"}
+	tests := []struct {
+		name     string
+		old, new string
+		env      map[string]string
+		wantErr  string
+	}{
+		{"a key_env that is not set", "", "", nil, `source "swarm": no key`},
+		{"an unknown priority", "interactive", "urgent", swarmKey, "unknown priority"},
+		{"two sources with one key", "key_env: SWARM_KEY", "key: k-laptop", swarmKey, "already used"},
+		{"a server address without a scheme", `"http://localhost:9001"`, "localhost:9001", swarmKey, "not a full address"},
+		{"a server with no slots", "slots: 4", "slots: 0", swarmKey, "above 0"},
+		{"headroom of the whole cache", "headroom: 0.1", "headroom: 1", swarmKey, "headroom"},
+		{"a misspelled setting", "listen:", "lisen:", swarmKey, "lisen"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Parse([]byte(strings.Replace(valid, tt.old, tt.new, 1)), env(tt.env))
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("got error %v, want one mentioning %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// The example file is what the README tells people to run, so it must load.
+func TestExampleConfigLoads(t *testing.T) {
+	raw, err := os.ReadFile("../../config.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Parse(raw, env(nil)); err != nil {
+		t.Fatal(err)
+	}
+}
