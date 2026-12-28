@@ -351,6 +351,10 @@ func (m *Line) run() {
 			return
 		case <-m.kick:
 		case <-again.C:
+			// A slot that another gateway gives back is known only to
+			// the ledger. A request held up by such a slot should not
+			// wait for the next renewal to hear of it.
+			renew = m.heldUpByOthers()
 		case <-tick:
 			// Time to renew this gateway's claim on its slots, and to
 			// look at what the other gateways hold now.
@@ -359,6 +363,14 @@ func (m *Line) run() {
 		}
 		m.dispatch(renew)
 	}
+}
+
+// heldUpByOthers reports whether somebody is waiting while other gateways
+// hold slots, as far as this gateway knows.
+func (m *Line) heldUpByOthers() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return !m.alone && len(m.waiters) > 0 && len(m.others) > 0
 }
 
 // probe asks a ledger that could not be reached whether it is back. It

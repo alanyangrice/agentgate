@@ -134,6 +134,67 @@ func TestAReleaseReachesRedisAtOnceNotAtTheNextRenewal(t *testing.T) {
 	eventually(t, "Redis shows the slot free", func() bool { return inRedis() == 0 })
 }
 
+func TestARequestWaitingAtOneGatewayGetsASlotTheOtherGivesBackWithoutWaitingForARenewal(t *testing.T) {
+	rdb := redistest.ClientDB(t, 2)
+	servers := []core.Server{{ID: "a", URL: "http://a", Slots: 1, CacheTokens: 1000}}
+	// Neither gateway renews during the test. So the only way the second
+	// one can hear that the slot is free is by asking because somebody is
+	// waiting for it.
+	first := gatewayRenewing(t, rdb, servers, time.Hour, time.Hour)
+	second := gatewayRenewing(t, rdb, servers, time.Hour, time.Hour)
+
+	held := admit(t, first, "r1")
+	pending := admitAsync(second, "r2")
+	eventually(t, "the second gateway's request waits for the first one's slot", func() bool {
+		s := snapshot(t, second)
+		return s.Waiting == 1 && s.Servers[0].SlotsInUse == 1
+	})
+	held.Release(admission.Result{})
+	select {
+	case got := <-pending:
+		if got.err != nil {
+			t.Fatal(got.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("two seconds after the first gateway gave its slot back, the request at the second one is still waiting")
+	}
+}
+
+func TestSlotsAreBackInRedisWithinOneRenewalAfterRedisLosesItsMemory(t *testing.T) {
+	rdb := redistest.ClientDB(t, 2)
+	servers := []core.Server{{ID: "a", URL: "http://a", Slots: 1, CacheTokens: 1000}}
+	const renewal = 100 * time.Millisecond
+	line := gatewayRenewing(t, rdb, servers, time.Hour, renewal)
+	inRedis := func() int {
+		others, _, err := redisstore.NewSlots(rdb, time.Hour).Sync(context.Background(), "watcher", nil, nil)
+		if err != nil {
+			t.Fatalf("watcher: %v", err)
+		}
+		return others["a"].Slots
+	}
+	admit(t, line, "r1")
+	if got := inRedis(); got != 1 {
+		t.Fatalf("Redis shows %d slots held straight after a grant, want 1", got)
+	}
+
+	// A Redis that restarts without persistence comes back empty, and can
+	// do so between two of the gateway's calls, so the gateway never sees
+	// it down. Until the gateway's next renewal, Redis does not know the
+	// slot is taken, and another gateway could be given it. This states
+	// how long that window is: one renewal, a fifth of the lease.
+	if err := rdb.FlushDB(context.Background()).Err(); err != nil {
+		t.Fatal(err)
+	}
+	forgot := time.Now()
+	if got := inRedis(); got != 0 {
+		t.Fatalf("Redis shows %d slots straight after losing its memory, want 0", got)
+	}
+	eventually(t, "Redis shows the slot again", func() bool { return inRedis() == 1 })
+	if took := time.Since(forgot); took > 3*renewal {
+		t.Fatalf("the slot was back in Redis after %v, want within about one renewal of %v", took, renewal)
+	}
+}
+
 func TestTwoGatewaysUnderLoadNeverOverfillAServer(t *testing.T) {
 	rdb := redistest.ClientDB(t, 2)
 	servers := []core.Server{
