@@ -37,9 +37,15 @@ import (
 //     estimate, so it gives up on a slot that does not come.
 //
 //  3. A conversation stays on the server that holds it unless another one
-//     is expected to answer sooner by a clear margin (MoveMargin). Without
-//     this, two servers that are nearly even would pass an agent back and
-//     forth, and every pass costs a full read.
+//     is expected to answer sooner by a clear margin. A move costs more
+//     than the one read it adds: the read takes server time from the
+//     requests in line behind, the copy on the new server pushes other
+//     conversations out of its memory, and the copy left behind is wasted.
+//     So the gain must be more than MoveMargin times the extra reading.
+//     The margin is a multiple of that reading and not a fixed time,
+//     because a fixed time makes a short question wait for a busy server
+//     to save a few milliseconds of reading. Both were measured: see
+//     "Routing" in docs/design.md.
 //
 //  4. "Holds it" means the server has read the conversation's first user
 //     message. Every agent starts with the same long instructions, which
@@ -165,8 +171,15 @@ func (m *Line) place(servers []core.Server, use map[string]Usage, queued map[str
 		return core.Server{}, stuck
 	}
 	pick := best
-	if home != nil && home.est <= best.est+m.policy.MoveMargin.Seconds() {
-		pick = home
+	if home != nil {
+		// What the move would add to the reading, in seconds.
+		var extra float64
+		if m.policy.PromptTokensPerSecond > 0 {
+			extra = float64(max(0, home.cached-best.cached)) / m.policy.PromptTokensPerSecond
+		}
+		if home.est <= best.est+m.policy.MoveMargin*extra {
+			pick = home
+		}
 	}
 	if pick.room {
 		return pick.server, placed

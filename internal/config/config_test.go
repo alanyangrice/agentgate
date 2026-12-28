@@ -25,7 +25,7 @@ upstream: {max_attempts: 5, idle_timeout: 90s}
 func TestParseOrderingRoutingAndRedisSettings(t *testing.T) {
 	text := strings.Replace(valid, "headroom: 0.1}", `headroom: 0.1, interactive_slots: 1,
   promote_after_seconds: 60, small_prompt_tokens: 2000, small_head_start_seconds: 10}
-routing: {prompt_tokens_per_second: 5000, move_margin: 2s}
+routing: {prompt_tokens_per_second: 5000, move_margin: 3}
 redis: {url: "redis://localhost:6379/0", lease_ttl_seconds: 5}`, 1)
 	cfg, err := Parse([]byte(text), env(map[string]string{"SWARM_KEY": "k-swarm"}))
 	if err != nil {
@@ -34,7 +34,7 @@ redis: {url: "redis://localhost:6379/0", lease_ttl_seconds: 5}`, 1)
 	want := admission.Policy{
 		ReplyReserveTokens: 1024, Headroom: 0.1, InteractiveSlots: 1,
 		PromoteAfter: time.Minute, SmallTokens: 2000, SmallHeadStart: 10 * time.Second,
-		PromptTokensPerSecond: 5000, MoveMargin: 2 * time.Second,
+		PromptTokensPerSecond: 5000, MoveMargin: 3,
 	}
 	if cfg.Admission != want {
 		t.Errorf("admission: %+v, want %+v", cfg.Admission, want)

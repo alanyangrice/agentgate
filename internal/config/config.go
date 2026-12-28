@@ -90,8 +90,8 @@ type file struct {
 		SmallHeadStartSeconds int     `yaml:"small_head_start_seconds"`
 	} `yaml:"admission"`
 	Routing struct {
-		PromptTokensPerSecond float64       `yaml:"prompt_tokens_per_second"`
-		MoveMargin            time.Duration `yaml:"move_margin"`
+		PromptTokensPerSecond float64 `yaml:"prompt_tokens_per_second"`
+		MoveMargin            float64 `yaml:"move_margin"`
 	} `yaml:"routing"`
 	MaxBodyBytes int64    `yaml:"max_body_bytes"`
 	Upstream     Upstream `yaml:"upstream"`
