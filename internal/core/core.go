@@ -2,7 +2,7 @@
 //
 // It has no dependencies and no behaviour, so any package can import it
 // without creating an import cycle. Changing a type here changes the contract
-// between the three pieces of phase 1 (see docs/interfaces.md), so treat
+// between the three pieces of phase 1 (see docs/design.md), so treat
 // edits as an interface change and not as a local refactor.
 package core
 

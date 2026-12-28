@@ -1,6 +1,6 @@
 # Open design questions
 
-Building the skeleton turned up four decisions the plan leaves open. Each one is Alan's to make. The skeleton does something simple for each so that it runs, and that placeholder is named here so it is not mistaken for a decision. The options and trade-offs are listed without a recommendation, as the plan's design loop asks.
+Building and reviewing the skeleton turned up five decisions the plan leaves open. Each one is Alan's to make. The skeleton does something simple for each so that it runs, and that placeholder is named here so it is not mistaken for a decision. The options and trade-offs are listed without a recommendation, as the plan's design loop asks.
 
 ## 1. What is the waiting line made of in Redis?
 
@@ -56,3 +56,15 @@ Second, the fairness decision needs the line to be reordered. Interactive reques
 A second part of the question: who makes the key? The client, if OpenCode sends one (not confirmed), or the gateway, from the source and a hash of the request.
 
 **Placeholder in the skeleton.** None. No key is read, and the gateway makes one attempt per request.
+
+## 5. Should the gateway ask the model server for token counts on the client's behalf?
+
+**Why it comes up.** A model server reports its true token counts, including how much of the prompt came from its cache, only when the request says `stream_options.include_usage`. If the client does not ask, the gateway's metrics are estimates and the cache count stays at zero. The plan wants tokens and cache use recorded from the first request, because the "before" numbers cannot be recreated later.
+
+| Option | Good | Costs |
+| --- | --- | --- |
+| **A. Leave requests alone** and record estimates when the client did not ask | Bodies pass through exactly as received | Token and cache metrics are wrong for those requests, and nothing can correct them afterwards |
+| **B. Add the option on the way to the server**, and remove the extra usage event from the reply if the client did not ask for it | True counts for every request | The gateway now edits requests and replies, which gives up "bodies pass through unchanged" for this one field |
+| **C. Require it from clients**: configure OpenCode to send it, and refuse or warn on requests without it | True counts, and the gateway still edits nothing | Depends on every client being set up correctly. Whether OpenCode sends it by default is not confirmed |
+
+**Placeholder in the skeleton.** Option A.
