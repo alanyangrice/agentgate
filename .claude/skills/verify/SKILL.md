@@ -20,15 +20,17 @@ make redis && make test-redis      # the tests that need a real Redis
 make verify-redis                  # make verify through the Redis-backed waiting line
 ```
 
-`make verify` builds both programs, starts a gateway and two fake model servers on ports 18080, 19001 and 19002, and checks from outside with `curl`: both model servers registering themselves, a streamed reply, a refused key, a client that disconnects, an agent's next turn going to the server that read the last one, a model server killed with `kill -9` mid-reply, new requests retried on the server that is left, the killed server dropped from the list and listed again once restarted, the metrics page, and a request that arrives with every model server stopped waiting in line for the first one to start. It prints one `ok` line per check and stops everything.
+If the change touches how a gateway takes, renews or gives back slots (`internal/admission/line.go`, `internal/admission/redisstore`), also run `make model` and follow the `check-slot-model` skill.
+
+`make verify` builds the programs, starts a gateway and two fake model servers on ports 18080, 19001 and 19002, a second gateway on 18081 and later the front door on 18082, and checks from outside with `curl`: both model servers registering themselves, a streamed reply, a refused key, a client that disconnects, an agent's next turn going to the server that read the last one, a model server killed with `kill -9` mid-reply, new requests retried on the server that is left, the killed server dropped from the list and listed again once restarted, the metrics page, the gateway in use killed with `kill -9` while a request waits in its line (the request arrives whole from the other gateway) and used again once restarted, the gateway in use told to stop with a reply running through it (no client sees an error), and a request that arrives with every model server stopped waiting in line for the first one to start. It prints one `ok` line per check and stops everything.
 
 `make load` does the same on ports 28080, 29001 and 29002 and runs the k6 script `test/load/chat.js`: 20 agents and one person for 20 seconds. It passes when no request fails, every reply is whole, nothing is held afterwards and no fake server ran out of memory (no request waited inside one, none preempted). It ends with the share of prompt tokens found cached and the average time to first token. To compare routing settings, give it a shape where the cache can hold the agents: `LOAD_SERVERS=4 LOAD_SLOTS=2 LOAD_CACHE_TOKENS=40000 MOVE_MARGIN=3 make load`.
 
-`go test ./test/failure -v` runs the real programs as separate processes and breaks them: a model server killed, silent or failing in mid-reply, the gateway killed, Redis gone, clients leaving at random moments, a wrong memory size. Three of the scenarios need Redis and are skipped without `REDIS_URL`. Add a scenario there when a change is about what happens after something dies.
+`go test ./test/failure -v` runs the real programs as separate processes and breaks them: a model server killed, silent or failing in mid-reply, the gateway killed, Redis gone, clients leaving at random moments, a wrong memory size, and with two gateways one of them killed, frozen or told to stop. The scenarios that need Redis are skipped without `REDIS_URL`. Add a scenario there when a change is about what happens after something dies.
 
 ## 2. Check the thing you changed, by hand
 
-`make run` leaves the programs running. Then use the same views an operator has:
+`make run` leaves the programs running: two gateways on ports 8080 and 8081, the front door on 8082 and two fake model servers. Then use the same views an operator has:
 
 | To see | Run |
 | --- | --- |
@@ -37,6 +39,8 @@ make verify-redis                  # make verify through the Redis-backed waitin
 | Counters and timings | `curl -s localhost:8080/metrics \| grep ^gateway_` |
 | What a fake server saw | `curl -s localhost:9001/fake/stats` |
 | The slots each gateway holds in Redis | `redis-cli HGETALL gateway:slots` |
+| Which gateway the front door uses, and which are up | `curl -s localhost:8082/frontdoor/status` |
+| Which gateway answered a request | The `X-Gateway` header of the reply: add `-i` to the `curl` above and send it to port 8082 |
 | Requests that failed for good | `redis-cli XRANGE gateway:dead_letters - +` |
 | Make a fake server slow, failing, dying, failing like vLLM or silent | `curl -X PUT localhost:9001/fake/behavior -d '{"reply_tokens":100000,"tokens_per_second":50,"drop_after_tokens":0,"fail_status":0,"error_after_tokens":0,"stall_after_tokens":0}'` |
 

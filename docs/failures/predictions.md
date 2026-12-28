@@ -5,11 +5,12 @@ For each scenario, write what you think will happen **before** you run it. Then 
 Do not open these until you have written your prediction, because they give the answers away:
 
 - [results.md](results.md), the observed results
-- `test/failure/failure_test.go`, the tests themselves
+- `test/failure/failure_test.go` and `test/failure/two_gateways_test.go`, the tests themselves
+- notes 23 to 25 of [the design notes](../design.md), for scenarios 13 to 19
 
 Every command prints what it does and what each client saw. The first run takes about a minute, because it builds the programs with the race detector.
 
-Scenarios 9, 10 and 12 need Redis. Start one with `make redis`. Without `REDIS_URL` those three are skipped.
+Scenarios 9, 10, 12, 17 and 18 need Redis. Start one with `make redis`. Without `REDIS_URL` those five are skipped. Scenarios 13, 14, 15 and 19 run twice, without Redis and with it, and the second run is skipped without `REDIS_URL`.
 
 ## Scenarios
 
@@ -187,4 +188,115 @@ Your prediction:
 
 ```
 REDIS_URL=redis://localhost:6379/0 go test ./test/failure -run TestGatewayKilledWhileItsSlotsAreInRedis -v
+```
+
+## Two gateways
+
+Scenarios 13 to 19 run two gateways. Clients talk to a small program on their own machine, the front door, which passes each request to a gateway. It is given the two gateways in order, and it checks each one's health every 100 ms in these tests. Every model server sends its heartbeats to both gateways. Where Redis is used, the lease is two seconds.
+
+Before you start: both gateways are healthy. Which one answers a request?
+
+Your prediction:
+
+### 13. One of two gateways is killed under load
+
+Two model servers with two slots each. Eight clients ask at once through the front door, so four replies are streaming and four requests wait in line. Each reply takes two seconds. The gateway that is serving them is killed with `kill -9`.
+
+- What do the four clients whose replies were streaming see?
+- What do the four clients whose requests were waiting see? How long does it take, without Redis and with it?
+- Six more clients ask after the kill. Who answers them?
+- Does any model server ever run more than its two slots?
+
+Your prediction:
+
+```
+REDIS_URL=redis://localhost:6379/0 go test ./test/failure -run TestOneOfTwoGatewaysKilledUnderLoad -v
+```
+
+### 14. The killed gateway comes back
+
+The first gateway has been killed, and a client's three-second reply is running through the second. The first gateway is started again.
+
+- Which gateway answers a request sent the moment the first one is back up? And a little later?
+- What happens to the reply that is running through the second gateway?
+- With Redis: what does the first gateway believe about the model server's slots when it starts?
+
+Your prediction:
+
+```
+REDIS_URL=redis://localhost:6379/0 go test ./test/failure -run TestKilledGatewayComesBack -v
+```
+
+### 15. A gateway freezes under load
+
+The same load as scenario 13. This time the gateway is not killed. Its process is stopped where it stands (`kill -STOP`): every connection stays open, nothing is refused, and it says nothing. Later it is allowed to run on.
+
+- How does anything find out, when no connection breaks?
+- What do the four clients whose replies were streaming see? And the four that were waiting?
+- The frozen gateway was in the middle of four replies. What happens to those on the model servers, and how many replies does one server run at once?
+- What does the frozen gateway do with the slots it held, once it runs on?
+
+Your prediction:
+
+```
+REDIS_URL=redis://localhost:6379/0 go test ./test/failure -run TestGatewayFreezesUnderLoad -v
+```
+
+### 16. A model server dies while two gateways run
+
+Two model servers and two gateways, no Redis. One model server is killed with `kill -9`. Then one request is sent straight to each gateway.
+
+- How does each gateway find out? Does one tell the other?
+- What does each of the two requests get?
+
+Your prediction:
+
+```
+go test ./test/failure -run TestModelServerDiesWithTwoGateways -v
+```
+
+### 17. Redis stops while two gateways run
+
+Two model servers with two slots each, and replies of one second. Redis stops. Then, in order:
+
+1. Twelve clients ask through the front door.
+2. Eight clients ask each gateway directly, at the same time, skipping the front door.
+3. Redis comes back, and four clients ask each gateway directly for a three-second reply.
+
+- In step 1, does any model server run more than its two slots? Why, or why not?
+- In step 2, what is the most replies one model server runs at once? Does any reply fail?
+- In step 3, how do the gateways' slots get back into Redis, and how many replies does a server run at once?
+
+Your prediction:
+
+```
+REDIS_URL=redis://localhost:6379/0 go test ./test/failure -run TestRedisStopsWithTwoGateways -v
+```
+
+### 18. Both gateways are used at once
+
+Redis is up. Twelve clients ask the first gateway directly and twelve ask the second, at the same time. Replies take half a second.
+
+- Does any model server run more than its two slots?
+- In what order are the 24 requests served: by one line, or by two?
+
+Your prediction:
+
+```
+REDIS_URL=redis://localhost:6379/0 go test ./test/failure -run TestBothGatewaysUsedAtOnce -v
+```
+
+### 19. The gateway in use is told to stop, as for a planned restart
+
+The same load as scenario 13: four replies streaming, four requests waiting in line. The gateway is told to stop with `kill -TERM`, the way a supervisor asks before an upgrade. Four more clients ask while it is stopping.
+
+- What do the four clients whose replies were streaming see?
+- What do the four that were waiting see?
+- Who answers the four new requests?
+- How is this different from scenario 13, and why can it be?
+
+Your prediction:
+
+```
+REDIS_URL=redis://localhost:6379/0 go test ./test/failure -run TestGatewayToldToStopUnderLoad -v
 ```

@@ -2,7 +2,7 @@
 
 > **Stop.** This file says what happened in each scenario of [predictions.md](predictions.md). Write your prediction first.
 
-Observed on 28 Dec 2026 on phase 1 as merged: one gateway, the priority waiting line, up to three tries per request before any reply text, and a limit on how long a model server may stay silent. Scenarios 9, 10 and 12 run with Redis, where the gateway records the slots it holds. The others run without it. Times are from one laptop-sized machine and will differ on yours.
+Observed on 28 Dec 2026 on phase 1 as merged: one gateway, the priority waiting line, up to three tries per request before any reply text, and a limit on how long a model server may stay silent. Scenarios 9, 10 and 12 run with Redis, where the gateway records the slots it holds. Scenarios 1 to 12 otherwise run without it. Scenarios 13 to 19 were added with the second gateway and observed the same day. Times are from one laptop-sized machine and will differ on yours.
 
 <br><br><br><br><br><br><br><br><br><br><br><br><br><br><br><br><br><br><br><br>
 
@@ -187,6 +187,97 @@ The model servers stopped generating as soon as the gateway died, as in scenario
 **The price is idle capacity after a crash.** For up to one lease, slots that nobody is using stay booked. With the default lease of fifteen seconds, every request that arrives after a crash and restart can wait that long while the model servers sit idle.
 
 **A short lease has its own danger.** A gateway that is alive but stalls for longer than the lease looks dead. Its slots are given away while it is still using them, and the server is overfilled. How long the lease should be is open question 7.
+
+## Two gateways
+
+The answer to the question before scenario 13: the first gateway in the front door's list answers every request, and the second answers none while the first is healthy. The test checks that the standby has handled nothing.
+
+## 13. One of two gateways is killed under load
+
+| Client | Saw |
+| --- | --- |
+| 4 whose replies were streaming | `200`, the start of the reply, then an error event (`upstream_error`, 502) and no `[DONE]`, about 45 ms after the kill |
+| 4 that were waiting in line | A whole reply from the second gateway, and no sign that anything happened. After 2.2 seconds without Redis, 4.2 seconds with it |
+| 6 that asked after the kill | Whole replies from the second gateway |
+
+No model server ran more than two replies at once, and nothing was held afterwards.
+
+**A request that has been sent nothing can change gateways unseen.** The gateway sends no status and no text until the first text of a reply exists (design note 13). So when its connection broke, the front door still had the whole request and sent it to the second gateway. The client only waited longer.
+
+**A reply that has begun cannot.** Part of it is already with the client. The front door ends it the way the gateway ends a reply when a model server dies, so the client can tell it from a whole one.
+
+**With Redis, the takeover waits for the lease.** The dead gateway's four slots stayed booked in Redis for the two-second lease, as in scenario 12, so the four moved requests waited two seconds longer. With the default lease that is up to fifteen seconds. Without Redis the second gateway knows nothing of the dead one's slots, and the model servers were free the moment it died.
+
+## 14. The killed gateway comes back
+
+The request sent the moment the first gateway was up again was still answered by the second. The front door went back to the first gateway 250 ms after it started, which is three health checks 100 ms apart. The three-second reply running through the second gateway finished whole, there. With Redis, the first gateway started by counting one slot in use: the one the second gateway held.
+
+**Going back is a rule, not a reflex.** A gateway that has just started is not used until it has passed three checks in a row. That keeps a gateway that crashes in a loop out of use, and gives a new one time to hear from the model servers.
+
+**Why go back at all.** Each client has its own front door, and they do not talk to each other. A fixed order is the only thing that makes them all pick the same gateway. If each stayed with whichever gateway last worked, two clients could end up on different gateways for good.
+
+**The slot count is the one thing the two share.** For a moment both gateways held requests. Redis is what told the first gateway that a slot was taken by a reply it had never seen.
+
+## 15. A gateway freezes under load
+
+Nothing broke, so no client found out by itself. The front door did, by its health checks: two in a row got no answer, 260 ms after the freeze. Then:
+
+| Client | Saw |
+| --- | --- |
+| 4 whose replies were streaming | The start of the reply, then an error event and no `[DONE]`, about 290 ms after the freeze |
+| 4 that were waiting in line | A whole reply from the second gateway. After 2.4 seconds without Redis, 4.2 seconds with it |
+
+When the gateway was allowed to run on, it found its clients gone and gave back everything it held.
+
+**Silence needs a clock.** A killed process has its connections closed for it by the operating system. A frozen one, or one whose machine has dropped off the network, closes nothing. Only something that expects an answer by a certain time can tell. Here that is the health check.
+
+**Refusing and saying nothing are told apart.** A gateway that refuses a check has stopped, or is stopping (scenario 19), and its replies end or finish by themselves. Only one that says nothing has its running replies ended by the front door, because they would otherwise wait for ever.
+
+**The model servers were filled twice for a moment: one ran 4 replies with 2 slots.** A frozen gateway cannot hang up on the model servers, so they went on generating its four replies for nobody. Without Redis the second gateway knew nothing of them and started the four moved requests at once. With Redis the frozen gateway's list kept the slots booked, but only for the lease of two seconds, and the replies it could no longer renew for were not quite done. This is the dangerous side of the lease from scenario 12, seen for real. No reply was lost. The servers were slower for as long as the orphaned replies ran. A longer lease closes the gap and makes scenario 13 slower (open question 7).
+
+## 16. A model server dies while two gateways run
+
+Both gateways dropped the dead server from their lists within the drop time of one second, each on its own. The request sent to each gateway got a whole reply from the server that was left.
+
+**Neither gateway tells the other, and neither asks Redis.** Every model server sends its heartbeat to every gateway. Each gateway notices the silence by itself. So the list of servers survives a Redis outage, and the standby gateway already has it when it takes over.
+
+## 17. Redis stops while two gateways run
+
+| Step | Saw |
+| --- | --- |
+| 1. Twelve clients through the front door, Redis down | 12 whole replies, all from the first gateway. No model server ran more than 2 at once |
+| 2. Eight clients straight to each gateway, Redis down | 16 whole replies. One model server ran 4 at once, with 2 slots |
+| 3. Redis back, four clients straight to each gateway | 8 whole replies. 4 slots recorded in Redis. No model server ran more than 2 at once |
+
+**With one gateway in use, a Redis outage changes nothing.** Redis only ever held a copy of what each gateway already knows about itself. With one gateway doing all the work, its own count is the whole count.
+
+**With both in use and no Redis, a server can be filled once per gateway.** Each gateway kept to two slots by its own count, so a server ran four. No reply was lost or wrong. The server made the extra ones wait or pause, which is slower. The front door is what makes this case rare, and nothing else guards against it (open question 19 has the alternatives and what they cost).
+
+**Nothing is repaired when Redis returns.** Each gateway asks now and then whether Redis is back, and its next call writes its whole list there again.
+
+## 18. Both gateways are used at once
+
+All 24 replies arrived whole, and no model server ran more than two at once.
+
+**The hard limit holds across gateways, the order does not.** Taking a slot is one step inside Redis, so two gateways can never both take the last one. But there are two lines here, and each is fair only inside itself. Between a request waiting at one gateway and a request waiting at the other, it is whoever asks Redis first. That is why the front door uses one gateway at a time (design note 23).
+
+## 19. The gateway in use is told to stop, as for a planned restart
+
+| Client | Saw |
+| --- | --- |
+| 4 whose replies were streaming | A whole reply from the stopping gateway, after 2.1 seconds, as if nothing had happened |
+| 4 that were waiting in line | A whole reply from the second gateway. After 2.3 seconds without Redis, 4.3 seconds with it |
+| 4 that asked during the shutdown | Whole replies from the second gateway |
+
+No client saw an error. The first gateway ended by itself once its four replies were done. With Redis, no model server ran more than two replies at once while both gateways held slots.
+
+**Told to stop is not the same as killed.** A gateway that gets `SIGTERM` closes its door to new connections and finishes the replies it has begun. The front door sees the closed door, sends new requests to the other gateway, and leaves the running replies alone.
+
+**The waiting requests are moved, because they can be.** They had been sent nothing, so the front door took them to the second gateway, as in scenario 13. Left where they were, they would have had no future: a stopping gateway takes no heartbeats, so it soon lists no model server.
+
+**So the gateways can be upgraded one at a time while agents run.** Compare scenario 2, where the only gateway was killed and every client lost its request.
+
+**With Redis the moved requests waited for the slots, not for a lease.** The stopping gateway was alive and kept renewing, and gave each slot back as its reply ended. Without Redis the second gateway did not know those slots were taken and started at once, which overfills the servers for the length of the shutdown.
 
 ## What the fake model server assumes
 
