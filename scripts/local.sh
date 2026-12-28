@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Runs the real gateway and two real fake model servers on this machine.
-# In "run" and "verify" the model servers register themselves with the
-# gateway. In "load" they are listed in the gateway's config file, so both
-# ways onto the list are run for real.
+# Runs the real programs on this machine: two gateways, the front door
+# before them, and two fake model servers. In "run" and "verify" the model
+# servers register themselves with both gateways. In "load" there is one
+# gateway unless LOAD_GATEWAYS says otherwise, and the model servers are
+# listed in its config file, so both ways onto the list are run for real.
 #
 # "load" can be given another shape, to compare routing settings by the
 # numbers it prints at the end (docs/design.md, "Routing"):
@@ -14,6 +15,13 @@
 #       (default 200 and 20000)
 #   DURATION      how long the load runs (default 20s)
 #   MOVE_MARGIN   routing.move_margin in the gateway's config
+#   LOAD_GATEWAYS=2   run a second gateway and put the front door before
+#       both, as two gateways are meant to be run (docs/design.md, "Two
+#       gateways"). With LOAD_SPREAD=both the load skips the front door and
+#       alternates between the two gateways, to measure that alternative.
+#       With REDIS_URL the gateways record their slots in that Redis. An
+#       address nothing listens on, such as redis://127.0.0.1:1/0, shows
+#       what they do while Redis is down
 #
 #   scripts/local.sh run      start them and leave them running until Ctrl-C
 #   scripts/local.sh verify   start them, check the request path from outside
@@ -47,6 +55,9 @@ trap cleanup EXIT
 go build -o "$work/" ./cmd/...
 url="http://127.0.0.1:$gw"
 sed -e "s/:8080/:$gw/" config.example.yaml > "$work/config.yaml"
+if [ "$mode" = load ] && [ -n "${REDIS_URL:-}" ]; then
+  printf 'redis:\n  url: "%s"\n' "$REDIS_URL" >> "$work/config.yaml"
+fi
 if [ "$mode" = verify ] && [ -n "${REDIS_URL:-}" ]; then
   # Given a Redis, verify runs every check through the Redis-backed waiting
   # line. The short lease keeps "wait for a crashed gateway's slots" quick.
@@ -56,7 +67,11 @@ fi
 # Each model server tells the gateway its own address and size: 2 requests
 # at once and 200,000 tokens of memory. It reads prompt at the speed the
 # gateway's routing rule is told to expect.
-fake=(-reply-tokens 20 -tokens-per-second 100 -prompt-tokens-per-second 5000 -cache-tokens 200000 -slots 2 -register "$url" -server-key dev-server-key)
+# In run and verify there are two gateways, and each server registers with
+# both.
+register="$url"
+if [ "$mode" != load ]; then register="$url,http://127.0.0.1:$((gw + 1))"; fi
+fake=(-reply-tokens 20 -tokens-per-second 100 -prompt-tokens-per-second 5000 -cache-tokens 200000 -slots 2 -register "$register" -server-key dev-server-key)
 if [ "$mode" = verify ]; then
   # Quick heartbeats and a short limit, so that waiting for a killed server
   # to be dropped does not slow the checks down.
@@ -94,30 +109,65 @@ start_fake 1 "$f1"; fake1=$fake_pid
 start_fake 2 "$f2"; fake2=$fake_pid
 for i in $(seq 3 "${#ports[@]}"); do start_fake "$i" "${ports[i-1]}"; done
 "$work/gateway" -config "$work/config.yaml" 2> "$work/gateway.log" & pids+=($!)
+gateways=("$url") # every gateway's address
+start_second_gateway() { # the same config on the next port; sets $second and $url2
+  url2="http://127.0.0.1:$((gw + 1))"
+  sed "s/^listen: .*/listen: \":$((gw + 1))\"/" "$work/config.yaml" > "$work/config-2.yaml"
+  "$work/gateway" -config "$work/config-2.yaml" 2> "$work/gateway-2.log" & second=$!; pids+=("$second")
+  gateways+=("$url2")
+}
+start_front_door() { # one address for both gateways, the first one preferred; sets $door
+  door="http://127.0.0.1:$((gw + 2))"
+  "$work/frontdoor" -listen "127.0.0.1:$((gw + 2))" -gateways "$url,$url2" "$@" 2> "$work/frontdoor.log" & pids+=($!)
+}
+clients="$url" # where the load is sent
+if [ "$mode" = load ] && [ "${LOAD_GATEWAYS:-1}" = 2 ]; then
+  start_second_gateway
+  start_front_door
+  if [ "${LOAD_SPREAD:-}" = both ]; then clients="$url,$url2"; else clients="$door"; fi
+fi
+if [ "$mode" = verify ]; then
+  # A second gateway stands by through every check. The front door is
+  # started for the checks at the end, which are about the two together.
+  start_second_gateway
+fi
+if [ "$mode" = run ]; then
+  start_second_gateway
+  start_front_door
+fi
 
 key="dev-laptop-key"
-snapshot() { curl -s "$url/debug/admission" -H "Authorization: Bearer $key"; }
+snapshot() { curl -s "${1:-$url}/debug/admission" -H "Authorization: Bearer $key"; }
 listed() { local snap; snap="$(snapshot)"; grep -q "\"id\":\"$1\"" <<<"$snap"; }
 for _ in $(seq 100); do
   up=yes
   for port in "${ports[@]}"; do curl -sf "http://127.0.0.1:$port/health" || up=no; done
-  [ "$up" = yes ] && curl -sf "$url/healthz" >/dev/null && listed fake-1 && listed fake-2 && break
+  for g in "${gateways[@]}" ${door:-}; do curl -sf "$g/healthz" >/dev/null || up=no; done
+  [ "$up" = yes ] && listed fake-1 && listed fake-2 && break
   sleep 0.1
 done
 
 if [ "$mode" = run ]; then
   cat <<EOF
-Gateway on $url, fake model servers on ports $f1 and $f2. Try:
+Two gateways on $url and $url2, the front door for both on $door, and
+fake model servers on ports $f1 and $f2. Clients use the front door. Try:
 
-  curl -N $url/v1/chat/completions \\
+  curl -N $door/v1/chat/completions \\
     -H "Authorization: Bearer $key" \\
     -d '{"model":"fake-model","stream":true,"messages":[{"role":"user","content":"hello"}]}'
 
   curl -s $url/debug/admission -H "Authorization: Bearer $key"
   curl -s $url/metrics | grep ^gateway_
 
-The model servers registered themselves. Stop one (its process is
-"fakeserver -addr 127.0.0.1:$f1") and it leaves the list above within 3 s.
+The model servers registered themselves with both gateways. Stop one (its
+process is "fakeserver -addr 127.0.0.1:$f1") and it leaves the list above
+within 3 s.
+
+The front door sends every request to the first gateway while it is
+healthy. Which one is in use, and what happens when you kill it:
+
+  curl -s $door/frontdoor/status
+  pkill -f "gateway -config $work/config.yaml"
 
 Ctrl-C stops everything.
 EOF
@@ -142,7 +192,13 @@ wait_until() { # wait_until <description> <command...>
 }
 # The helpers below read a whole answer before searching it. Piping curl
 # straight into "grep -q" can fail under pipefail when grep exits early.
-idle() { local snap; snap="$(snapshot)"; ! grep -q '"slots_in_use":[1-9]' <<<"$snap"; }
+idle() { # no gateway counts a slot as held
+  local g snap
+  for g in "${gateways[@]}"; do
+    snap="$(snapshot "$g")"
+    if grep -q '"slots_in_use":[1-9]' <<<"$snap"; then return 1; fi
+  done
+}
 stats() { curl -s "http://127.0.0.1:$1/fake/stats"; }
 slow() { # make a fake server's replies long enough to interrupt
   curl -sf -X PUT "http://127.0.0.1:$1/fake/behavior" -d '{"reply_tokens":100000,"tokens_per_second":50}'
@@ -158,14 +214,14 @@ started() { stats "$1" | grep -o '"started":[0-9]*' | cut -d: -f2; }
 if [ "$mode" = load ]; then
   # k6 is built from source the first time, which takes a minute or two.
   # Set K6 to use an installed one, for example K6=k6.
-  ${K6:-go run go.k6.io/k6@v1.8.3} run --quiet --no-usage-report -e "GATEWAY_URL=$url" -e "AGENTS=${LOAD_AGENTS:-20}" test/load/chat.js \
+  ${K6:-go run go.k6.io/k6@v1.8.3} run --quiet --no-usage-report -e "GATEWAY_URL=$clients" -e "AGENTS=${LOAD_AGENTS:-20}" test/load/chat.js \
     || fail "the k6 load test did not pass"
   pass "k6: no request failed and every reply arrived whole"
 
   wait_until "no slot or token is held after the load" idle
   pass "no slot or token is held after the load"
 
-  metrics="$(curl -s "$url/metrics")"
+  metrics="$(for g in "${gateways[@]}"; do curl -s "$g/metrics"; done)"
   sum() { awk -v name="$1" '$1 ~ "^" name "(\\{|$)" { total += $NF } END { print total + 0 }' <<<"$metrics"; }
   finished="$(sum gateway_requests_total)"
   completed="$(awk '/^gateway_requests_total\{outcome="completed"/ { total += $NF } END { print total + 0 }' <<<"$metrics")"
@@ -173,16 +229,17 @@ if [ "$mode" = load ]; then
     || fail "the gateway finished $finished requests and only $completed completed: $(grep ^gateway_requests_total <<<"$metrics")"
   pass "the gateway counts all $finished requests as completed"
 
-  started=0; whole=0
+  started=0; whole=0; waited=0; preempted=0
+  count() { grep -o "\"$1\":[0-9]*" <<<"$st" | cut -d: -f2; }
   for port in "${ports[@]}"; do
     st="$(stats "$port")"
     grep -q '"in_flight":0' <<<"$st" && grep -q '"tokens_held":0' <<<"$st" \
       || fail "the model server on port $port is still working on something: $st"
-    grep -q '"waited":0' <<<"$st" && grep -q '"preemptions":0' <<<"$st" \
-      || fail "the model server on port $port ran out of memory: requests waited inside it or were preempted, which admission by tokens should prevent: $st"
-    started=$((started + $(grep -o '"started":[0-9]*' <<<"$st" | cut -d: -f2)))
-    whole=$((whole + $(grep -o '"completed":[0-9]*' <<<"$st" | cut -d: -f2)))
+    started=$((started + $(count started))); whole=$((whole + $(count completed)))
+    waited=$((waited + $(count waited))); preempted=$((preempted + $(count preemptions)))
   done
+  [ "$waited" = 0 ] && [ "$preempted" = 0 ] \
+    || fail "the model servers ran out of memory, which admission by tokens should prevent: $waited requests waited inside one and $preempted were preempted, of $started started"
   [ "$started" = "$finished" ] && [ "$whole" = "$finished" ] \
     || fail "the gateway finished $finished requests, and the model servers started $started and completed $whole"
   pass "the model servers started and completed the same $finished requests, and are idle"
@@ -194,8 +251,8 @@ if [ "$mode" = load ]; then
   cached="$(sum gateway_cached_prompt_tokens_total)"; prompt="$(sum gateway_prompt_tokens_total)"
   echo "note cached prompt tokens: $cached of $prompt ($((100 * ${cached%.*} / ${prompt%.*}))%)"
   for source in swarm laptop; do
-    awk -v s="$source" '$1 == "gateway_time_to_first_token_seconds_sum{source=\"" s "\"}" { sum = $NF }
-      $1 == "gateway_time_to_first_token_seconds_count{source=\"" s "\"}" { n = $NF }
+    awk -v s="$source" '$1 == "gateway_time_to_first_token_seconds_sum{source=\"" s "\"}" { sum += $NF }
+      $1 == "gateway_time_to_first_token_seconds_count{source=\"" s "\"}" { n += $NF }
       END { if (n > 0) printf "note time to first token, %s: %.0f ms on average over %d replies\n", s, 1000 * sum / n, n }' <<<"$metrics"
   done
   echo "load: all checks passed"
@@ -259,18 +316,10 @@ wait_until "the slot of the long reply is free" idle
 slow "$f1"; slow "$f2"
 
 if [ -n "${REDIS_URL:-}" ]; then
-  # A second gateway on the same Redis takes a request and is then killed.
-  # The first gateway must count that slot as held, and must see it come
-  # free by itself when the dead gateway's lease runs out.
-  gw2=$((gw + 1))
-  sed "s/^listen: .*/listen: \":$gw2\"/" "$work/config.yaml" > "$work/config-2.yaml"
-  # Model servers send their heartbeats to the first gateway only, so the
-  # second one is given the list in its config file. How two gateways share
-  # one list is an open question (docs/open-questions.md, question 10).
-  printf 'servers:\n  - {id: fake-1, url: "http://127.0.0.1:%s", slots: 2, cache_tokens: 200000}\n  - {id: fake-2, url: "http://127.0.0.1:%s", slots: 2, cache_tokens: 200000}\n' "$f1" "$f2" >> "$work/config-2.yaml"
-  "$work/gateway" -config "$work/config-2.yaml" 2> "$work/gateway-2.log" & second=$!; pids+=($second)
-  wait_until "the second gateway is up" curl -sf -o /dev/null "http://127.0.0.1:$gw2/healthz"
-  (url="http://127.0.0.1:$gw2"; chat >/dev/null) &
+  # The second gateway, on the same Redis, takes a request and is then
+  # killed. The first gateway must count that slot as held, and must see it
+  # come free by itself when the dead gateway's lease runs out.
+  (url="$url2"; chat >/dev/null) &
   held() { local snap; snap="$(snapshot)"; grep -q '"slots_in_use":1' <<<"$snap"; }
   wait_until "the first gateway counts the slot the second one holds" held
   pass "with Redis, a slot held by a second gateway counts at the first one"
@@ -280,6 +329,8 @@ if [ -n "${REDIS_URL:-}" ]; then
   pass "with Redis, a gateway killed with kill -9 frees its slot when its 2 s lease runs out"
   generating() { local all; all="$(stats "$f1")$(stats "$f2")"; grep -q '"in_flight":[1-9]' <<<"$all"; }
   wait_until "the model servers have stopped working for the killed gateway" eval "! generating"
+  gateways=("$url"); start_second_gateway
+  wait_until "the second gateway is up again" curl -sf -o /dev/null "$url2/healthz"
 fi
 
 chat > "$work/cut.txt" & client=$!
@@ -334,6 +385,96 @@ for line in 'outcome="completed",source="laptop"} 6' 'outcome="canceled",source=
     || fail "/metrics has no gateway_requests_total{$line: $(grep ^gateway_requests_total <<<"$metrics")"
 done
 pass "/metrics counts six completed, two canceled and one server_failed request"
+
+# ---- two gateways and the front door ----
+
+listed_at() { local snap; snap="$(snapshot "$1")"; grep -q '"id":"fake-1"' <<<"$snap" && grep -q '"id":"fake-2"' <<<"$snap"; }
+wait_until "the second gateway lists both model servers" listed_at "$url2"
+listed_at "$url" || fail "the first gateway does not list both model servers: $(snapshot)"
+pass "both gateways list both model servers, each from the servers' own heartbeats"
+
+start_front_door -check-every 200ms
+in_use() { curl -s "$door/frontdoor/status" | grep -o '"in_use":"[^"]*"' | cut -d'"' -f4; }
+wait_until "the front door answers" eval '[ "$(in_use)" = "$url" ]'
+through() { # through <file> <curl options...> -- one streamed chat request through the front door
+  local file="$1"; shift
+  curl -sN -D "$file.headers" "$door/v1/chat/completions" -H "Authorization: Bearer $key" \
+    -d '{"model":"fake-model","stream":true,"messages":[{"role":"user","content":"hello"}]}' "$@" > "$file"
+}
+answered_by() { tr -d '\r' < "$1.headers" | sed -n 's/^X-Gateway: //p'; }
+whole() { grep -q '"content":"tok19 "' "$1" && [ "$(grep -v '^$' "$1" | tail -n 1)" = "data: [DONE]" ] && ! grep -q '"error"' "$1"; }
+fast "$f1"; fast "$f2"
+through "$work/door-1.txt"
+whole "$work/door-1.txt" && [ "$(answered_by "$work/door-1.txt")" = "$url" ] \
+  || fail "a request through the front door: answered by '$(answered_by "$work/door-1.txt")', ending $(tail -c 200 "$work/door-1.txt")"
+pass "through the front door, a request is answered whole by the first gateway while it is healthy"
+
+# Four long replies fill every slot and a fifth request waits in the first
+# gateway's line. Then the first gateway is killed. The four are lost with
+# it. The fifth has been sent nothing yet, so the front door gives it to
+# the second gateway, and its client must not be able to tell.
+slow "$f1"; slow "$f2"
+lost=()
+for i in 1 2 3 4; do through "$work/lost-$i.txt" --max-time 30 & lost+=($!); done
+full() { local snap; snap="$(snapshot)"; [ "$(grep -o '"slots_in_use":2' <<<"$snap" | wc -l)" = 2 ]; }
+wait_until "four replies fill every slot of the first gateway" full
+through "$work/moved.txt" & moved=$!
+waiting() { local snap; snap="$(snapshot)"; grep -q '"waiting":1' <<<"$snap"; }
+wait_until "a fifth request waits in the first gateway's line" waiting
+fast "$f1"; fast "$f2"
+first_gateway="$(pgrep -f "$work/gateway -config $work/config.yaml")"
+kill -9 "$first_gateway"; wait "$first_gateway" 2>/dev/null || true
+wait "$moved" || true
+whole "$work/moved.txt" && [ "$(answered_by "$work/moved.txt")" = "$url2" ] \
+  || fail "the request that was waiting when its gateway was killed: answered by '$(answered_by "$work/moved.txt")', ending $(tail -c 200 "$work/moved.txt")"
+pass "killing the gateway in use moves a waiting request to the other one: its reply arrives whole and its client sees no error"
+wait "${lost[@]}" || true
+for i in 1 2 3 4; do
+  grep -q '"type":"upstream_error"' "$work/lost-$i.txt" && ! grep -q '\[DONE\]' "$work/lost-$i.txt" \
+    || fail "a reply that was streaming when its gateway was killed did not end with an error event: $(tail -c 200 "$work/lost-$i.txt")"
+done
+pass "the four replies that were streaming through the killed gateway each end with an error event, none hangs"
+[ "$(in_use)" = "$url2" ] || fail "the front door says $(in_use) is in use after the first gateway was killed"
+gateways=("$url2")
+wait_until "nothing is held at the second gateway" idle
+pass "the front door now uses the second gateway, and nothing is left held there"
+
+"$work/gateway" -config "$work/config.yaml" 2>> "$work/gateway.log" & pids+=($!)
+gateways=("$url" "$url2")
+wait_until "the front door uses the first gateway again" eval '[ "$(in_use)" = "$url" ]'
+wait_until "the first gateway lists both model servers again" listed_at "$url"
+through "$work/door-2.txt"
+whole "$work/door-2.txt" && [ "$(answered_by "$work/door-2.txt")" = "$url" ] \
+  || fail "a request after the first gateway came back: answered by '$(answered_by "$work/door-2.txt")', ending $(tail -c 200 "$work/door-2.txt")"
+pass "the first gateway, started again, is used again once it has passed its health checks"
+
+# A planned restart. The gateway in use is told to stop while a 3-second
+# reply runs through it. It finishes that reply and takes nothing new, and
+# the front door sends new requests to the second gateway meanwhile. No
+# client sees an error.
+for port in "$f1" "$f2"; do
+  curl -sf -X PUT "http://127.0.0.1:$port/fake/behavior" -d '{"reply_tokens":300,"tokens_per_second":100}'
+done
+through "$work/planned.txt" --max-time 30 & planned=$!
+streaming() { grep -q '"content":"tok0 "' "$work/planned.txt"; }
+wait_until "a reply is streaming through the first gateway" streaming
+first_gateway="$(pgrep -f "$work/gateway -config $work/config.yaml")"
+kill -TERM "$first_gateway"
+wait_until "the front door uses the second gateway" eval '[ "$(in_use)" = "$url2" ]'
+fast "$f1"; fast "$f2"
+through "$work/meanwhile.txt"
+whole "$work/meanwhile.txt" && [ "$(answered_by "$work/meanwhile.txt")" = "$url2" ] \
+  || fail "a request sent while the first gateway was stopping: answered by '$(answered_by "$work/meanwhile.txt")', ending $(tail -c 200 "$work/meanwhile.txt")"
+wait "$planned" || true
+grep -q '"content":"tok299 "' "$work/planned.txt" && [ "$(grep -v '^$' "$work/planned.txt" | tail -n 1)" = "data: [DONE]" ] \
+  && ! grep -q '"error"' "$work/planned.txt" && [ "$(answered_by "$work/planned.txt")" = "$url" ] \
+  || fail "the reply that was running through the gateway told to stop is not whole: answered by '$(answered_by "$work/planned.txt")', ending $(tail -c 200 "$work/planned.txt")"
+pass "telling the gateway in use to stop (SIGTERM) costs no client an error: its running reply finishes whole and new requests go to the other"
+gone_now() { ! kill -0 "$first_gateway" 2>/dev/null; }
+wait_until "the stopped gateway has ended by itself" gone_now
+"$work/gateway" -config "$work/config.yaml" 2>> "$work/gateway.log" & pids+=($!)
+wait_until "the front door uses the first gateway again" eval '[ "$(in_use)" = "$url" ]'
+wait_until "the first gateway lists both model servers again" listed_at "$url"
 
 # Scaling to zero: every model server is stopped. A request that arrives
 # now waits in line, and the first server to start serves it.
