@@ -594,9 +594,56 @@ grep -q '"content":"tok19 "' <<<"$out" && [ "$(tail -n 1 <<<"$out")" = "data: [D
 wait_until "the slot is free after the reply" idle
 pass "with every model server stopped, a request waits in line and is served whole by the first one to start"
 
+# Told to stop. A program that is asked to stop (SIGTERM, which is what
+# Ctrl-C, a process manager and Kubernetes all send) finishes what it has
+# before it leaves. First a model server: it drains itself, so the reply it
+# is writing arrives from that same server and nobody has to carry it on.
+start_fake 2 "$f2"; stopped_pid=$fake_pid
+wait_until "both model servers are on the list" eval "listed fake-1 && listed fake-2"
+two_seconds "$f1"; two_seconds "$f2"
+resumes() { curl -s "$url/metrics" | awk '/^gateway_reply_resumes_total/ { n += $NF } END { print n + 0 }'; }
+carried="$(resumes)"
+# Sent until one lands on the server that will be stopped.
+for i in 1 2 3 4; do
+  ask "before the stop $i" > "$work/stop-$i.txt" & stop_clients+=($!)
+  busy "$f2" && break; sleep 0.2; busy "$f2" && break
+done
+busy "$f2" || fail "no request reached the model server that is to be stopped"
+kill -TERM "$stopped_pid"
+wait_until "the gateway shows the stopping model server as draining" shows fake-2 draining
+wait "${stop_clients[@]}" || true
+for file in "$work"/stop-*.txt; do
+  whole "$(cat "$file")" 100 || fail "a reply that was running when its model server was told to stop is not whole; it ends: $(tail -c 300 "$file")"
+done
+[ "$(resumes)" = "$carried" ] || fail "a reply was carried on by another server ($carried -> $(resumes)); the stopping server should have finished its own"
+wait "$stopped_pid" || fail "the model server that was told to stop did not exit cleanly"
+pass "a model server told to stop says it is draining, finishes the reply it is writing, and then exits"
+
 wait_until "no slot is held at the end" idle
 ! curl -s "$url/metrics" | grep -q '^gateway_requests_total{outcome="server_failed"' \
   || fail "/metrics counts a failed request, and no client saw one"
 pass "through all of it no request failed, and no slot is held"
+
+# Then the gateway itself, with no front door before it this time, two
+# replies running on the one model server left and a third request waiting
+# in line. It must finish all three: it
+# keeps taking heartbeats, or it would drop the server its line is waiting
+# for, and it answers its health check with 503 so that nothing new is sent.
+# Replies of three seconds: longer than the two seconds after which a
+# server that is not heard from is dropped.
+curl -sf -X PUT "http://127.0.0.1:$f1/fake/behavior" -d '{"reply_tokens":150,"tokens_per_second":50,"prompt_tokens_per_second":5000}'
+for i in 1 2 3; do ask "before the gateway stops $i" > "$work/last-$i.txt" & last_clients+=($!); done
+in_line() { local snap; snap="$(snapshot)"; grep -q '"waiting":1' <<<"$snap"; }
+wait_until "two replies run and a third request waits in line" in_line
+first_gateway="$(pgrep -f "$work/gateway -config $work/config.yaml")"
+kill -TERM "$first_gateway"
+closed() { [ "$(curl -s -o /dev/null -w '%{http_code}' "$url/healthz")" = 503 ]; }
+wait_until "the stopping gateway answers its health check with 503" closed
+wait "${last_clients[@]}" || true
+for file in "$work"/last-*.txt; do
+  whole "$(cat "$file")" 150 || fail "a request the gateway had when it was told to stop did not get a whole reply; it ends: $(tail -c 300 "$file")"
+done
+wait "$first_gateway" || fail "the gateway that was told to stop did not exit cleanly"
+pass "a gateway told to stop finishes its running replies and its waiting line, then exits"
 
 echo "verify: all checks passed"
