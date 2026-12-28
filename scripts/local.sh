@@ -602,11 +602,16 @@ pass "with every model server stopped, a request waits in line and is served who
 # server is drained, then stopped, and no process is left behind.
 kill "$fake_pid"; wait "$fake_pid" 2>/dev/null || true
 wait_until "no model server is on the gateway's list" none_listed
-"$work/autoscaler" -addr "127.0.0.1:$as" -gateways "$url" -key "$key" -server-key dev-server-key \
-  -fakeserver "$work/fakeserver" -dir "$work/pool" -first-port "$f1" -max 2 -slots 2 -cache-tokens 200000 \
-  -interval 200ms -quiet 1s -active-for 1s -empty-for 500ms -startup 1s -start-timeout 30s -server-startup-delay 1s \
-  -server-args "-reply-tokens 20 -tokens-per-second 100 -prompt-tokens-per-second 5000 -heartbeat 200ms" 2>> "$work/autoscaler.log" &
-pids+=($!)
+# start_autoscaler <tokens of memory it gives each server it starts>
+start_autoscaler() {
+  "$work/autoscaler" -addr "127.0.0.1:$as" -gateways "$url" -key "$key" -server-key dev-server-key \
+    -fakeserver "$work/fakeserver" -dir "$work/pool" -first-port "$f1" -max 2 -slots 2 -cache-tokens "$1" \
+    -interval 200ms -quiet 1s -active-for 1s -empty-for 500ms -startup 1s -start-timeout 30s -server-startup-delay 1s \
+    -server-args "-reply-tokens 20 -tokens-per-second 100 -prompt-tokens-per-second 5000 -heartbeat 200ms" 2>> "$work/autoscaler.log" &
+  as_pid=$!
+  pids+=("$as_pid")
+}
+start_autoscaler 200000
 view() { curl -s "http://127.0.0.1:$as/debug/autoscaler"; }
 looking() { local v; v="$(view)"; grep -q '"acting":true' <<<"$v"; }
 servers_on() { pgrep -fc "^$work/fakeserver " || true; }
@@ -616,11 +621,23 @@ sleep 1 # several looks with nobody asking
 whole "$(ask "wake the servers $RANDOM")" 20 || fail "a request that arrived with every server off was not answered whole; the autoscaler says: $(view)"
 [ "$(servers_on)" = 1 ] || fail "$(servers_on) model servers run for one small request, want 1: $(view)"
 pass "with the autoscaler running and no server on, a request starts one server and is answered whole"
+# The autoscaler is stopped and started again with a server setting changed,
+# as an operator does to change it. The server it started before runs on
+# with the old setting, and is still its server to count and to stop.
+kill "$as_pid"; wait "$as_pid" 2>/dev/null || true
+[ "$(servers_on)" = 1 ] || fail "stopping the autoscaler left $(servers_on) model servers running, want the 1 it started left on"
+start_autoscaler 100000
+wait_until "the autoscaler that was started again is looking" looking
+found() { local v; v="$(view)"; grep -Eq '"id":"fake-1","state":"(ready|draining)"' <<<"$v"; }
+found || fail "an autoscaler started again with a server setting changed does not count the server that still runs: $(view)"
+pass "an autoscaler started again with a server setting changed still counts the server it started before"
 # The step is logged once it is done, so the log is waited for as well.
 all_off() { local v; v="$(view)"; [ "$(servers_on)" = 0 ] && grep -q '"want":0' <<<"$v" && grep -q '"step":"stop"' "$work/autoscaler.log"; }
 wait_until "the autoscaler has stopped every server" all_off
 grep -q '"step":"drain"' "$work/autoscaler.log" \
   || fail "the server was stopped without being drained first; the autoscaler's log ends: $(tail -n 15 "$work/autoscaler.log")"
+! grep -q 'address already in use' "$work/autoscaler.log" \
+  || fail "a second model server was started on the port of one that runs; the autoscaler's log has: $(grep -m 3 'address already in use' "$work/autoscaler.log")"
 pass "once the agent has gone quiet the autoscaler drains the server, stops it, and leaves no server process behind"
 
 wait_until "no slot is held at the end" idle

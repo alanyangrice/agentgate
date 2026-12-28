@@ -45,7 +45,7 @@ func main() {
 
 func run(log *slog.Logger) error {
 	var (
-		addr     = flag.String("addr", ":8090", "address for /debug/autoscaler and /healthz")
+		addr     = flag.String("addr", "127.0.0.1:8090", "address for /debug/autoscaler and /healthz; the page has no key, so by default only this machine can read it")
 		gateways = flag.String("gateways", "http://localhost:8080", "every gateway to read counts from, separated by commas")
 		key      = flag.String("key", "", "a gateway key, for reading the gateways' debug pages")
 		interval = flag.Duration("interval", time.Second, "time between looks")
