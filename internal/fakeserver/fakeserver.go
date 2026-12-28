@@ -106,8 +106,21 @@ type Stats struct {
 	// Continued is how many of the started requests asked the server to
 	// carry on a reply that another try had begun (continue_final_message).
 	Continued int `json:"continued"`
-	// InFlight is replies being generated now.
+	// InFlight is replies being generated now. A reply is counted out,
+	// and counted as Completed or Errored, when the server has nothing
+	// more to generate for it. That is just before the events that close
+	// it are sent, so whoever reads the end of a reply finds it counted.
 	InFlight int `json:"in_flight"`
+	// PeakInFlight is the most replies that were being generated at the
+	// same moment since the server started. The gateway promises to send
+	// a server no more requests at once than it has slots, and this is
+	// what the server itself saw of that.
+	//
+	// It can pass the slots for a moment when callers leave. The gateway
+	// frees a slot the moment it drops its call, and the server stops the
+	// reply only once it has noticed the caller is gone. The next request
+	// can arrive in between.
+	PeakInFlight int `json:"peak_in_flight"`
 	// TokensHeld is how many tokens the running requests hold in memory
 	// now.
 	TokensHeld int `json:"tokens_held"`
@@ -283,24 +296,39 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	s.count(func(st *Stats) {
 		st.Started++
 		st.InFlight++
+		st.PeakInFlight = max(st.PeakInFlight, st.InFlight)
 		if req.ContinueFinalMessage {
 			st.Continued++
 		}
 	})
-	outcome := s.generate(r.Context(), w, req, b, pieces, finish, usage)
-	s.count(func(st *Stats) {
-		st.InFlight--
-		switch outcome {
-		case completed:
-			st.Completed++
-		case canceled:
-			st.Canceled++
-		case dropped:
-			st.Dropped++
-		case errored:
-			st.Errored++
+	// over counts the reply out, once. generate calls it as soon as it
+	// has nothing more to generate, which is before it sends the events
+	// that close the reply. A caller that sends its next request the
+	// moment it reads the end of this one then finds this one already
+	// counted out, as it finds its memory free. The call after generate
+	// covers every other way a reply ends.
+	counted := false
+	over := func(how outcome) {
+		if counted {
+			return
 		}
-	})
+		counted = true
+		s.count(func(st *Stats) {
+			st.InFlight--
+			switch how {
+			case completed:
+				st.Completed++
+			case canceled:
+				st.Canceled++
+			case dropped:
+				st.Dropped++
+			case errored:
+				st.Errored++
+			}
+		})
+	}
+	outcome := s.generate(r.Context(), w, req, b, pieces, finish, usage, over)
+	over(outcome)
 	if outcome == dropped {
 		// Closes the connection without finishing the reply.
 		panic(http.ErrAbortHandler)
@@ -415,7 +443,7 @@ func toolCall(n int) []openai.Message {
 }
 
 // generate produces the reply and reports how it ended.
-func (s *Server) generate(ctx context.Context, w http.ResponseWriter, req openai.ChatRequest, b Behavior, pieces []openai.Message, finish string, usage *openai.Usage) outcome {
+func (s *Server) generate(ctx context.Context, w http.ResponseWriter, req openai.ChatRequest, b Behavior, pieces []openai.Message, finish string, usage *openai.Usage, over func(outcome)) outcome {
 	// pause waits for d and reports false if the caller went away first.
 	pause := func(d time.Duration) bool {
 		if d <= 0 {
@@ -491,6 +519,7 @@ func (s *Server) generate(ctx context.Context, w http.ResponseWriter, req openai
 			failure := openai.ErrorBody{Error: openai.Error{
 				Message: "fake server told to fail mid-reply", Type: "InternalServerError", Code: http.StatusInternalServerError,
 			}}
+			over(errored)
 			if !req.Stream {
 				openai.WriteError(w, http.StatusInternalServerError, failure.Error.Type, failure.Error.Message)
 				return errored
@@ -515,6 +544,7 @@ func (s *Server) generate(ctx context.Context, w http.ResponseWriter, req openai
 	}
 
 	s.leave(job)
+	over(completed)
 	usage.CompletionTokens, usage.TotalTokens = len(pieces), usage.PromptTokens+len(pieces)
 	if !req.Stream {
 		whole := &openai.Message{Role: "assistant", Content: text.String(), Reasoning: thoughts.String()}

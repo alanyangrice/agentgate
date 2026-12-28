@@ -66,7 +66,7 @@ func run(log *slog.Logger) error {
 		command  = flag.String("fakeserver", "fakeserver", "the fake model server program to run")
 		dir      = flag.String("dir", filepath.Join(os.TempDir(), "gateway-autoscaler"), "directory that records which servers this autoscaler started")
 		ports    = flag.Int("first-port", 9001, "port of the first server; the next ones follow")
-		register = flag.String("register", "", "gateway the servers register with (default: the first of -gateways)")
+		register = flag.String("register", "", "gateways the servers register with, separated by commas (default: every one of -gateways)")
 		srvKey   = flag.String("server-key", "", "the gateway's registration key, handed to each server")
 		slots    = flag.Int("slots", 2, "requests one server runs at once")
 		cache    = flag.Int("cache-tokens", 200_000, "tokens of conversation one server holds")
@@ -115,7 +115,13 @@ func run(log *slog.Logger) error {
 		return errors.New("no gateway to read counts from: set -gateways")
 	}
 	if *register == "" {
-		*register = sources[0].URL
+		// Every gateway has to hear a server's heartbeats to send it
+		// requests, and to tell this autoscaler what the server is doing.
+		var all []string
+		for _, g := range sources {
+			all = append(all, g.URL)
+		}
+		*register = strings.Join(all, ",")
 	}
 
 	// The pool has one place for each server that may ever run. A name

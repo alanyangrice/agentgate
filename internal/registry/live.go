@@ -63,6 +63,9 @@ type member struct {
 	// asideUntil is when the server, set aside for failing, may be tried
 	// again. Zero if it is not set aside.
 	asideUntil time.Time
+	// asideAt is when it was last set aside. A try that began before
+	// then says nothing about how the server is now.
+	asideAt time.Time
 	// rests is how many times in a row it has been set aside without a
 	// request working in between.
 	rests int

@@ -30,6 +30,7 @@ import (
 
 	"github.com/alanyangrice/agentgate/internal/admission"
 	"github.com/alanyangrice/agentgate/internal/fakeserver"
+	"github.com/alanyangrice/agentgate/internal/frontdoor"
 	"github.com/alanyangrice/agentgate/internal/openai"
 	"github.com/alanyangrice/agentgate/internal/redistest"
 	"github.com/redis/go-redis/v9"
@@ -83,6 +84,11 @@ type setup struct {
 	// leaseSeconds is how long a crashed gateway's slots stay held in
 	// Redis.
 	leaseSeconds int
+	// gateways is how many gateways run. With 2, a front door stands
+	// before both and clients talk to that, and the model servers put
+	// themselves on both gateways' lists with heartbeats in place of being
+	// named in the config file.
+	gateways int
 	// silenceLimit is how long a model server may send nothing during a
 	// reply before the gateway counts it as failed, both before the reply
 	// begins and in the middle of it. 0 takes the gateway's own defaults,
@@ -99,9 +105,20 @@ type setup struct {
 type cluster struct {
 	t       *testing.T
 	dir     string
-	url     string // the gateway
+	url     string // where clients send requests: the gateway, or the front door when there is one
 	gateway *process
 	fakes   []*process
+	// Only with two gateways: the second gateway and the front door.
+	// gateway is then the first one, which the front door prefers.
+	second, door *process
+}
+
+// at is the same cluster with clients talking to another address, such as
+// one gateway directly when there is a front door.
+func (c *cluster) at(p *process) *cluster {
+	direct := *c
+	direct.url = p.url
+	return &direct
 }
 
 type process struct {
@@ -147,6 +164,10 @@ admission: {reply_reserve_tokens: %d, headroom: 0.1, interactive_slots: %d}
 	case s.silenceLimit > 0:
 		config += fmt.Sprintf("upstream: {idle_timeout: %s}\n", s.silenceLimit)
 	}
+	if s.gateways == 2 {
+		c.startTwo(s, config, listen)
+		return c
+	}
 	config += "servers:\n"
 	for i := range s.servers {
 		addr := freeAddr(t)
@@ -161,12 +182,66 @@ admission: {reply_reserve_tokens: %d, headroom: 0.1, interactive_slots: %d}
 		t.Fatal(err)
 	}
 	c.gateway = c.run("gateway", "gateway", "-config", path)
+	c.gateway.url = c.url
 
 	for _, fake := range c.fakes {
 		c.eventually("the model server "+fake.name+" answers", func() bool { return get(fake.url+"/health", "", nil) == nil })
 	}
 	c.eventually("the gateway answers", func() bool { return get(c.url+"/healthz", "", nil) == nil })
 	return c
+}
+
+// These are quick, so that a scenario does not spend seconds waiting for a
+// gateway to be taken out of use or let back in. The front door checks each
+// gateway every 100 ms, gives up on one after 2 failed checks and uses it
+// again after 3 good ones.
+const (
+	checkEvery = 100 * time.Millisecond
+	serverKey  = "test-server-key"
+)
+
+// startTwo runs two gateways with the same config, a front door before
+// them, and model servers that register with both gateways.
+func (c *cluster) startTwo(s setup, config, listen string) {
+	c.t.Helper()
+	config += fmt.Sprintf("registration: {key: %s, drop_after: 1s}\n", serverKey)
+	urls := []string{"http://" + listen, "http://" + freeAddr(c.t)}
+	for i, url := range urls {
+		name := []string{"gateway", "gateway-2"}[i]
+		path := filepath.Join(c.dir, name+".yaml")
+		own := strings.Replace(config, fmt.Sprintf("listen: %q", listen), fmt.Sprintf("listen: %q", strings.TrimPrefix(url, "http://")), 1)
+		if err := os.WriteFile(path, []byte(own), 0o600); err != nil {
+			c.t.Fatal(err)
+		}
+		p := c.run(name, "gateway", "-config", path)
+		p.url = url
+		if i == 0 {
+			c.gateway = p
+		} else {
+			c.second = p
+		}
+	}
+	for i := range s.servers {
+		addr := freeAddr(c.t)
+		fake := c.run(fmt.Sprintf("fake-%d", i+1), "fakeserver", "-addr", addr, "-tokens-per-second", "0",
+			"-cache-tokens", fmt.Sprint(s.gatewayBelieves), "-id", fmt.Sprintf("fake-%d", i+1), "-url", "http://"+addr,
+			"-slots", fmt.Sprint(s.slots), "-register", strings.Join(urls, ","), "-server-key", serverKey, "-heartbeat", "100ms")
+		fake.url = "http://" + addr
+		c.fakes = append(c.fakes, fake)
+	}
+	doorAddr := freeAddr(c.t)
+	c.door = c.run("frontdoor", "frontdoor", "-listen", doorAddr, "-gateways", strings.Join(urls, ","),
+		"-check-every", checkEvery.String(), "-fall", "2", "-rise", "3", "-give-up", "10")
+	c.door.url = "http://" + doorAddr
+	c.url = c.door.url
+
+	c.eventually("the front door answers", func() bool { return get(c.url+"/frontdoor/status", "", nil) == nil })
+	for _, g := range []*process{c.gateway, c.second} {
+		c.eventually("every model server is on the list of "+g.name, func() bool {
+			snap, err := c.at(g).line()
+			return err == nil && len(snap.Servers) == s.servers
+		})
+	}
 }
 
 // run starts one of the programs. Its log goes to a file named after it.
@@ -194,19 +269,65 @@ func (c *cluster) kill(p *process) {
 	_ = p.cmd.Wait()
 }
 
+// tellToStop asks a process to stop the way a supervisor does before a
+// planned restart (SIGTERM). The process chooses when it ends.
+func (c *cluster) tellToStop(p *process) {
+	c.t.Helper()
+	c.t.Logf("tell %s to stop (kill -TERM)", p.name)
+	_ = p.cmd.Process.Signal(syscall.SIGTERM)
+}
+
+// wantExit waits for a process that was told to stop to end by itself.
+func (c *cluster) wantExit(p *process, limit time.Duration) {
+	c.t.Helper()
+	done := make(chan struct{})
+	go func() { _ = p.cmd.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(limit):
+		c.t.Errorf("%s was told to stop and is still running after %v", p.name, limit)
+	}
+}
+
 // restartGateway starts a new gateway on the old one's address, as a
 // process supervisor would after a crash.
 func (c *cluster) restartGateway() {
 	c.t.Helper()
 	c.t.Log("start the gateway again")
+	url := c.gateway.url
 	c.gateway = c.run("gateway", "gateway", c.gateway.args...)
-	c.eventually("the restarted gateway answers", func() bool { return get(c.url+"/healthz", "", nil) == nil })
+	c.gateway.url = url
+	c.eventually("the restarted gateway answers", func() bool { return get(url+"/healthz", "", nil) == nil })
+}
+
+// freeze stops a process where it stands, without ending it: its
+// connections stay open and it answers nothing. thaw lets it run on.
+func (c *cluster) freeze(p *process) {
+	c.t.Helper()
+	c.t.Logf("freeze %s (kill -STOP)", p.name)
+	_ = p.cmd.Process.Signal(syscall.SIGSTOP)
+}
+
+func (c *cluster) thaw(p *process) {
+	c.t.Helper()
+	c.t.Logf("let %s run on (kill -CONT)", p.name)
+	_ = p.cmd.Process.Signal(syscall.SIGCONT)
+}
+
+// inUse is the gateway the front door sends new requests to now.
+func (c *cluster) inUse() string {
+	c.t.Helper()
+	var s frontdoor.Status
+	if err := get(c.door.url+"/frontdoor/status", "", &s); err != nil {
+		c.t.Fatalf("reading the front door's status: %v", err)
+	}
+	return s.InUse
 }
 
 // stop ends every process and fails the test if any of them reported a
 // data race. After a failed test it shows the end of the gateway's log.
 func (c *cluster) stop() {
-	for _, p := range append(c.fakes, c.gateway) {
+	for _, p := range append(c.fakes, c.gateway, c.second, c.door) {
 		if p != nil {
 			_ = p.cmd.Process.Signal(syscall.SIGKILL)
 			_ = p.cmd.Wait()
@@ -262,6 +383,17 @@ func (c *cluster) behaveAll(b fakeserver.Behavior) {
 	}
 }
 
+// behaveLiving is behaveAll for the model servers that have not been
+// killed.
+func (c *cluster) behaveLiving(b fakeserver.Behavior) {
+	c.t.Helper()
+	for _, fake := range c.fakes {
+		if fake.cmd.ProcessState == nil {
+			c.behave(fake, b)
+		}
+	}
+}
+
 // stats is what one model server says has happened to its requests.
 func (c *cluster) stats(fake *process) fakeserver.Stats {
 	c.t.Helper()
@@ -279,18 +411,23 @@ func (c *cluster) line() (admission.Snapshot, error) {
 	return snap, err
 }
 
-// wantNothingHeld checks that the gateway holds no slot and no tokens,
-// nobody is waiting, and no model server is still working on anything.
+// wantNothingHeld checks that no gateway holds a slot or tokens, nobody is
+// waiting, and no model server is still working on anything.
 func (c *cluster) wantNothingHeld() {
 	c.t.Helper()
 	c.eventually("no slot is held, nobody waits and every model server is idle", func() bool {
-		snap, err := c.line()
-		if err != nil || snap.Waiting != 0 {
-			return false
-		}
-		for _, u := range snap.Servers {
-			if u.SlotsInUse != 0 || u.TokensReserved != 0 {
+		for _, g := range []*process{c.gateway, c.second} {
+			if g == nil || g.cmd.ProcessState != nil {
+				continue // there is no second gateway, or this one was killed
+			}
+			snap, err := c.at(g).line()
+			if err != nil || snap.Waiting != 0 {
 				return false
+			}
+			for _, u := range snap.Servers {
+				if u.SlotsInUse != 0 || u.TokensReserved != 0 {
+					return false
+				}
 			}
 		}
 		for _, fake := range c.fakes {
@@ -303,6 +440,31 @@ func (c *cluster) wantNothingHeld() {
 		}
 		return true
 	})
+}
+
+// watchServers notes, until the returned function is called, the most
+// replies any one model server was generating at the same moment. It asks
+// each server every few milliseconds, which is often enough for replies
+// that last a second or more.
+func (c *cluster) watchServers() (most func() int) {
+	stop, done, peak := make(chan struct{}), make(chan struct{}), 0
+	go func() {
+		defer close(done)
+		for {
+			for _, fake := range c.fakes {
+				var s fakeserver.Stats
+				if get(fake.url+"/fake/stats", "", &s) == nil {
+					peak = max(peak, s.InFlight)
+				}
+			}
+			select {
+			case <-stop:
+				return
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+	}()
+	return func() int { close(stop); <-done; return peak }
 }
 
 // counted reads a counter from the gateway's /metrics page: the sum of
@@ -347,6 +509,7 @@ func (c *cluster) eventually(what string, ok func() bool) {
 // reply is everything a client saw of one streamed chat request.
 type reply struct {
 	id      string        // the gateway's X-Request-Id for the request
+	via     string        // the gateway that answered, as the front door reports it
 	status  int           // the HTTP status, or 0 if no reply began
 	text    string        // all reply text, in order
 	done    bool          // the stream ended with [DONE]
@@ -418,7 +581,7 @@ func (c *cluster) readChat(ctx context.Context, key, prompt string, maxTokens in
 		return r
 	}
 	defer resp.Body.Close()
-	r.status, r.id = resp.StatusCode, resp.Header.Get("X-Request-Id")
+	r.status, r.id, r.via = resp.StatusCode, resp.Header.Get("X-Request-Id"), resp.Header.Get("X-Gateway")
 	if resp.StatusCode != http.StatusOK {
 		var failed openai.ErrorBody
 		if json.NewDecoder(resp.Body).Decode(&failed) == nil && failed.Error.Type != "" {

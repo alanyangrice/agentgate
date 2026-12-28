@@ -37,3 +37,5 @@ jobs:
         run: make verify
       - name: Load test the real programs
         run: make load
+      - name: Check the model of two gateways sharing slots
+        run: make model
