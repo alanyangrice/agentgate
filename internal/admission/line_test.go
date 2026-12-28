@@ -337,3 +337,211 @@ func TestARetryWithNoServerListedWaitsTheFullTime(t *testing.T) {
 		t.Errorf("refused after %v, want the full 300ms", waited)
 	}
 }
+
+// held admits a request that must be served at once, and fails the test if
+// it is not.
+func held(t *testing.T, line *admission.Line, id admission.RequestID) admission.Lease {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	l, err := line.Admit(ctx, admission.Request{ID: id, Attempt: 1, PromptTokens: 10})
+	if err != nil {
+		t.Fatalf("Admit(%s): %v", id, err)
+	}
+	return l
+}
+
+// answer is how a request that waited came out, and how long it took.
+type answer struct {
+	err   error
+	after time.Duration
+}
+
+// queue admits a request that is expected to wait, and reports how it ends.
+// It returns once the line counts it as waiting.
+func queue(t *testing.T, line *admission.Line, id admission.RequestID, waiting int) <-chan answer {
+	t.Helper()
+	out := make(chan answer, 1)
+	start := time.Now()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		l, err := line.Admit(ctx, admission.Request{ID: id, Attempt: 1, PromptTokens: 10})
+		if err == nil {
+			l.Release(admission.Result{Outcome: admission.Completed})
+		}
+		out <- answer{err, time.Since(start)}
+	}()
+	inLine(t, line, waiting)
+	return out
+}
+
+// inLine returns once the line counts n requests as waiting.
+func inLine(t *testing.T, line *admission.Line, n int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		s, err := line.Snapshot(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.Waiting == n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d waiting, want %d", s.Waiting, n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// unanswered fails the test if the request is answered within d.
+func unanswered(t *testing.T, what string, got <-chan answer, d time.Duration) {
+	t.Helper()
+	select {
+	case a := <-got:
+		t.Fatalf("%s: answered after %v with error %v, want it still waiting", what, a.after, a.err)
+	case <-time.After(d):
+	}
+}
+
+// refused fails the test unless the request is refused for want of a
+// server, no sooner than atLeast after from and within five seconds.
+func refused(t *testing.T, what string, got <-chan answer, from time.Time, atLeast time.Duration) {
+	t.Helper()
+	select {
+	case a := <-got:
+		if !errors.Is(a.err, admission.ErrNoServers) {
+			t.Fatalf("%s: got %v, want ErrNoServers", what, a.err)
+		}
+		if waited := time.Since(from); waited < atLeast {
+			t.Fatalf("%s: refused %v after the list emptied, want no sooner than %v", what, waited, atLeast)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s: still waiting 5 s after the last server left, want it refused", what)
+	}
+}
+
+var onlyServer = core.Server{ID: "a", URL: "http://a", Slots: 1, CacheTokens: 1_000}
+
+// Without a limit here, an agent whose request was in line when the last
+// server died would wait until its own client gave up.
+func TestARequestInLineWhenTheLastServerLeavesIsRefusedAfterTheWait(t *testing.T) {
+	reg := &listing{}
+	reg.set(onlyServer)
+	line := admission.NewMemory(reg, admission.Policy{ReplyReserveTokens: 100, Headroom: 0.1, WaitForServer: 400 * time.Millisecond})
+	defer func() { _ = line.Close() }()
+
+	running := held(t, line, "running")
+	second := queue(t, line, "second", 1)
+	// It has been in line longer than the wait allows, with a server
+	// listed all along. That alone refuses nothing.
+	unanswered(t, "while the server is listed", second, 600*time.Millisecond)
+
+	reg.set()
+	gone := time.Now()
+	refused(t, "after the server left", second, gone, 400*time.Millisecond)
+	running.Release(admission.Result{Outcome: admission.ServerFailed})
+}
+
+// The first server of the day registers, takes one request and dies. The
+// requests that saw it arrive must not wait for ever for it to come back.
+func TestARequestThatSawAServerComeAndGoIsRefusedAfterTheWait(t *testing.T) {
+	reg := &listing{}
+	line := admission.NewMemory(reg, admission.Policy{ReplyReserveTokens: 100, Headroom: 0.1, WaitForServer: 400 * time.Millisecond})
+	defer func() { _ = line.Close() }()
+
+	// Two requests arrive with nothing on. The first takes the server's
+	// one slot when it registers, and keeps it.
+	taken := make(chan admission.Lease, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		l, err := line.Admit(ctx, admission.Request{ID: "first", Attempt: 1, PromptTokens: 10})
+		if err != nil {
+			t.Errorf("the first request: %v", err)
+		}
+		taken <- l
+	}()
+	inLine(t, line, 1)
+	second := queue(t, line, "second", 2)
+	reg.set(onlyServer)
+	first := <-taken
+	if first == nil {
+		t.FailNow()
+	}
+	// The second has now seen a server, and waits for its slot like any
+	// request. Being past the wait while a server is listed refuses nothing.
+	unanswered(t, "while a server is listed", second, 600*time.Millisecond)
+
+	reg.set()
+	gone := time.Now()
+	refused(t, "the request that saw the server come and go", second, gone, 400*time.Millisecond)
+	first.Release(admission.Result{Outcome: admission.ServerFailed})
+}
+
+// The morning of scaling to zero: no server has been listed for hours, far
+// longer than the wait. A request that arrives then still gets the whole
+// wait, because a server is only started once it has asked.
+func TestARequestThatArrivesLongAfterTheListEmptiedStillGetsTheWholeWait(t *testing.T) {
+	reg := &listing{}
+	line := admission.NewMemory(reg, admission.Policy{ReplyReserveTokens: 100, Headroom: 0.1, WaitForServer: 400 * time.Millisecond})
+	defer func() { _ = line.Close() }()
+
+	// An earlier request makes sure the line has looked and found no
+	// server. It waits its time out, and then nothing happens for a while.
+	early := time.Now()
+	refused(t, "the earlier request", queue(t, line, "early", 1), early, 400*time.Millisecond)
+	time.Sleep(300 * time.Millisecond)
+
+	arrived := time.Now()
+	next := queue(t, line, "next", 1)
+	unanswered(t, "the request that arrived long after the list emptied", next, 250*time.Millisecond)
+	refused(t, "the same request, once its own wait is over", next, arrived, 400*time.Millisecond)
+}
+
+func TestTheWaitForAServerStartsAgainEachTimeTheListEmpties(t *testing.T) {
+	reg := &listing{}
+	reg.set(onlyServer)
+	line := admission.NewMemory(reg, admission.Policy{ReplyReserveTokens: 100, Headroom: 0.1, WaitForServer: 500 * time.Millisecond})
+	defer func() { _ = line.Close() }()
+
+	running := held(t, line, "running")
+	second := queue(t, line, "second", 1)
+
+	// Empty for 300 ms, a server for 300 ms, empty again. The two empty
+	// spells together are longer than the wait, and neither is.
+	reg.set()
+	unanswered(t, "in the first spell with no server", second, 300*time.Millisecond)
+	reg.set(onlyServer)
+	unanswered(t, "while the server is back", second, 300*time.Millisecond)
+	reg.set()
+	again := time.Now()
+	unanswered(t, "early in the second spell", second, 300*time.Millisecond)
+	refused(t, "late in the second spell", second, again, 500*time.Millisecond)
+	running.Release(admission.Result{Outcome: admission.ServerFailed})
+}
+
+func TestWithNoWaitSetARequestInLineOutlastsAnEmptyList(t *testing.T) {
+	reg := &listing{}
+	reg.set(onlyServer)
+	line := admission.NewMemory(reg, admission.Policy{ReplyReserveTokens: 100, Headroom: 0.1})
+	defer func() { _ = line.Close() }()
+
+	running := held(t, line, "running")
+	second := queue(t, line, "second", 1)
+	reg.set()
+	unanswered(t, "with no server listed and no wait set", second, 700*time.Millisecond)
+
+	// The server comes back and its slot is freed: the request is served.
+	reg.set(onlyServer)
+	running.Release(admission.Result{Outcome: admission.Completed})
+	select {
+	case a := <-second:
+		if a.err != nil {
+			t.Fatalf("the request that outlasted the empty list got %v, want a slot", a.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the request was not served after the server came back")
+	}
+}
