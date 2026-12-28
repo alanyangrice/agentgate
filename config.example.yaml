@@ -43,3 +43,15 @@ models:
 admission:
   reply_reserve_tokens: 1024
   headroom: 0.10
+
+# What the gateway does when a model server fails. A request that fails
+# before any of its reply has reached the client is tried again, on another
+# server when there is one. These numbers are placeholders, not decisions.
+#   max_attempts:  tries per request, the first one included
+#   retry_backoff: longest wait before the second try; doubles after that
+#   idle_timeout:  a server that sends nothing for this long during a
+#                  streamed reply counts as failed
+upstream:
+  max_attempts: 3
+  retry_backoff: 250ms
+  idle_timeout: 2m

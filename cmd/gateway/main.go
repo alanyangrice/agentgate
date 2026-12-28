@@ -64,6 +64,9 @@ func run(configPath string, log *slog.Logger) error {
 			Models:       cfg.Models,
 			MaxBodyBytes: cfg.MaxBodyBytes,
 			Upstream:     &http.Client{}, // no overall timeout: replies stream for minutes
+			MaxAttempts:  cfg.Upstream.MaxAttempts,
+			RetryBackoff: cfg.Upstream.RetryBackoff,
+			IdleTimeout:  cfg.Upstream.IdleTimeout,
 			Log:          log,
 		}),
 		ReadHeaderTimeout: 10 * time.Second,

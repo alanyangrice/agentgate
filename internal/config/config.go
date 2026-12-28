@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"time"
 
 	"go.yaml.in/yaml/v3"
 
@@ -29,6 +30,21 @@ type Config struct {
 	Admission admission.Policy
 	// MaxBodyBytes caps the size of a request body.
 	MaxBodyBytes int64
+	// Upstream holds the numbers for calls to model servers.
+	Upstream Upstream
+}
+
+// Upstream says what the gateway does when a model server fails.
+type Upstream struct {
+	// MaxAttempts is how many times one request may be tried before the
+	// gateway gives up on it.
+	MaxAttempts int `yaml:"max_attempts"`
+	// RetryBackoff is the longest wait before the second try. The wait
+	// doubles for each try after that.
+	RetryBackoff time.Duration `yaml:"retry_backoff"`
+	// IdleTimeout is how long a model server may send nothing during a
+	// streamed reply before it counts as failed.
+	IdleTimeout time.Duration `yaml:"idle_timeout"`
 }
 
 type file struct {
@@ -50,7 +66,8 @@ type file struct {
 		ReplyReserveTokens int     `yaml:"reply_reserve_tokens"`
 		Headroom           float64 `yaml:"headroom"`
 	} `yaml:"admission"`
-	MaxBodyBytes int64 `yaml:"max_body_bytes"`
+	MaxBodyBytes int64    `yaml:"max_body_bytes"`
+	Upstream     Upstream `yaml:"upstream"`
 }
 
 // Load reads and checks the config file at path.
@@ -79,6 +96,7 @@ func Parse(raw []byte, getenv func(string) string) (Config, error) {
 		Keys:         make(map[string]core.Source),
 		Models:       f.Models,
 		MaxBodyBytes: f.MaxBodyBytes,
+		Upstream:     f.Upstream,
 		Admission: admission.Policy{
 			ReplyReserveTokens: f.Admission.ReplyReserveTokens,
 			Headroom:           f.Admission.Headroom,
@@ -89,6 +107,21 @@ func Parse(raw []byte, getenv func(string) string) (Config, error) {
 	}
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = 32 << 20
+	}
+	// The numbers below are placeholders until Alan decides them
+	// (docs/open-questions.md, questions 2 and 6).
+	up := &cfg.Upstream
+	if up.MaxAttempts == 0 {
+		up.MaxAttempts = 3
+	}
+	if up.RetryBackoff == 0 {
+		up.RetryBackoff = 250 * time.Millisecond
+	}
+	if up.IdleTimeout == 0 {
+		up.IdleTimeout = 2 * time.Minute
+	}
+	if up.MaxAttempts < 1 || up.MaxAttempts > 10 || up.RetryBackoff < 0 || up.IdleTimeout < 0 {
+		return Config{}, errors.New("upstream: max_attempts must be from 1 to 10, and retry_backoff and idle_timeout must not be negative")
 	}
 	if cfg.Admission.ReplyReserveTokens < 0 || cfg.Admission.Headroom < 0 || cfg.Admission.Headroom >= 1 {
 		return Config{}, errors.New("admission: reply_reserve_tokens must be 0 or more and headroom from 0 up to 1")
