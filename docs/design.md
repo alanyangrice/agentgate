@@ -228,6 +228,7 @@ This is a circuit breaker, named after the switch in a house that cuts the power
 - *A try that works clears the count*, so only failures in a row add up. A client that hangs up says nothing about the server and is not counted. A server that refuses a request as invalid is working.
 - *Three, because one bad request must not take a server out.* A request that fails wherever it is sent says something about the request. Its three tries over two servers put at most two on the same one. With a limit of one or two, a single such request set a healthy server aside (measured, in open question 16).
 - *A server on trial that begins a reply gets its other slots back at once*, because a reply can run for minutes. It stays on probation until a reply has ended well: a server can begin every reply and finish none, and then one more failure sets it aside again.
+- *A try that began before the server was set aside is old evidence, and is not counted.* A reply can run for minutes. One that began while the server was well can end well long after the server broke, and that must not put the server back in use. One that fails late is the fault that was already counted, and must not double the time aside. So the gateway reports when each try began, and the list ignores a result, or a first token, from a try older than the last time it set the server aside (found by the locking audit).
 - *If every server is set aside, all are offered.* Leaving them all out would refuse every request for certain, and trying one may work.
 - *The gateway learns of a failure before the slot is free*, so the request that takes the slot next is not sent to a server that has just been found failing.
 
@@ -243,6 +244,8 @@ Measured with `make load` and one of two servers answering 500 to everything: wi
 | `set_aside` | The gateway, about a serving server whose requests keep failing (note 21) | No | Yes |
 
 Draining is how a server is taken out of service without a client noticing, which is what scaling down needs. Whoever wants a server gone tells that server: for the fake, `PUT /fake/drain` with `{"draining": true}`, and `false` calls it off. The server's next heartbeat says `draining`, and the gateway stops sending it requests. A conversation that lived there moves at its next turn, by the ordinary routing rule. The server is empty when `GET /debug/servers` shows it draining with `running` at 0, and its own count of running requests agrees. Then it can be stopped.
+
+One reading of "draining, 0 running" is not proof. A request that was given this server a moment before the drain is counted in `running` only once its try starts, and between the two the waiting line may spend up to a second on the shared ledger in Redis. Whoever stops the server should see it empty for a few seconds, or on two readings a few seconds apart, and should ask every gateway. Stopping too early is safe, because the reply that is cut is carried on by another server (note 19), and it is wasted work.
 
 `GET /debug/servers` needs a gateway key and answers `{"servers": [{"id", "url", "slots", "cache_tokens", "state", "running"}]}`. `running` is the tries this gateway has in flight on that server. The state names are fixed: the autoscaler reads them.
 
