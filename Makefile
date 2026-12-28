@@ -1,6 +1,6 @@
 # Everyday commands. "make check" is what CI runs.
 
-.PHONY: build test test-redis redis redis-down lint verify verify-redis load scale check run
+.PHONY: build test test-redis redis redis-down lint verify verify-redis load scale model check run
 
 build: ## Build both programs into bin/
 	go build -o bin/ ./cmd/...
@@ -34,7 +34,10 @@ load: ## Run the real programs under a k6 load test
 scale: ## Compare the scaling rules on simulated load (docs/autoscaling.md)
 	go run ./cmd/scalesim
 
-check: lint test verify load ## Everything CI runs, except the Redis tests
+model: ## Check the model of two gateways sharing slots, in every order of steps (needs Java)
+	scripts/model.sh
+
+check: lint test verify load ## Everything CI runs, except the Redis tests and the model
 
 run: ## Run the gateway and two fake model servers until Ctrl-C
 	scripts/local.sh run
