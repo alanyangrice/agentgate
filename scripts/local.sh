@@ -4,6 +4,13 @@
 # gateway. In "load" they are listed in the gateway's config file, so both
 # ways onto the list are run for real.
 #
+# "load" can be given another shape, to compare routing settings by the
+# numbers it prints at the end (docs/design.md, "Routing"):
+#   LOAD_SERVERS, LOAD_SLOTS, LOAD_CACHE_TOKENS   how many model servers,
+#       and the slots and memory of each (default 2, 8 and 8000)
+#   LOAD_AGENTS   how many agents run at once (default 20)
+#   MOVE_MARGIN   routing.move_margin in the gateway's config
+#
 #   scripts/local.sh run      start them and leave them running until Ctrl-C
 #   scripts/local.sh verify   start them, check the request path from outside
 #                             with curl, and stop them
@@ -25,6 +32,7 @@ esac
 
 work="$(mktemp -d)"
 pids=()
+ports=("$f1" "$f2") # of the model servers
 cleanup() {
   for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
   wait 2>/dev/null || true
@@ -58,12 +66,17 @@ if [ "$mode" = load ]; then
   # FAKE_CACHE_TOKENS lower to see what an overfilled server does. That is
   # why these servers are listed in the config and do not register: a
   # server that registers reports its true size.
-  cat >> "$work/config.yaml" <<EOF
-servers:
-  - {id: fake-1, url: "http://127.0.0.1:$f1", slots: 8, cache_tokens: 8000}
-  - {id: fake-2, url: "http://127.0.0.1:$f2", slots: 8, cache_tokens: 8000}
-EOF
-  fake=(-reply-tokens 64 -tokens-per-second 200 -prompt-tokens-per-second 20000 -cache-tokens "${FAKE_CACHE_TOKENS:-8000}")
+  memory="${LOAD_CACHE_TOKENS:-8000}"
+  echo "servers:" >> "$work/config.yaml"
+  for i in $(seq "${LOAD_SERVERS:-2}"); do
+    ports[i-1]=$((f1 + i - 1))
+    echo "  - {id: fake-$i, url: \"http://127.0.0.1:${ports[i-1]}\", slots: ${LOAD_SLOTS:-8}, cache_tokens: $memory}" >> "$work/config.yaml"
+  done
+  # These servers read faster than the ones "make run" starts, and the
+  # routing rule is told so.
+  sed -i -e "s/prompt_tokens_per_second: 5000/prompt_tokens_per_second: 20000/" \
+    ${MOVE_MARGIN:+-e "s/move_margin: .*/move_margin: $MOVE_MARGIN/"} "$work/config.yaml"
+  fake=(-reply-tokens 64 -tokens-per-second 200 -prompt-tokens-per-second 20000 -cache-tokens "${FAKE_CACHE_TOKENS:-$memory}")
 fi
 start_fake() { # start_fake <number> <port>: runs one model server and sets $fake_pid
   "$work/fakeserver" -addr "127.0.0.1:$2" -id "fake-$1" -url "http://127.0.0.1:$2" "${fake[@]}" 2>> "$work/fake-$1.log" &
@@ -71,14 +84,16 @@ start_fake() { # start_fake <number> <port>: runs one model server and sets $fak
 }
 start_fake 1 "$f1"; fake1=$fake_pid
 start_fake 2 "$f2"; fake2=$fake_pid
+for i in $(seq 3 "${#ports[@]}"); do start_fake "$i" "${ports[i-1]}"; done
 "$work/gateway" -config "$work/config.yaml" 2> "$work/gateway.log" & pids+=($!)
 
 key="dev-laptop-key"
 snapshot() { curl -s "$url/debug/admission" -H "Authorization: Bearer $key"; }
 listed() { local snap; snap="$(snapshot)"; grep -q "\"id\":\"$1\"" <<<"$snap"; }
 for _ in $(seq 100); do
-  curl -sf "$url/healthz" >/dev/null && curl -sf "http://127.0.0.1:$f1/health" && curl -sf "http://127.0.0.1:$f2/health" \
-    && listed fake-1 && listed fake-2 && break
+  up=yes
+  for port in "${ports[@]}"; do curl -sf "http://127.0.0.1:$port/health" || up=no; done
+  [ "$up" = yes ] && curl -sf "$url/healthz" >/dev/null && listed fake-1 && listed fake-2 && break
   sleep 0.1
 done
 
@@ -135,7 +150,7 @@ started() { stats "$1" | grep -o '"started":[0-9]*' | cut -d: -f2; }
 if [ "$mode" = load ]; then
   # k6 is built from source the first time, which takes a minute or two.
   # Set K6 to use an installed one, for example K6=k6.
-  ${K6:-go run go.k6.io/k6@v1.8.3} run --quiet --no-usage-report -e "GATEWAY_URL=$url" test/load/chat.js \
+  ${K6:-go run go.k6.io/k6@v1.8.3} run --quiet --no-usage-report -e "GATEWAY_URL=$url" -e "AGENTS=${LOAD_AGENTS:-20}" test/load/chat.js \
     || fail "the k6 load test did not pass"
   pass "k6: no request failed and every reply arrived whole"
 
@@ -151,7 +166,7 @@ if [ "$mode" = load ]; then
   pass "the gateway counts all $finished requests as completed"
 
   started=0; whole=0
-  for port in "$f1" "$f2"; do
+  for port in "${ports[@]}"; do
     st="$(stats "$port")"
     grep -q '"in_flight":0' <<<"$st" && grep -q '"tokens_held":0' <<<"$st" \
       || fail "the model server on port $port is still working on something: $st"
@@ -165,9 +180,16 @@ if [ "$mode" = load ]; then
   pass "the model servers started and completed the same $finished requests, and are idle"
   pass "no model server ran out of memory (no request waited inside one, none preempted)"
 
-  # Not a check: the share of prompt tokens the model servers already
-  # held. It is the number that cache-aware routing (phase 3) should raise.
-  echo "note cached prompt tokens: $(sum gateway_cached_prompt_tokens_total) of $(sum gateway_prompt_tokens_total)"
+  # Not checks: the numbers the routing rule is there to move. The share of
+  # prompt tokens the model servers already held, and how long the first
+  # token of a reply took on average.
+  cached="$(sum gateway_cached_prompt_tokens_total)"; prompt="$(sum gateway_prompt_tokens_total)"
+  echo "note cached prompt tokens: $cached of $prompt ($((100 * ${cached%.*} / ${prompt%.*}))%)"
+  for source in swarm laptop; do
+    awk -v s="$source" '$1 == "gateway_time_to_first_token_seconds_sum{source=\"" s "\"}" { sum = $NF }
+      $1 == "gateway_time_to_first_token_seconds_count{source=\"" s "\"}" { n = $NF }
+      END { if (n > 0) printf "note time to first token, %s: %.0f ms on average over %d replies\n", s, 1000 * sum / n, n }' <<<"$metrics"
+  done
   echo "load: all checks passed"
   exit 0
 fi
