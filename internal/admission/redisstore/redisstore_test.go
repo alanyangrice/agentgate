@@ -234,6 +234,41 @@ func TestTheGatewayKeepsServingWhileRedisIsDownAndCatchesUpAfter(t *testing.T) {
 	}
 }
 
+func TestARedisThatNeverAnswersFailsACallWithinItsTimeLimit(t *testing.T) {
+	// A listener that accepts connections and then says nothing, like a
+	// frozen Redis or a network that drops packets.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			t.Cleanup(func() { _ = c.Close() })
+		}
+	}()
+	rdb, err := redisstore.Connect("redis://" + ln.Addr().String() + "/0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, _, err = redisstore.NewSlots(rdb, time.Minute).Sync(ctx, "gw", nil, nil)
+	if err == nil {
+		t.Fatal("Sync reported success against a Redis that never answers")
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("Sync took %v to give up; the caller allowed 300ms", took)
+	}
+}
+
 func TestDeadLettersAreKeptInARedisStream(t *testing.T) {
 	rdb := redistest.ClientDB(t, 2)
 	ctx := context.Background()

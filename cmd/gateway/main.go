@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"flag"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -16,7 +15,6 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
-	"github.com/redis/go-redis/v9"
 
 	"github.com/alanyangrice/agentgate/internal/admission"
 	"github.com/alanyangrice/agentgate/internal/admission/redisstore"
@@ -62,16 +60,10 @@ func run(configPath string, log *slog.Logger) error {
 		admitter = admission.NewMemory(registry.Static(cfg.Servers), cfg.Admission)
 		deadLetters = admission.LoggedDeadLetters{Log: log}
 	} else {
-		opts, err := redis.ParseURL(cfg.RedisURL)
+		rdb, err := redisstore.Connect(cfg.RedisURL)
 		if err != nil {
-			return fmt.Errorf("redis url: %w", err)
+			return err
 		}
-		// Fail at once instead of retrying inside the client. The line
-		// tries Redis again by itself at its next renewal, and a
-		// request must not wait while a dead Redis is retried.
-		opts.MaxRetries = -1
-		opts.DialerRetries = 1
-		rdb := redis.NewClient(opts)
 		defer func() { _ = rdb.Close() }()
 		// Renewing five times per lease leaves room for a few slow or
 		// lost renewals before the slots are given up.

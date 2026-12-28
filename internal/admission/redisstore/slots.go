@@ -19,6 +19,32 @@ import (
 	"github.com/alanyangrice/agentgate/internal/admission"
 )
 
+// callTimeout is the longest one Redis call may take. Redis on the same
+// network answers in about a millisecond, so a call that takes this long
+// means Redis is frozen or unreachable, and the gateway is better off
+// serving from its own slot counts than waiting any longer.
+const callTimeout = time.Second
+
+// Connect returns a client for the Redis at url, set up to give up quickly.
+// The waiting line treats Redis as optional: it serves from its own counts
+// when a call fails and tries again by itself. So the client must fail
+// fast and must not retry, or requests would wait while a dead Redis is
+// retried.
+func Connect(url string) (*redis.Client, error) {
+	opts, err := redis.ParseURL(url)
+	if err != nil {
+		return nil, fmt.Errorf("redis url: %w", err)
+	}
+	opts.MaxRetries = -1
+	opts.DialerRetries = 1
+	opts.DialTimeout, opts.ReadTimeout, opts.WriteTimeout = callTimeout, callTimeout, callTimeout
+	// Without this the client ignores a caller's deadline while it waits
+	// for an answer, and a Redis that hangs holds the caller for as long
+	// as the client's own timeouts.
+	opts.ContextTimeoutEnabled = true
+	return redis.NewClient(opts), nil
+}
+
 // slotsKey is a Redis hash with one field per gateway. The value is that
 // gateway's whole list of slots and the time until which the list counts:
 //

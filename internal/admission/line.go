@@ -127,6 +127,9 @@ type Line struct {
 	// alone is true while the ledger cannot be reached. The line then
 	// serves from its own counts and ignores other gateways.
 	alone bool
+	// probing is true while a probe is asking whether the ledger is back.
+	probing bool
+	probes  sync.WaitGroup
 }
 
 type waiter struct {
@@ -273,9 +276,56 @@ func (m *Line) run() {
 			// Time to renew this gateway's claim on its slots, and to
 			// look at what the other gateways hold now.
 			renew = true
+			m.probe()
 		}
 		m.dispatch(renew)
 	}
+}
+
+// probe asks a ledger that could not be reached whether it is back. It
+// does so on a goroutine of its own, because a ledger that hangs takes the
+// whole ledgerTimeout to say nothing, and requests must not wait for that:
+// while the line is alone, run grants slots without asking anybody.
+func (m *Line) probe() {
+	m.mu.Lock()
+	if !m.alone || m.probing {
+		m.mu.Unlock()
+		return
+	}
+	m.probing = true
+	held := m.heldList()
+	m.mu.Unlock()
+
+	m.probes.Add(1)
+	go func() {
+		defer m.probes.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), ledgerTimeout)
+		others, _, err := m.ledger.Sync(ctx, m.id, held, nil)
+		cancel()
+
+		m.mu.Lock()
+		m.probing = false
+		if err == nil {
+			m.log.Info("the shared slot ledger is back; it now has this gateway's slots again")
+			// The list sent may be out of date by now, so run sends
+			// the current one straight away.
+			m.alone, m.others, m.unpublished = false, others, true
+		}
+		m.mu.Unlock()
+		if err == nil {
+			m.wake()
+		}
+	}()
+}
+
+// heldList is this gateway's slots in the form the ledger takes. The
+// caller holds m.mu.
+func (m *Line) heldList() []Held {
+	held := make([]Held, 0, len(m.held))
+	for _, h := range m.held {
+		held = append(held, Held{ID: h.id, Server: h.server.ID, Tokens: h.reserved})
+	}
+	return held
 }
 
 // dispatch hands slots to waiting requests, in the order next gives, until
@@ -311,16 +361,14 @@ func (m *Line) dispatch(renew bool) {
 			m.mu.Unlock()
 			return
 		}
-		// While the ledger is unreachable, only a renewal tries it
-		// again. Otherwise every request would wait for a timeout.
-		ask := m.ledger != nil && (!m.alone || renew)
+		// While the ledger is unreachable nobody is asked, or every
+		// request would wait for a timeout. probe finds out when it is
+		// back.
+		ask := m.ledger != nil && !m.alone
 		var held []Held
 		var take *Take
 		if ask {
-			held = make([]Held, 0, len(m.held))
-			for _, h := range m.held {
-				held = append(held, Held{ID: h.id, Server: h.server.ID, Tokens: h.reserved})
-			}
+			held = m.heldList()
 			if l != nil {
 				take = &Take{
 					Held:       Held{ID: l.id, Server: server.ID, Tokens: l.reserved},
@@ -354,10 +402,7 @@ func (m *Line) dispatch(renew bool) {
 			}
 			m.alone, m.others, granted = true, nil, true
 		default:
-			if m.alone {
-				m.log.Info("the shared slot ledger is back; it now has this gateway's slots again")
-			}
-			m.alone, m.others = false, others
+			m.others = others
 		}
 		if l != nil {
 			switch {
@@ -435,6 +480,7 @@ func (m *Line) Snapshot(ctx context.Context) (Snapshot, error) {
 func (m *Line) Close() error {
 	m.closing.Do(func() { close(m.done) })
 	<-m.stopped
+	m.probes.Wait()
 	return nil
 }
 
