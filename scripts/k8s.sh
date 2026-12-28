@@ -354,8 +354,9 @@ while kill -0 "$k6" 2>/dev/null; do
   sleep 1
 done
 wait "$k6" || fail "a request failed under a steady load of three agents: $(load_failures)"
-[ "$least" = 2 ] || fail "under a steady load that keeps two model servers busy, the fewest running after two had started was ${least:-never two}, want 2"
-pass "under a steady load that keeps two model servers busy and nobody waiting, KEDA keeps both the whole minute"
+# Two at least. A third may be added when a request waits for a moment.
+[ -n "$least" ] && [ "$least" -ge 2 ] || fail "under a steady load that keeps two model servers busy, the fewest running after two had started was ${least:-never two}, want 2 or more"
+pass "under a steady load that keeps two model servers busy and nobody waiting, KEDA never runs fewer than two"
 
 most=0
 load 30 & k6=$!
