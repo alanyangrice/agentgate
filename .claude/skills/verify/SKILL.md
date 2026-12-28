@@ -24,7 +24,7 @@ make verify-redis                  # make verify through the Redis-backed waitin
 
 `make load` does the same on ports 28080, 29001 and 29002 and runs the k6 script `test/load/chat.js`: 20 agents and one person for 20 seconds. It passes when no request fails, every reply is whole, nothing is held afterwards and no fake server ran out of memory (no request waited inside one, none preempted).
 
-`go test ./test/failure -v` runs the real programs as separate processes and breaks them: a model server killed, the gateway killed, clients leaving at random moments, a wrong memory size. Add a scenario there when a change is about what happens after something dies.
+`go test ./test/failure -v` runs the real programs as separate processes and breaks them: a model server killed, silent or failing in mid-reply, the gateway killed, Redis gone, clients leaving at random moments, a wrong memory size. Three of the scenarios need Redis and are skipped without `REDIS_URL`. Add a scenario there when a change is about what happens after something dies.
 
 ## 2. Check the thing you changed, by hand
 
