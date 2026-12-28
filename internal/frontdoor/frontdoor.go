@@ -47,6 +47,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -75,7 +76,7 @@ type Config struct {
 	// than Fall on purpose. A gateway that pauses for a moment, because
 	// its machine was busy or the network changed, goes on with its
 	// replies when it wakes, and ending them early would cost each client
-	// a reply it was about to get whole.
+	// a reply it was about to get whole. New refuses one below Fall.
 	GiveUp int
 	// Rise is how many checks in a row must pass before a gateway that
 	// was down is used again. It keeps a gateway that crashes and
@@ -136,7 +137,21 @@ const (
 
 // New returns a door. Every gateway starts as healthy, so the first request
 // does not have to wait for the first health check.
-func New(cfg Config) *Door {
+//
+// It refuses limits that cannot be meant. The one that matters most is
+// GiveUp below Fall: left at zero, it would end every running reply at the
+// first health check that got no answer.
+func New(cfg Config) (*Door, error) {
+	switch {
+	case len(cfg.Gateways) == 0:
+		return nil, errors.New("the front door needs at least one gateway")
+	case cfg.CheckEvery <= 0:
+		return nil, fmt.Errorf("the time between health checks is %v, and must be more than zero", cfg.CheckEvery)
+	case cfg.Fall < 1 || cfg.Rise < 1:
+		return nil, fmt.Errorf("fall is %d and rise is %d, and each must be at least 1", cfg.Fall, cfg.Rise)
+	case cfg.GiveUp < cfg.Fall:
+		return nil, fmt.Errorf("give-up is %d and fall is %d: replies that are running would be ended before new requests stop being sent, so give-up must be at least fall", cfg.GiveUp, cfg.Fall)
+	}
 	d := &Door{cfg: cfg, client: &http.Client{
 		// No overall timeout: a request may wait in line and then stream
 		// for minutes. Only connecting is limited, so that a gateway
@@ -152,7 +167,7 @@ func New(cfg Config) *Door {
 		g.alive, g.giveUp = context.WithCancel(context.Background())
 		d.gateways = append(d.gateways, g)
 	}
-	return d
+	return d, nil
 }
 
 // Watch checks every gateway's health until ctx ends.

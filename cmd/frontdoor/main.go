@@ -37,7 +37,11 @@ func main() {
 		cfg.Log.Error("cannot start", "error", err)
 		os.Exit(2)
 	}
-	door := frontdoor.New(cfg)
+	door, err := frontdoor.New(cfg)
+	if err != nil {
+		cfg.Log.Error("cannot start", "error", err)
+		os.Exit(2)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

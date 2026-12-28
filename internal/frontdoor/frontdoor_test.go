@@ -126,7 +126,10 @@ func openWith(t *testing.T, cfg frontdoor.Config, gateways ...*stub) string {
 		}
 		cfg.Gateways = append(cfg.Gateways, u)
 	}
-	door := frontdoor.New(cfg)
+	door, err := frontdoor.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go door.Watch(ctx)
@@ -661,5 +664,31 @@ func TestRequestBodyOverTheLimitIsRefused(t *testing.T) {
 	front := open(t, first)
 	if got := ask(t, front, strings.Repeat("x", 2<<20)); got.status != http.StatusRequestEntityTooLarge || first.asked() != 0 {
 		t.Fatalf("got status %d and the gateway was sent %d requests; want 413 and none", got.status, first.asked())
+	}
+}
+
+// A front door started with limits that cannot be meant must say so and
+// not start. With give-up left out it would end every running reply at the
+// first health check that got no answer, which is the fault that a longer
+// limit for running replies was added to remove.
+func TestFrontDoorRefusesLimitsThatCannotBeMeant(t *testing.T) {
+	gateway, _ := url.Parse("http://gateway-a:8080")
+	good := frontdoor.Config{Gateways: []*url.URL{gateway}, CheckEvery: time.Second, Fall: 2, Rise: 3, GiveUp: 15}
+	if _, err := frontdoor.New(good); err != nil {
+		t.Fatalf("the usual limits were refused: %v", err)
+	}
+	for name, change := range map[string]func(*frontdoor.Config){
+		"give-up left out":       func(c *frontdoor.Config) { c.GiveUp = 0 },
+		"give-up below fall":     func(c *frontdoor.Config) { c.GiveUp = 1 },
+		"fall of zero":           func(c *frontdoor.Config) { c.Fall = 0 },
+		"rise of zero":           func(c *frontdoor.Config) { c.Rise = 0 },
+		"no time between checks": func(c *frontdoor.Config) { c.CheckEvery = 0 },
+		"no gateway":             func(c *frontdoor.Config) { c.Gateways = nil },
+	} {
+		cfg := good
+		change(&cfg)
+		if _, err := frontdoor.New(cfg); err == nil {
+			t.Errorf("%s: the front door was made, want it refused", name)
+		}
 	}
 }
