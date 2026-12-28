@@ -9,11 +9,17 @@
 // It also models the two things about a GPU's memory that the gateway's
 // design depends on (memory.go): a limit on how many tokens the running
 // requests may hold, and a cache of prompts it has already read.
+//
+// A reply is a fixed run of pieces: some reasoning if asked for, then the
+// text "tok0 tok1 ...", then a tool call if asked for. It is the same on
+// every server, so a reply that was begun on one server and carried on by
+// another can be checked piece by piece.
 package fakeserver
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -33,7 +39,10 @@ type Behavior struct {
 	// PromptTokensPerSecond is how fast the prompt is read before the
 	// first reply token. 0 means the prompt is read instantly.
 	PromptTokensPerSecond float64 `json:"prompt_tokens_per_second"`
-	// ReplyTokens is the reply length when the request sets no cap.
+	// ReplyTokens is how many tokens of text a reply has when the request
+	// sets no cap. 0 means 64, or no text at all if the reply is a tool
+	// call (ToolCallPieces), since a model often calls a tool without a
+	// word.
 	ReplyTokens int `json:"reply_tokens"`
 	// FailStatus, if set, makes every request fail with this HTTP status
 	// before any reply text.
@@ -51,6 +60,18 @@ type Behavior struct {
 	// would. The request ends only when the caller gives up. To hang
 	// before the first token, set a very low PromptTokensPerSecond.
 	StallAfterTokens int `json:"stall_after_tokens"`
+	// ReasoningTokens, if above 0, opens every reply with that many
+	// pieces of reasoning, sent the way vLLM sends a thinking model's
+	// thoughts: in the delta's "reasoning" field, before any text.
+	ReasoningTokens int `json:"reasoning_tokens"`
+	// ToolCallPieces, if above 0, ends every reply with one tool call,
+	// sent in that many events as vLLM streams one: first the call's ID
+	// and name, then its arguments a fragment at a time. The reply then
+	// finishes with "tool_calls".
+	//
+	// DropAfterTokens, ErrorAfterTokens and StallAfterTokens count
+	// pieces of all three kinds, in the order they are sent.
+	ToolCallPieces int `json:"tool_call_pieces"`
 }
 
 // Config is the server's fixed setup.
@@ -82,6 +103,9 @@ type Stats struct {
 	// Refused is requests answered with FailStatus. They are not counted
 	// in Started.
 	Refused int `json:"refused"`
+	// Continued is how many of the started requests asked the server to
+	// carry on a reply that another try had begun (continue_final_message).
+	Continued int `json:"continued"`
 	// InFlight is replies being generated now.
 	InFlight int `json:"in_flight"`
 	// TokensHeld is how many tokens the running requests hold in memory
@@ -108,6 +132,7 @@ type Server struct {
 	behavior Behavior
 	stats    Stats
 	memory   memory
+	draining bool
 }
 
 // New creates a fake server. Serve it with Handler.
@@ -115,9 +140,7 @@ func New(cfg Config) *Server {
 	if cfg.Model == "" {
 		cfg.Model = "fake-model"
 	}
-	if cfg.Behavior.ReplyTokens <= 0 {
-		cfg.Behavior.ReplyTokens = 64
-	}
+	cfg.Behavior = cfg.Behavior.filled()
 	s := &Server{
 		model:    cfg.Model,
 		readyAt:  time.Now().Add(cfg.StartupDelay),
@@ -130,6 +153,7 @@ func New(cfg Config) *Server {
 	s.mux.HandleFunc("POST /v1/chat/completions", s.handleChat)
 	s.mux.HandleFunc("GET /fake/stats", s.handleStats)
 	s.mux.HandleFunc("PUT /fake/behavior", s.handleBehavior)
+	s.mux.HandleFunc("PUT /fake/drain", s.handleDrain)
 	return s
 }
 
@@ -139,12 +163,19 @@ func (s *Server) Handler() http.Handler { return s.mux }
 // SetBehavior changes how later requests are handled. Replies already
 // being generated keep the behaviour they started with.
 func (s *Server) SetBehavior(b Behavior) {
-	if b.ReplyTokens <= 0 {
-		b.ReplyTokens = 64
-	}
+	b = b.filled()
 	s.mu.Lock()
 	s.behavior = b
 	s.mu.Unlock()
+}
+
+// filled is the behaviour with the reply length it stands for when none
+// was given.
+func (b Behavior) filled() Behavior {
+	if b.ReplyTokens <= 0 && b.ToolCallPieces <= 0 {
+		b.ReplyTokens = 64
+	}
+	return b
 }
 
 // Stats returns the counters at this moment.
@@ -159,6 +190,33 @@ func (s *Server) Stats() Stats {
 // Ready reports whether the server has finished "loading its model" and
 // answers requests.
 func (s *Server) Ready() bool { return !time.Now().Before(s.readyAt) }
+
+// Draining reports whether the server has been told to drain: to finish
+// the replies it is writing and take no new ones. The server itself keeps
+// answering whatever it is sent. It is the gateway that stops sending, once
+// the server's heartbeats say "draining" (cmd/fakeserver).
+func (s *Server) Draining() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.draining
+}
+
+// handleDrain starts a drain, or with false calls it off.
+func (s *Server) handleDrain(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Draining bool `json:"draining"`
+	}
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
+		openai.WriteError(w, http.StatusBadRequest, openai.ErrInvalidRequest, err.Error())
+		return
+	}
+	s.mu.Lock()
+	s.draining = body.Draining
+	s.mu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
+}
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	if !s.Ready() {
@@ -215,14 +273,21 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	n, finish := b.ReplyTokens, "stop"
-	if limit := req.MaxOutputTokens(); limit > 0 && limit < n {
-		n, finish = limit, "length"
+	pieces, finish, err := plan(req, b)
+	if err != nil {
+		openai.WriteError(w, http.StatusBadRequest, "BadRequestError", err.Error())
+		return
 	}
 	usage := &openai.Usage{PromptTokens: tokens.Rough{}.PromptTokens(req)}
 
-	s.count(func(st *Stats) { st.Started++; st.InFlight++ })
-	outcome := s.generate(r.Context(), w, req, b, n, finish, usage)
+	s.count(func(st *Stats) {
+		st.Started++
+		st.InFlight++
+		if req.ContinueFinalMessage {
+			st.Continued++
+		}
+	})
+	outcome := s.generate(r.Context(), w, req, b, pieces, finish, usage)
 	s.count(func(st *Stats) {
 		st.InFlight--
 		switch outcome {
@@ -251,8 +316,97 @@ const (
 	errored
 )
 
+// plan lays out the reply to a request as the pieces it will be sent in,
+// and says how it will finish.
+//
+// A request can ask the server to carry on a reply that already exists in
+// part. It does that the way vLLM takes it: the messages end with the
+// partial reply as an assistant message, continue_final_message is true,
+// and add_generation_prompt is false. The reply then holds only what comes
+// after the part given, and no reasoning, because thinking comes before
+// the text.
+func plan(req openai.ChatRequest, b Behavior) (pieces []openai.Message, finish string, err error) {
+	from := 0
+	if req.ContinueFinalMessage {
+		// Both refusals are vLLM's. add_generation_prompt is on unless
+		// the request turns it off, and it cannot be on together with
+		// continue_final_message.
+		if req.AddGenerationPrompt == nil || *req.AddGenerationPrompt {
+			return nil, "", errors.New("cannot set both continue_final_message and add_generation_prompt to true")
+		}
+		var messages []struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		}
+		if json.Unmarshal(req.Messages, &messages) != nil || len(messages) == 0 || messages[len(messages)-1].Role != "assistant" {
+			return nil, "", errors.New("continue_final_message is set but the final message is not an assistant message")
+		}
+		var written string
+		_ = json.Unmarshal(messages[len(messages)-1].Content, &written)
+		from = len(strings.Fields(written)) // each token of the text is one word
+	} else {
+		for i := range b.ReasoningTokens {
+			pieces = append(pieces, openai.Message{Reasoning: thought(i)})
+		}
+	}
+	for i := from; i < b.ReplyTokens; i++ {
+		pieces = append(pieces, openai.Message{Content: word(i)})
+	}
+	finish = "stop"
+	if b.ToolCallPieces > 0 {
+		pieces = append(pieces, toolCall(b.ToolCallPieces)...)
+		finish = "tool_calls"
+	}
+	// The client's cap counts every piece, as a real server's counts
+	// every token it generates.
+	if limit := req.MaxOutputTokens(); limit > 0 && limit < len(pieces) {
+		pieces, finish = pieces[:limit], "length"
+	}
+	return pieces, finish, nil
+}
+
+// The tool call a reply ends with when ToolCallPieces is set.
+const (
+	ToolCallID        = "call_fake"
+	ToolCallName      = "read_file"
+	ToolCallArguments = `{"path":"docs/design.md","limit":200}`
+)
+
+// toolCall is that call cut into n events. The first names the call, and
+// the others carry its arguments in fragments, which are not valid JSON
+// until the last one has arrived.
+func toolCall(n int) []openai.Message {
+	type function struct {
+		Name      string `json:"name,omitempty"`
+		Arguments string `json:"arguments"`
+	}
+	type call struct {
+		Index    int      `json:"index"`
+		ID       string   `json:"id,omitempty"`
+		Type     string   `json:"type,omitempty"`
+		Function function `json:"function"`
+	}
+	piece := func(c call) openai.Message {
+		raw, _ := json.Marshal([]call{c})
+		return openai.Message{ToolCalls: raw}
+	}
+	first := call{ID: ToolCallID, Type: "function", Function: function{Name: ToolCallName}}
+	if n == 1 {
+		first.Function.Arguments = ToolCallArguments
+		return []openai.Message{piece(first)}
+	}
+	pieces := []openai.Message{piece(first)}
+	rest := ToolCallArguments
+	for left := n - 1; left > 0; left-- {
+		cut := len(rest) / left
+		pieces = append(pieces, piece(call{Function: function{Arguments: rest[:cut]}}))
+		rest = rest[cut:]
+	}
+	return pieces
+}
+
 // generate produces the reply and reports how it ended.
-func (s *Server) generate(ctx context.Context, w http.ResponseWriter, req openai.ChatRequest, b Behavior, n int, finish string, usage *openai.Usage) outcome {
+func (s *Server) generate(ctx context.Context, w http.ResponseWriter, req openai.ChatRequest, b Behavior, pieces []openai.Message, finish string, usage *openai.Usage) outcome {
 	// pause waits for d and reports false if the caller went away first.
 	pause := func(d time.Duration) bool {
 		if d <= 0 {
@@ -314,8 +468,8 @@ func (s *Server) generate(ctx context.Context, w http.ResponseWriter, req openai
 		send(chunk(&openai.Message{Role: "assistant"}, nil))
 	}
 
-	var text strings.Builder // the reply so far, for an unstreamed request
-	for i := range n {
+	var text, thoughts strings.Builder // the reply so far, for an unstreamed request
+	for i, piece := range pieces {
 		switch {
 		case b.DropAfterTokens > 0 && i == b.DropAfterTokens:
 			return dropped
@@ -344,18 +498,23 @@ func (s *Server) generate(ctx context.Context, w http.ResponseWriter, req openai
 			return canceled
 		}
 		if req.Stream {
-			send(chunk(&openai.Message{Content: word(i)}, nil))
+			send(chunk(&piece, nil))
 		} else {
-			text.WriteString(word(i))
+			text.WriteString(piece.Content)
+			thoughts.WriteString(piece.Reasoning)
 		}
 	}
 
 	s.leave(job)
-	usage.CompletionTokens, usage.TotalTokens = n, usage.PromptTokens+n
+	usage.CompletionTokens, usage.TotalTokens = len(pieces), usage.PromptTokens+len(pieces)
 	if !req.Stream {
+		whole := &openai.Message{Role: "assistant", Content: text.String(), Reasoning: thoughts.String()}
+		if finish == "tool_calls" {
+			whole.ToolCalls = toolCall(1)[0].ToolCalls
+		}
 		writeJSON(w, openai.Chunk{
 			ID: id, Object: "chat.completion", Created: time.Now().Unix(), Model: s.model,
-			Choices: []openai.Choice{{Message: &openai.Message{Role: "assistant", Content: text.String()}, FinishReason: &finish}},
+			Choices: []openai.Choice{{Message: whole, FinishReason: &finish}},
 			Usage:   usage,
 		})
 		return completed
@@ -377,10 +536,15 @@ func (s *Server) count(f func(*Stats)) {
 	s.mu.Unlock()
 }
 
-// word is the i-th token of every reply. Replies are the same on every
-// server, so a test can check that a reply arrived whole and in order.
+// word is the i-th token of every reply's text. Replies are the same on
+// every server, so a test can check that a reply arrived whole and in order.
 func word(i int) string {
 	return fmt.Sprintf("tok%d ", i)
+}
+
+// thought is the i-th piece of every reply's reasoning.
+func thought(i int) string {
+	return fmt.Sprintf("think%d ", i)
 }
 
 // Reply is the full text of a reply of n tokens.
@@ -388,6 +552,15 @@ func Reply(n int) string {
 	var text strings.Builder
 	for i := range n {
 		text.WriteString(word(i))
+	}
+	return text.String()
+}
+
+// Reasoning is the full reasoning of a reply with n pieces of it.
+func Reasoning(n int) string {
+	var text strings.Builder
+	for i := range n {
+		text.WriteString(thought(i))
 	}
 	return text.String()
 }
