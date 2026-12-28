@@ -27,6 +27,7 @@ func main() {
 	flag.DurationVar(&cfg.CheckEvery, "check-every", time.Second, "time between health checks of each gateway")
 	flag.IntVar(&cfg.Fall, "fall", 2, "failed health checks in a row before a gateway is taken out of use")
 	flag.IntVar(&cfg.Rise, "rise", 3, "passed health checks in a row before a gateway is used again")
+	flag.IntVar(&cfg.GiveUp, "give-up", 15, "health checks in a row with no answer at all before the replies running through a gateway are ended")
 	flag.Int64Var(&cfg.MaxBodyBytes, "max-body-bytes", 64<<20, "largest request body passed on")
 	flag.Parse()
 

@@ -24,9 +24,14 @@
 //     the other gateway and the client never learns of it.
 //
 //  3. A gateway that fails after a reply has started cannot be hidden. The
-//     reply then ends the way the gateway ends one when a model server
-//     dies: with an error event and no closing [DONE], so that the client
-//     can tell a cut-off reply from a whole one and send the request again.
+//     reply then ends the way the gateway ends one it cannot finish: with
+//     an error event and no closing [DONE], so that the client can tell a
+//     cut-off reply from a whole one and send the request again. A reply
+//     that already has its [DONE] is whole, and gets nothing more.
+//
+// A gateway that answers no health check for a short while is not sent new
+// requests, and its replies are left running: it may only have paused. They
+// are ended once it has been silent for much longer (Config.GiveUp).
 //
 // A gateway that was down is used again once it has answered a few health
 // checks in a row. Replies already running through the other one finish
@@ -63,10 +68,15 @@ type Config struct {
 	// how long one check may take.
 	CheckEvery time.Duration
 	// Fall is how many checks in a row must fail before a gateway is
-	// taken to be down. A failed request takes it down at once. It is
-	// also how many checks in a row must get no answer at all before
-	// the requests in flight through the gateway are given up on.
+	// taken to be down. A failed request takes it down at once.
 	Fall int
+	// GiveUp is how many checks in a row must get no answer at all before
+	// the replies running through the gateway are ended. It is larger
+	// than Fall on purpose. A gateway that pauses for a moment, because
+	// its machine was busy or the network changed, goes on with its
+	// replies when it wakes, and ending them early would cost each client
+	// a reply it was about to get whole.
+	GiveUp int
 	// Rise is how many checks in a row must pass before a gateway that
 	// was down is used again. It keeps a gateway that crashes and
 	// restarts in a loop out of use, and gives one that has just started
@@ -100,9 +110,10 @@ type gateway struct {
 	// the next gateway at once and its client never knows.
 	open context.Context
 	shut context.CancelFunc
-	// alive ends when the gateway has gone silent. Every request in
-	// flight through the gateway is tied to it, also the replies that
-	// have begun, so that none waits on a gateway that will never answer.
+	// alive ends when the gateway has been silent for GiveUp checks.
+	// Every request in flight through the gateway is tied to it, also
+	// the replies that have begun, so that none waits for ever on a
+	// gateway that will never answer.
 	alive  context.Context
 	giveUp context.CancelFunc
 }
@@ -188,13 +199,13 @@ func (d *Door) check(ctx context.Context, g *gateway) answer {
 func (d *Door) heard(g *gateway, a answer) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	// A gateway that says nothing is given up on, with the replies
-	// running through it. One that is closed is not: a gateway that was
-	// told to stop is finishing its replies, and cutting them would turn
-	// a planned restart into errors for every client.
+	// A gateway that says nothing for long enough is given up on, with
+	// the replies running through it. One that is closed is not: a
+	// gateway that was told to stop is finishing its replies, and cutting
+	// them would turn a planned restart into errors for every client.
 	if a != silent {
 		g.silent = 0
-	} else if g.silent++; g.silent >= d.cfg.Fall && g.alive.Err() == nil {
+	} else if g.silent++; g.silent >= d.cfg.GiveUp && g.alive.Err() == nil {
 		g.giveUp()
 		d.cfg.Log.Warn("gateway does not answer: gave up on the requests in flight through it", "gateway", g.url.String())
 	}
@@ -319,8 +330,9 @@ func (d *Door) send(r *http.Request, g *gateway, body []byte) (*http.Response, f
 	d.mu.Lock()
 	open, alive := g.open, g.alive
 	d.mu.Unlock()
-	// Give up on this try the moment the gateway goes silent, and, until
-	// it has begun to answer, the moment it is taken out of use. A
+	// Give up on this try once the gateway has been silent for too long,
+	// and, until it has begun to answer, the moment it is taken out of
+	// use. A
 	// gateway that is out of use already is tried as a last resort, and
 	// then there is nothing to tie the try to.
 	waiting, release := func() bool { return true }, func() bool { return true }
@@ -374,6 +386,9 @@ func (d *Door) relay(w http.ResponseWriter, r *http.Request, g *gateway, resp *h
 	// whole events are passed on, so that a reply cut in the middle of
 	// one never reaches the client as half a line.
 	var held []byte
+	// done is set once the closing [DONE] has been passed on. The client
+	// then holds a whole reply, whatever happens to the gateway next.
+	done := false
 	buf := make([]byte, 32<<10)
 	for {
 		n, err := resp.Body.Read(buf)
@@ -387,6 +402,7 @@ func (d *Door) relay(w http.ResponseWriter, r *http.Request, g *gateway, resp *h
 				whole = 0
 			}
 			chunk, held = held[:whole], held[whole:]
+			done = done || bytes.Contains(chunk, []byte("data: "+openai.Done+"\n\n"))
 		}
 		if len(chunk) > 0 {
 			if _, werr := w.Write(chunk); werr != nil {
@@ -404,6 +420,13 @@ func (d *Door) relay(w http.ResponseWriter, r *http.Request, g *gateway, resp *h
 			return // the client left
 		}
 		d.failed(g, err)
+		if done {
+			// The gateway died after the last event and before it
+			// closed the reply. An error event here would follow
+			// [DONE], and the client could no longer tell this whole
+			// reply from a cut one.
+			return
+		}
 		if !streamed {
 			// An unstreamed answer cut short cannot be marked as such
 			// from inside. Dropping the connection is the one signal

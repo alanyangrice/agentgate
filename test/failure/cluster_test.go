@@ -231,7 +231,7 @@ func (c *cluster) startTwo(s setup, config, listen string) {
 	}
 	doorAddr := freeAddr(c.t)
 	c.door = c.run("frontdoor", "frontdoor", "-listen", doorAddr, "-gateways", strings.Join(urls, ","),
-		"-check-every", checkEvery.String(), "-fall", "2", "-rise", "3")
+		"-check-every", checkEvery.String(), "-fall", "2", "-rise", "3", "-give-up", "10")
 	c.door.url = "http://" + doorAddr
 	c.url = c.door.url
 

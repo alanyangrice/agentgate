@@ -187,6 +187,46 @@ func TestGatewayFreezesUnderLoad(t *testing.T) {
 	})
 }
 
+// Scenario 21. A gateway pauses for a moment and runs on: frozen for 0.4
+// seconds, which is four health checks here, and less than the ten that
+// the front door waits before it gives up on running replies.
+//
+// What must hold: no client sees an error. The replies that were
+// streaming through the paused gateway go on when it does and arrive
+// whole. A front door that ended them at the first sign of silence would
+// make its clients worse off than no front door at all.
+func TestGatewayPausesForAMomentUnderLoad(t *testing.T) {
+	const replyTokens = 200 // 2 seconds
+	c := start(t, setup{gateways: 2, servers: 2, slots: 2})
+	replies := fillAndQueue(t, c, replyTokens)
+	most := c.watchServers()
+
+	c.freeze(c.gateway)
+	time.Sleep(4 * checkEvery)
+	c.thaw(c.gateway)
+
+	fromFirst := 0
+	for _, r := range c.collect(replies, 8, 30*time.Second) {
+		t.Logf("a client saw: %v, answered by %s", r, r.via)
+		if !r.whole(replyTokens) {
+			t.Errorf("a client did not get a whole reply after its gateway paused for a moment: %v", r)
+		}
+		if r.via == c.gateway.url {
+			fromFirst++
+		}
+	}
+	// The four that were streaming can only have been finished by the
+	// gateway they were streaming through.
+	if fromFirst < 4 {
+		t.Errorf("%d whole replies came from the gateway that paused, want at least the 4 that were streaming through it", fromFirst)
+	}
+	// Without Redis, requests that moved during the pause are started
+	// beside the replies still running, as in scenario 16. Shown, not
+	// checked.
+	t.Logf("the most one model server generated at once was %d, with 2 slots", most())
+	c.wantNothingHeld()
+}
+
 // Scenario 17. A model server dies while two gateways run.
 //
 // What must hold: both gateways had it on their list by its own

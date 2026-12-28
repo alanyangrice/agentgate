@@ -20,14 +20,21 @@ import (
 )
 
 // Health checks run every 10 ms in these tests. A gateway is taken out of
-// use after 2 failed checks and used again after 3 good ones.
-const checkEvery = 10 * time.Millisecond
+// use after 2 failed checks and used again after 3 good ones. The replies
+// running through it are ended after 12 checks in a row with no answer.
+const (
+	checkEvery = 10 * time.Millisecond
+	giveUp     = 12
+)
 
 // stub stands in for a gateway. A test sets how it answers chat requests
 // and whether it passes its health check.
 type stub struct {
 	*httptest.Server
-	healthy atomic.Bool
+	healthy atomic.Bool  // false: it gives a health check no answer at all
+	refuses atomic.Bool  // it answers a health check with an error
+	flaky   atomic.Bool  // it answers every second health check with an error
+	checks  atomic.Int64 // health checks it has been sent
 	chat    atomic.Pointer[http.HandlerFunc]
 
 	mu     sync.Mutex
@@ -41,8 +48,13 @@ func newStub(t *testing.T, chat http.HandlerFunc) *stub {
 	s.chat.Store(&chat)
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/healthz" {
-			if !s.healthy.Load() {
+			n := s.checks.Add(1)
+			switch {
+			case !s.healthy.Load():
 				<-r.Context().Done() // a gateway that hangs says nothing
+				return
+			case s.refuses.Load(), s.flaky.Load() && n%2 == 0:
+				http.Error(w, "not now", http.StatusServiceUnavailable)
 				return
 			}
 			_, _ = io.WriteString(w, "ok\n")
@@ -97,7 +109,16 @@ func streamsThen(after func(w http.ResponseWriter, r *http.Request), events ...s
 // and returns its address.
 func open(t *testing.T, gateways ...*stub) string {
 	t.Helper()
-	cfg := frontdoor.Config{CheckEvery: checkEvery, Fall: 2, Rise: 3, MaxBodyBytes: 1 << 20, Log: slog.New(slog.DiscardHandler)}
+	return openWith(t, frontdoor.Config{CheckEvery: checkEvery, Fall: 2, Rise: 3, GiveUp: giveUp}, gateways...)
+}
+
+// openWith is open with a test's own limits. A health check may take as
+// long as CheckEvery, so a test whose point is that a gateway stays in use
+// gives its checks more time than 10 ms: on a busy machine a healthy
+// gateway can take longer than that to answer.
+func openWith(t *testing.T, cfg frontdoor.Config, gateways ...*stub) string {
+	t.Helper()
+	cfg.MaxBodyBytes, cfg.Log = 1<<20, slog.New(slog.DiscardHandler)
 	for _, g := range gateways {
 		u, err := url.Parse(g.URL)
 		if err != nil {
@@ -252,11 +273,11 @@ func TestFailedGatewayIsNotTriedAgainUntilItPassesItsHealthChecks(t *testing.T) 
 	// It comes back. It is used again, but only after three good checks.
 	answers := says("from the first")
 	first.chat.Store(&answers)
-	back := time.Now()
+	before := first.checks.Load()
 	first.healthy.Store(true)
 	eventually(t, "the first gateway is in use again", func() bool { return inUse(t, front) == first.URL })
-	if waited := time.Since(back); waited < 2*checkEvery {
-		t.Fatalf("the gateway was used again %v after it came back, before three checks %v apart could pass", waited, checkEvery)
+	if passed := first.checks.Load() - before; passed < 3 {
+		t.Fatalf("the gateway was used again after %d checks since it came back, want not before 3", passed)
 	}
 	if got := ask(t, front, "{}"); got.body != "from the first" {
 		t.Fatalf("got %+v, want the first gateway to answer again", got)
@@ -362,6 +383,186 @@ func TestGatewayThatStopsAnsweringMidReplyEndsTheStream(t *testing.T) {
 	if !strings.HasPrefix(got.body, "data: {\"n\":1}\n\n") || !strings.Contains(got.body, openai.ErrUpstream) || strings.Contains(got.body, openai.Done) {
 		t.Fatalf("got %+v, want the first event, then an error event and no [DONE]", got)
 	}
+}
+
+// A reply that has its closing [DONE] is whole. If the gateway dies in the
+// moment after, before it has closed the reply properly, the client must
+// not be sent an error event on top: it could no longer tell this reply
+// from one that was cut off, and might ask for it again.
+func TestGatewayThatDiesRightAfterTheEndOfAReplyLeavesTheReplyWhole(t *testing.T) {
+	first := newStub(t, streamsThen(func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, _ := http.NewResponseController(w).Hijack()
+		_ = conn.Close()
+	}, `{"n":1}`, `{"n":2}`, openai.Done))
+	front := open(t, first, newStub(t, says("from the second")))
+	got := ask(t, front, "{}")
+	want := "data: {\"n\":1}\n\ndata: {\"n\":2}\n\ndata: " + openai.Done + "\n\n"
+	if got.status != 200 || got.body != want {
+		t.Fatalf("got %+v, want the whole reply and nothing after its [DONE]", got)
+	}
+}
+
+// A gateway that says nothing for a moment may only have paused: its
+// machine was busy, or the network changed. New requests go to the other
+// gateway meanwhile. The replies running through it are left alone, and
+// arrive whole when it goes on. They are ended only after giveUp checks in
+// a row with no answer, and here the gateway pauses five times for less
+// than that, which is more than giveUp checks in all.
+func TestGatewayThatPausesForAMomentKeepsItsRunningReplies(t *testing.T) {
+	goOn := make(chan struct{})
+	release := sync.OnceFunc(func() { close(goOn) })
+	first := newStub(t, streamsThen(func(w http.ResponseWriter, _ *http.Request) {
+		<-goOn
+		_, _ = io.WriteString(w, "data: {\"n\":2}\n\ndata: "+openai.Done+"\n\n")
+	}, `{"n":1}`))
+	second := newStub(t, says("from the second"))
+	front := open(t, first, second)
+	t.Cleanup(release) // so that a failure here does not leave the stub waiting
+	answered := make(chan answer, 1)
+	go func() { answered <- ask(t, front, "{}") }()
+	eventually(t, "the reply has started", func() bool { return first.asked() == 1 })
+
+	for range 5 {
+		before := first.checks.Load()
+		first.healthy.Store(false)
+		eventually(t, "the paused gateway is out of use", func() bool { return inUse(t, front) == second.URL })
+		eventually(t, "three checks have got no answer", func() bool { return first.checks.Load() >= before+3 })
+		first.healthy.Store(true)
+		eventually(t, "the gateway is in use again", func() bool { return inUse(t, front) == first.URL })
+	}
+	select {
+	case got := <-answered:
+		t.Fatalf("the reply was ended while its gateway only paused: %+v", got)
+	default:
+	}
+	release()
+	want := "data: {\"n\":1}\n\ndata: {\"n\":2}\n\ndata: " + openai.Done + "\n\n"
+	if got := <-answered; got.body != want || got.gateway != first.URL {
+		t.Fatalf("got %+v, want the whole reply from the gateway that paused", got)
+	}
+}
+
+// A gateway can fail more than once. The second time it must be treated
+// as it was the first: the request waiting there moves to the other
+// gateway, and a reply running through it is ended once it has been
+// silent for long enough.
+func TestGatewayThatFailsASecondTimeIsTreatedAsItWasTheFirst(t *testing.T) {
+	t.Run("a waiting request moves", func(t *testing.T) {
+		first, second := newStub(t, hangs), newStub(t, says("from the second"))
+		front := open(t, first, second)
+		for round := 1; round <= 2; round++ {
+			answered := make(chan answer, 1)
+			go func() { answered <- ask(t, front, "{}") }()
+			eventually(t, "the request is waiting at the first gateway", func() bool { return first.asked() == round })
+			// It refuses its checks, as a gateway that is stopping
+			// does. Nothing else would ever move the request: a
+			// gateway that only refuses is never given up on.
+			first.refuses.Store(true)
+			if got := <-answered; got.status != 200 || got.body != "from the second" {
+				t.Fatalf("failure %d: got %+v, want the waiting request moved to the second gateway", round, got)
+			}
+			first.refuses.Store(false)
+			eventually(t, "the first gateway is in use again", func() bool { return inUse(t, front) == first.URL })
+		}
+	})
+	t.Run("a running reply is ended", func(t *testing.T) {
+		first := newStub(t, streamsThen(hangs, `{"n":1}`))
+		front := open(t, first, newStub(t, says("from the second")))
+		for round := 1; round <= 2; round++ {
+			answered := make(chan answer, 1)
+			go func() { answered <- ask(t, front, "{}") }()
+			eventually(t, "the reply has started", func() bool { return first.asked() == round })
+			first.healthy.Store(false)
+			if got := <-answered; !strings.Contains(got.body, openai.ErrUpstream) || strings.Contains(got.body, openai.Done) {
+				t.Fatalf("failure %d: got %+v, want the reply ended with an error event and no [DONE]", round, got)
+			}
+			first.healthy.Store(true)
+			eventually(t, "the first gateway is in use again", func() bool { return inUse(t, front) == first.URL })
+		}
+	})
+}
+
+// A health check that is answered with an error is a failed check, the
+// same as one that is not answered.
+func TestGatewayWhoseHealthCheckAnswersWithAnErrorIsTakenOutOfUse(t *testing.T) {
+	first, second := newStub(t, says("from the first")), newStub(t, says("from the second"))
+	front := open(t, first, second)
+	first.refuses.Store(true)
+	eventually(t, "the second gateway is in use", func() bool { return inUse(t, front) == second.URL })
+	if got := ask(t, front, "{}"); got.body != "from the second" {
+		t.Fatalf("got %+v, want the second gateway to answer", got)
+	}
+}
+
+// One failed check is not enough to take a gateway out of use, and neither
+// are many that are not in a row: a check can be lost on a busy network
+// while the gateway is fine.
+func TestGatewayThatFailsEverySecondHealthCheckStaysInUse(t *testing.T) {
+	first, second := newStub(t, says("from the first")), newStub(t, says("from the second"))
+	front := openWith(t, frontdoor.Config{CheckEvery: 100 * time.Millisecond, Fall: 2, Rise: 3, GiveUp: giveUp}, first, second)
+	before := first.checks.Load()
+	first.flaky.Store(true)
+	eventually(t, "eight more checks have been made, four of them failed", func() bool {
+		if got := inUse(t, front); got != first.URL {
+			t.Fatalf("status says %s is in use after %d checks, want the first gateway to stay in use", got, first.checks.Load()-before)
+		}
+		return first.checks.Load() >= before+8
+	})
+}
+
+// One client leaves. That says nothing about the gateway, which must stay
+// in use: taking it out of use would move every other request of this
+// machine that waits in its line to the other gateway, where it would lose
+// its place. Agents cancel requests all the time.
+func TestClientThatLeavesDoesNotTakeTheGatewayOutOfUse(t *testing.T) {
+	// A gateway that is taken out of use here never comes back, so a
+	// look at the status a moment later cannot miss it.
+	stays := frontdoor.Config{CheckEvery: 100 * time.Millisecond, Fall: 2, Rise: 1 << 30, GiveUp: giveUp}
+	t.Run("before the answer", func(t *testing.T) {
+		first, second := newStub(t, hangs), newStub(t, says("from the second"))
+		front := openWith(t, stays, first, second)
+		// send starts a request that waits at the first gateway, and
+		// returns how its client leaves.
+		send := func(body string) (leave func()) {
+			ctx, cancel := context.WithCancel(context.Background())
+			gone := make(chan struct{})
+			go func() {
+				defer close(gone)
+				req, _ := http.NewRequestWithContext(ctx, http.MethodPost, front+"/v1/chat/completions", strings.NewReader(body))
+				if resp, err := http.DefaultClient.Do(req); err == nil {
+					_ = resp.Body.Close()
+				}
+			}()
+			return func() { cancel(); <-gone }
+		}
+		t.Cleanup(send(`{"who":"waits"}`))
+		eventually(t, "the first request waits at the first gateway", func() bool { return first.asked() == 1 })
+		leave := send(`{"who":"leaves"}`)
+		eventually(t, "the second request waits there too", func() bool { return first.asked() == 2 })
+		leave()
+		time.Sleep(50 * time.Millisecond)
+		if second.asked() != 0 || inUse(t, front) != first.URL {
+			t.Fatalf("after one client left, the second gateway was sent %d requests and %s is in use, want the other client's request left where it waits", second.asked(), inUse(t, front))
+		}
+	})
+	t.Run("in the middle of a reply", func(t *testing.T) {
+		first := newStub(t, streamsThen(hangs, `{"n":1}`))
+		front := openWith(t, stays, first, newStub(t, says("from the second")))
+		ctx, cancel := context.WithCancel(context.Background())
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, front+"/v1/chat/completions", strings.NewReader("{}"))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = bufio.NewReader(resp.Body).ReadString('\n')
+		cancel()
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		time.Sleep(50 * time.Millisecond)
+		if got := inUse(t, front); got != first.URL {
+			t.Fatalf("after a client left in the middle of a reply, %s is in use, want the first gateway still", got)
+		}
+	})
 }
 
 // A gateway that is told to stop closes its door to new connections and
