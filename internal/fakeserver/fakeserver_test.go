@@ -233,6 +233,38 @@ func TestRepeatedStartOfAPromptIsCachedAndQuickToRead(t *testing.T) {
 	}
 }
 
+// A server's cache is as large as its memory and no larger. A conversation
+// that newer ones have pushed out is read from the start again.
+func TestConversationPushedOutOfMemoryIsNoLongerCached(t *testing.T) {
+	fake := New(Config{CacheTokens: 250, Behavior: Behavior{ReplyTokens: 1}})
+	ts := httptest.NewServer(fake.Handler())
+	defer ts.Close()
+	// Each conversation opens with about 100 tokens, so two fit and three
+	// do not.
+	opening := func(name string) string {
+		return `{"role":"user","content":"` + name + strings.Repeat(" word", 78) + `"}`
+	}
+	cached := func(messages string) int {
+		var reply openai.Chunk
+		resp := post(t, ts.URL+"/v1/chat/completions", `{"model":"fake-model","messages":[`+messages+`]}`)
+		if err := json.NewDecoder(resp.Body).Decode(&reply); err != nil || reply.Usage == nil {
+			t.Fatalf("reply has no usage (%v)", err)
+		}
+		return reply.Usage.Cached()
+	}
+	next := `,{"role":"assistant","content":"ok"},{"role":"user","content":"and then?"}`
+
+	cached(opening("first"))
+	cached(opening("second"))
+	if n := cached(opening("second") + next); n < 90 {
+		t.Fatalf("with two conversations in memory, the second one's next turn found %d tokens cached, want its opening", n)
+	}
+	cached(opening("third")) // the first conversation is the one used longest ago
+	if n := cached(opening("first") + next); n > 10 { // every opening starts with the same few bytes of JSON
+		t.Errorf("the conversation pushed out of memory still had %d tokens cached, want about none", n)
+	}
+}
+
 // ask sends an unstreamed chat request with a prompt of about promptTokens
 // tokens and a reply capped at replyTokens. The channel delivers the reply
 // text, or the reason there was none.

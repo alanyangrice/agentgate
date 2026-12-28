@@ -32,8 +32,17 @@ import (
 // of a conversation repeats everything before it, so it is quick on the
 // server that served the last turn and slow on any other.
 //
-// The rules follow vLLM's scheduler (vllm/v1/core/sched/scheduler.py,
-// read 28 Dec 2026). They have not been checked on a real GPU.
+// The cache lives in the same memory, so it is limited too. When there is
+// no room for one more prompt, the server lets go of the one it used
+// longest ago. A conversation that has been quiet for a while is read from
+// the start again, even on the server that served it.
+//
+// The rules follow vLLM's scheduler and block pool
+// (vllm/v1/core/sched/scheduler.py and block_pool.py, read 28 Dec 2026).
+// They have not been checked on a real GPU. Two things are simpler here
+// than there. vLLM lets go of the end of a conversation before its start,
+// and this lets go of a whole prompt at once. And vLLM's cache shares its
+// memory with the running requests, while this counts the two apart.
 //
 // Every field is guarded by Server.mu.
 type memory struct {
@@ -47,9 +56,8 @@ type memory struct {
 	prompts [][]byte // prompts read lately, oldest first
 }
 
-// rememberedPrompts is how many prompts the prefix cache keeps. Real
-// servers keep as much as fits in spare memory. A fixed count is enough to
-// tell "this server has seen the conversation" from "it has not".
+// rememberedPrompts is how many prompts the prefix cache keeps when the
+// server has no memory limit. With a limit, it keeps as many as fit in it.
 const rememberedPrompts = 64
 
 // job is one request's share of memory.
@@ -159,7 +167,18 @@ func (s *Server) remember(messages json.RawMessage) {
 	m := &s.memory
 	m.prompts = slices.DeleteFunc(m.prompts, func(p []byte) bool { return bytes.HasPrefix(body, p) })
 	m.prompts = append(m.prompts, slices.Clone(body))
-	if len(m.prompts) > rememberedPrompts {
+	// The newest prompt always stays: it was read a moment ago.
+	for len(m.prompts) > 1 && (len(m.prompts) > rememberedPrompts || (m.limit > 0 && cachedTokens(m.prompts) > m.limit)) {
 		m.prompts = m.prompts[1:]
 	}
+}
+
+// cachedTokens is how many tokens the remembered prompts take up, at four
+// bytes a token.
+func cachedTokens(prompts [][]byte) int {
+	bytes := 0
+	for _, p := range prompts {
+		bytes += len(p)
+	}
+	return bytes / 4
 }
