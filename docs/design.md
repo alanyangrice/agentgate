@@ -271,8 +271,8 @@ The rule is short. The gateways are listed in order, and every request goes to t
 | What happens | What the front door does |
 | --- | --- |
 | A gateway fails a health check (`GET /healthz` every second) twice in a row, or a request to it fails once | It is taken out of use. New requests go to the next gateway, and so do the requests it has not begun to answer. Replies that have begun are left to finish |
-| A gateway gives no answer at all to two checks in a row | The replies running through it are ended as well. A gateway that refuses a check has stopped or is stopping, and its replies end or finish by themselves. One that says nothing is frozen or cut off, and its replies would wait for ever |
-| A gateway that was out of use passes three checks in a row | It is used again. Three, so that a gateway that crashes and restarts in a loop stays out of use, and one that has just started has heard from the model servers |
+| A gateway gives no answer at all to fifteen checks in a row (`-give-up`) | The replies running through it are ended as well. A gateway that refuses a check has stopped or is stopping, and its replies end or finish by themselves. One that says nothing is frozen or cut off, and its replies would wait for ever. Fifteen and not two, because a gateway that pauses for a moment goes on with its replies when it wakes (below) |
+| A gateway that was out of use passes three checks in a row | It is used again. Three, so that one that has just started has heard from the model servers, and one that dies again within three seconds of starting is never used. A gateway that crashes less often than that is used again each time (open question 18) |
 | No gateway is healthy | The request is tried on each anyway, in order. Only when none answers does the client get `502` |
 
 *What a client sees when the gateway in use dies.* It depends on how far its request had come, and note 13 is what makes the first row possible: a gateway sends nothing, not even the status, until the first text of a reply exists.
@@ -284,7 +284,13 @@ The rule is short. The gateways are listed in order, and every request goes to t
 | Part of the way through an unstreamed reply | The connection is cut, so the half-received body cannot be taken for a whole one |
 | Not sent yet | Answered by the other gateway |
 
-A gateway's own answers, such as `401`, `429` or `503`, are passed on as they are. They are answers, not failures of the gateway.
+A gateway's own answers, such as `401`, `429` or `503`, are passed on as they are. They are answers, not failures of the gateway. A client that hangs up is not a failure of the gateway either, and does not take it out of use: agents cancel requests all the time, and every other request of that machine waiting in the gateway's line would lose its place.
+
+A reply that has its `[DONE]` is whole. If the gateway dies in the moment after, the front door adds nothing, so the error event never follows a `[DONE]`.
+
+*A pause is not a death.* A gateway can say nothing for a moment and be fine: its machine was busy, a virtual machine was paused, the network changed. After two checks without an answer the front door sends new requests, and the requests still waiting, to the other gateway. That is safe to do early, because nothing of them has been seen. Ending a reply that has begun is different: the client loses text it was about to get whole. So running replies are ended only after fifteen checks without an answer, fifteen seconds. The first version ended them after two, and the review measured what that cost: after a pause of three and a half checks, 4 of 4 replies through the front door were cut, and the same 4 sent straight to the gateway arrived whole. The front door made its clients worse off than no front door. Now a gateway frozen for four checks under load costs no client an error (`go test ./test/failure -run TestGatewayPausesForAMomentUnderLoad -v`).
+
+Fifteen seconds is the default lease, and that is the reason for the number. With Redis, a frozen gateway's slots stay booked for one lease, so a reply ended sooner and asked for again would only wait in the other gateway's line for the rest of it. Without Redis the other gateway would start it at once, on servers that are still writing the frozen gateway's replies. Reasoned, not measured, and the gateway itself gives a silent model server thirty seconds (`stall_timeout`).
 
 *A planned restart costs no client an error.* A gateway that is told to stop (`SIGTERM`) closes its door to new connections and finishes the replies it has begun, for up to 30 seconds. The front door sees the closed door, sends new requests to the other gateway, and moves the requests that were still waiting in the stopping gateway's line, which have been sent nothing. So the gateways can be upgraded one at a time while agents run. Without the front door the waiting requests are not so lucky (see the table of gaps).
 
@@ -304,6 +310,8 @@ One thing was changed for those moments. A gateway with a request waiting for a 
 
 *A takeover waits for the dead gateway's lease.* A gateway that is killed cannot give its slots back. Its replies have stopped, so the model servers are free, but its list in Redis says otherwise until the lease runs out (`lease_ttl_seconds`, 15). Under full load that list holds every slot, so the second gateway can start nothing until then. Measured with the same load and the first gateway killed at 14 seconds: the longest wait in the second gateway's line was between 10 and 20 seconds with the lease at 15, and between 5 and 10 with it at 5. Without Redis there is no ledger to wait for, and the second gateway starts at once. The number is still a placeholder (open question 7).
 
+*With no Redis at all*, two gateways share nothing, and every handover with replies still running fills servers twice over for as long as those replies run: a planned restart, the return of the first gateway, a freeze. In the planned restart of the failure tests, run without Redis, the four requests that moved were started at once beside the four that were finishing, 4 at once on servers of 2 slots. No reply is lost. Two gateways are meant to be run with Redis, and without it they are safe only while nothing is handed over.
+
 *While Redis is down* each gateway serves from its own count, as a single gateway does (note 9). With one gateway in use that is the whole story: a load test with Redis unreachable gave the same 840 replies and 372 ms as one with no outage. Only if both gateways are in use during the outage can they fill a server twice over between them. The model server then makes the extra requests wait inside it or pauses some. That is slower, and no reply is lost or wrong. The alternative in the plan, a fixed half of the slots for each gateway while Redis is down, was built once and measured. It halves the gateway in use for the whole outage (360 replies and 985 ms, against 840 and 372), to guard against a case the front door already makes rare. Open question 19 has the table.
 
 When Redis returns, each gateway's next call publishes its whole list, and the counts are in step again within one renewal.
@@ -319,7 +327,7 @@ What is promised, and held in every order TLC found:
 | A model server never runs more requests than it has slots (`NoOverfill`) | Redis can be reached, keeps what it is told, and no gateway stalls for longer than its lease. 1,188,487 states, with gateways crashing and restarting |
 | One gateway alone never gives out more than the server's slots (`OwnLimit`) | Always, also with Redis failing at any step |
 | So at worst a server is filled once per gateway (`Bounded`) | Always |
-| When a gateway has nothing left to say, Redis holds exactly that gateway's slots (`InStep`) | Always. This is what lets the other gateway trust what it reads |
+| When a gateway has nothing left to say, Redis holds exactly that gateway's slots (`InStep`) | Always, if a call that failed does not run in Redis later (see the end of this note). This is what lets the other gateway trust what it reads |
 | A dead gateway's slots do not stay taken for ever (`DeadSlotsComeFree`) | Redis can be reached |
 
 Three cases where `NoOverfill` breaks are part of the check, because they are real and a model that hid them would be wrong:
@@ -328,9 +336,11 @@ Three cases where `NoOverfill` breaks are part of the check, because they are re
 - *Redis forgets.* A Redis that restarts empty is back and knows nothing. The other gateway reads an empty ledger and takes a slot that is in use. This was found by the model and was not known before. It lasts until the first gateway's next call, which publishes its whole list again: one renewal at most, and a test now holds it to that. It is not fixed (open question 19).
 - *A gateway stalls for longer than its lease* while its replies keep running, and the other gateway takes its slots. This is the lease trade-off of open question 7. It can be seen on the real programs: `go test ./test/failure -run TestGatewayFreezesUnderLoad -v` freezes a gateway and prints how many replies a model server ran at once.
 
-A check that cannot fail proves nothing, so five mistakes are put into the model on purpose, one at a time, and each must be caught: the script ignoring other gateways' slots, a refusal being ignored, a release not being published, the probe trusting its own old list, and lists that never run out.
+A check that cannot fail proves nothing, so six mistakes are put into the model on purpose, one at a time, and each must be caught: the script ignoring other gateways' slots, a refusal being ignored, a request being given its slot before the ledger has answered, a release not being published, the probe trusting its own old list, and lists that never run out.
 
-The model leaves out tokens (a reply may grow past its reservation on purpose, so "never over" is not promised for them), the order of the line (any gateway may ask at any time, which covers every order), all servers but one (the script counts each by itself), and the front door. The skill in `.claude/skills/check-slot-model` says when the model must change with the code, and how to tell a real finding from a mistake in the model.
+The model leaves out tokens (a reply may grow past its reservation on purpose, so "never over" is not promised for them), the order of the line (any gateway may ask at any time, which covers every order), all servers but one (the script counts each by itself), and the front door.
+
+It also assumes that a call to Redis which fails has either run by then or never will. A call that timed out can in fact still run in Redis later, after newer ones. The review added that step to a copy of the model, and `InStep` then breaks in 11 steps: a call fails, the gateway finds Redis again and takes a slot, and then the old call runs and leaves Redis with an empty list for a gateway that holds one. The harm ends at that gateway's next call, which sends its whole list, so it is the size of "Redis forgets" above. It could not be produced on a real Redis. So `InStep` holds always, if a failed call does not run late. The skill in `.claude/skills/check-slot-model` says when the model must change with the code, and how to tell a real finding from a mistake in the model.
 
 ## What the skeleton does not do
 

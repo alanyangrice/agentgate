@@ -6,7 +6,7 @@ Do not open these until you have written your prediction, because they give the 
 
 - [results.md](results.md), the observed results
 - `test/failure/failure_test.go` and `test/failure/two_gateways_test.go`, the tests themselves
-- notes 24 to 26 of [the design notes](../design.md), for scenarios 14 to 20
+- notes 24 to 26 of [the design notes](../design.md), for scenarios 14 to 21
 
 Every command prints what it does and what each client saw. The first run takes about a minute, because it builds the programs with the race detector.
 
@@ -210,7 +210,7 @@ go test ./test/failure -run TestModelServerKilledAtThreePointsOfAReply -v
 
 ## Two gateways
 
-Scenarios 14 to 20 run two gateways. Clients talk to a small program on their own machine, the front door, which passes each request to a gateway. It is given the two gateways in order, and it checks each one's health every 100 ms in these tests. Every model server sends its heartbeats to both gateways. Where Redis is used, the lease is two seconds.
+Scenarios 14 to 21 run two gateways. Clients talk to a small program on their own machine, the front door, which passes each request to a gateway. It is given the two gateways in order, and it checks each one's health every 100 ms in these tests. Every model server sends its heartbeats to both gateways. Where Redis is used, the lease is two seconds.
 
 Before you start: both gateways are healthy. Which one answers a request?
 
@@ -317,4 +317,19 @@ Your prediction:
 
 ```
 REDIS_URL=redis://localhost:6379/0 go test ./test/failure -run TestGatewayToldToStopUnderLoad -v
+```
+
+### 21. A gateway pauses for a moment
+
+The same load as scenario 14, without Redis. The gateway is frozen as in scenario 16, but only for 0.4 seconds, which is four health checks. Then it runs on. The front door gives up on a gateway's running replies after ten checks with no answer.
+
+- What do the four clients whose replies were streaming see? How late are their replies?
+- What happens to the four requests that were waiting?
+- From outside, how does this gateway differ from the frozen one of scenario 16 during those 0.4 seconds?
+- What would the clients have seen if the front door gave up after two checks?
+
+Your prediction:
+
+```
+go test ./test/failure -run TestGatewayPausesForAMomentUnderLoad -v
 ```

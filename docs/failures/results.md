@@ -6,7 +6,7 @@ Observed on 28 Dec 2026: one gateway, the priority waiting line, up to three tri
 
 Scenarios 1, 6, 7 and 8 were observed again after failover was added in phase 3, and scenario 13 is new with it. Each of those says what happened before as well, because the difference is the lesson. If you predicted from the phase 1 gateway, compare with the "before" paragraphs.
 
-Scenarios 14 to 20 were added with the second gateway, and observed with failover in place.
+Scenarios 14 to 21 were added with the second gateway, and observed with failover in place.
 
 <br><br><br><br><br><br><br><br><br><br><br><br><br><br><br><br><br><br><br><br>
 
@@ -260,16 +260,18 @@ The request sent the moment the first gateway was up again was still answered by
 
 ## 16. A gateway freezes under load
 
-Nothing broke, so no client found out by itself. The front door did, by its health checks: two in a row got no answer, 260 ms after the freeze. Then:
+Nothing broke, so no client found out by itself. The front door did, by its health checks, which here run every 100 ms. Two in a row got no answer, 260 ms after the freeze, and it stopped sending the gateway anything new. Ten in a row, and it gave up on the replies running through it. Then:
 
 | Client | Saw |
 | --- | --- |
-| 4 whose replies were streaming | The start of the reply, then an error event and no `[DONE]`, about 290 ms after the freeze |
+| 4 whose replies were streaming | The start of the reply, then an error event and no `[DONE]`, about one second after the freeze |
 | 4 that were waiting in line | A whole reply from the second gateway. After 2.4 seconds without Redis, 4.2 seconds with it |
 
 When the gateway was allowed to run on, it found its clients gone and gave back everything it held.
 
 **Silence needs a clock.** A killed process has its connections closed for it by the operating system. A frozen one, or one whose machine has dropped off the network, closes nothing. Only something that expects an answer by a certain time can tell. Here that is the health check.
+
+**The waiting requests move early and the running replies are ended late, on purpose.** Moving a request that has been sent nothing costs nothing if the gateway turns out to be fine. Ending a reply costs the client text it was about to get. So the front door waits five times longer before it does that, and scenario 21 shows what the wait buys.
 
 **Refusing and saying nothing are told apart.** A gateway that refuses a check has stopped, or is stopping (scenario 20), and its replies end or finish by themselves. Only one that says nothing has its running replies ended by the front door, because they would otherwise wait for ever.
 
@@ -318,6 +320,16 @@ No client saw an error. The first gateway ended by itself once its four replies 
 **So the gateways can be upgraded one at a time while agents run.** Compare scenario 2, where the only gateway was killed and every client lost its request.
 
 **With Redis the moved requests waited for the slots, not for a lease.** The stopping gateway was alive and kept renewing, and gave each slot back as its reply ended. Without Redis the second gateway did not know those slots were taken and started at once, which overfills the servers for the length of the shutdown.
+
+## 21. A gateway pauses for a moment
+
+All eight clients got a whole reply and none saw an error. The four whose replies were streaming got them from the gateway that paused, 2.1 seconds after they asked: the two seconds the reply takes, and the pause made up within it, because the model servers went on writing and the gateway passed the backlog on when it woke. The four that were waiting had been moved to the second gateway after two silent checks, and got their replies from it after 2.4 seconds.
+
+**A pause is not a death, and the front door cannot tell which it is looking at.** For the first second of scenario 16 and all of this one, the gateway looked the same from outside. The front door acts on what is safe either way: it moves what has not begun, and leaves what has begun alone until the silence has lasted ten checks.
+
+**The first version got this wrong.** It ended running replies after two silent checks. A review of the pull request measured it: after a pause of 350 ms, 4 of 4 replies through the front door were cut, and the same 4 sent straight to the gateway arrived whole. A piece added for safety made its clients worse off than not having it.
+
+**It is not free.** The four moved requests ran beside the four that were still being written, so for a moment a server ran 4 replies with 2 slots, as in scenario 16. And when the gateway is truly frozen, a client waits those ten checks, fifteen seconds with the real settings, before it is told.
 
 ## What the fake model server assumes
 
