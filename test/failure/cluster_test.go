@@ -84,8 +84,9 @@ type setup struct {
 	// Redis.
 	leaseSeconds int
 	// silenceLimit is how long a model server may send nothing during a
-	// reply before the gateway counts it as failed. 0 takes the gateway's
-	// own default, which is far longer than a test.
+	// reply before the gateway counts it as failed, both before the reply
+	// begins and in the middle of it. 0 takes the gateway's own defaults,
+	// which are far longer than a test.
 	silenceLimit time.Duration
 }
 
@@ -214,6 +215,23 @@ func (c *cluster) stop() {
 	}
 }
 
+// logged returns the lines of the gateway's log that contain all of the
+// given texts. The log is what an operator has to go on afterwards.
+func (c *cluster) logged(texts ...string) []string {
+	raw, _ := os.ReadFile(filepath.Join(c.dir, "gateway.log"))
+	var lines []string
+next:
+	for _, line := range strings.Split(string(raw), "\n") {
+		for _, text := range texts {
+			if !strings.Contains(line, text) {
+				continue next
+			}
+		}
+		lines = append(lines, line)
+	}
+	return lines
+}
+
 // behave changes how one model server answers from now on.
 func (c *cluster) behave(fake *process, b fakeserver.Behavior) {
 	c.t.Helper()
@@ -328,6 +346,11 @@ type reply struct {
 	failure *openai.Error // an error body or an error event, if one came
 	err     error         // why the connection ended, if not cleanly
 	took    time.Duration
+	// What arrived of a tool call: every ID the pieces carried, and the
+	// argument fragments joined. A whole call has one ID and arguments
+	// that are JSON.
+	callIDs   []string
+	arguments string
 }
 
 // whole reports whether the client got a complete reply of n tokens.
@@ -342,9 +365,19 @@ func (r reply) failedCleanly() bool {
 	return r.failure != nil && !r.done
 }
 
+// wholeCall reports whether the client got the fake server's tool call
+// once and complete.
+func (r reply) wholeCall() bool {
+	return len(r.callIDs) == 1 && r.callIDs[0] == fakeserver.ToolCallID && r.arguments == fakeserver.ToolCallArguments
+}
+
 func (r reply) String() string {
-	return fmt.Sprintf("status %d, %d bytes of text, done=%v, failure=%+v, err=%v, after %v",
-		r.status, len(r.text), r.done, r.failure, r.err, r.took.Round(time.Millisecond))
+	call := ""
+	if len(r.callIDs) > 0 || r.arguments != "" {
+		call = fmt.Sprintf(" a tool call with IDs %v and arguments %s,", r.callIDs, r.arguments)
+	}
+	return fmt.Sprintf("status %d, %d bytes of text,%s done=%v, failure=%+v, err=%v, after %v",
+		r.status, len(r.text), call, r.done, r.failure, r.err, r.took.Round(time.Millisecond))
 }
 
 // chat sends one streamed chat request through the gateway and reads the
@@ -405,8 +438,23 @@ func (c *cluster) readChat(ctx context.Context, key, prompt string, maxTokens in
 			continue
 		}
 		var chunk openai.Chunk
-		if json.Unmarshal(data, &chunk) == nil && len(chunk.Choices) > 0 && chunk.Choices[0].Delta != nil {
-			r.text += chunk.Choices[0].Delta.Content
+		if json.Unmarshal(data, &chunk) != nil || len(chunk.Choices) == 0 || chunk.Choices[0].Delta == nil {
+			continue
+		}
+		delta := chunk.Choices[0].Delta
+		r.text += delta.Content
+		var pieces []struct {
+			ID       string `json:"id"`
+			Function struct {
+				Arguments string `json:"arguments"`
+			} `json:"function"`
+		}
+		_ = json.Unmarshal(delta.ToolCalls, &pieces)
+		for _, p := range pieces {
+			if p.ID != "" {
+				r.callIDs = append(r.callIDs, p.ID)
+			}
+			r.arguments += p.Function.Arguments
 		}
 	}
 }
