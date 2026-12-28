@@ -146,32 +146,107 @@ func TestASteadyLoadDoesNotStartAndStopServersInTurns(t *testing.T) {
 }
 
 func TestTheForecastStartsAServerBeforeAnyoneWaits(t *testing.T) {
-	// The ramp: one server is on and the load grows slowly past it.
+	// The ramp: the load grows slowly past what one server holds.
 	l := load(t, "2")
-	forecast, react := run(autoscale.Forecast{}, l), run(autoscale.React{}, l)
-	if forecast.Starts < 2 {
+	forecast, one := run(autoscale.Forecast{}, l), run(autoscale.Fixed(1), l)
+	if forecast.Starts != 2 {
 		t.Fatalf("the forecast started %d servers, want 2", forecast.Starts)
 	}
 	if forecast.Swarm.WaitP95 > 1 {
 		t.Errorf("with the forecast, 1 request in 20 waited %.0f s or more, want under 1 s", forecast.Swarm.WaitP95)
 	}
-	if forecast.Reread*5 > react.Reread {
-		t.Errorf("the forecast reread %d tokens and reacting reread %d, want under a fifth", forecast.Reread, react.Reread)
+	if forecast.Reread*5 > one.Reread {
+		t.Errorf("the forecast reread %d tokens and one server reread %d, want under a fifth", forecast.Reread, one.Reread)
 	}
 }
 
 func TestAgentsThatAreAllRunningToolsKeepTheirServers(t *testing.T) {
 	// Fifteen agents go quiet for 13 minutes, twice, and come back.
 	l := load(t, "6")
-	forecast, react := run(autoscale.Forecast{}, l), run(autoscale.React{}, l)
-	if forecast.Starts != 2 {
-		t.Errorf("the forecast started %d servers, want 2: none should go in a pause", forecast.Starts)
+	counted := run(autoscale.Forecast{}, l)
+	if counted.Starts != 2 {
+		t.Errorf("%d servers were started, want 2: none should go in a pause", counted.Starts)
 	}
-	if react.Starts <= forecast.Starts {
-		t.Errorf("reacting started %d servers, want more than the forecast's %d: it cannot see a paused agent", react.Starts, forecast.Starts)
+
+	// The same rule, when an agent stops counting after a minute of
+	// quiet: the servers go in each pause and have to be started again.
+	m := sim.Default()
+	m.ActiveFor = time.Minute
+	forgotten := sim.Run(m, m.Config(autoscale.Balanced), autoscale.Forecast{}, l)
+	if forgotten.Starts <= counted.Starts {
+		t.Errorf("%d servers were started when quiet agents stop counting, want more than %d", forgotten.Starts, counted.Starts)
 	}
-	if forecast.Swarm.Total >= react.Swarm.Total {
-		t.Errorf("a request took %.1f s with the forecast and %.1f s reacting, want less", forecast.Swarm.Total, react.Swarm.Total)
+	if forgotten.Swarm.Total <= counted.Swarm.Total {
+		t.Errorf("a request took %.1f s when quiet agents stop counting and %.1f s when they count, want longer", forgotten.Swarm.Total, counted.Swarm.Total)
+	}
+}
+
+// The comparison of rules hangs on this part of the model. A server whose
+// memory is full lets go of the conversation used longest ago, and that
+// agent's next request is read again from the start. Without it one server
+// would be as fast as three and no rule would be better than another.
+func TestConversationsThatDoNotFitOnOneServerAreReadAgain(t *testing.T) {
+	// Twenty conversations of up to 150,000 tokens are 3,000,000, and a
+	// server holds 2,000,000. Two servers hold them all.
+	crowded := load(t, "1")
+	one, two := run(autoscale.Fixed(1), crowded), run(autoscale.Fixed(2), crowded)
+	if one.Reread < 100_000_000 || one.Reread < 20*two.Reread {
+		t.Errorf("one server reread %d tokens and two reread %d, want over 100,000,000 and over twenty times as many", one.Reread, two.Reread)
+	}
+	if one.Swarm.Total < 1.3*two.Swarm.Total {
+		t.Errorf("a request took %.1f s on one server and %.1f s on two, want at least 30%% longer", one.Swarm.Total, two.Swarm.Total)
+	}
+
+	// Four conversations fit, and then nothing is read twice.
+	if few := run(autoscale.Fixed(1), load(t, "7")); few.Reread != 0 {
+		t.Errorf("four conversations on one server reread %d tokens, want none", few.Reread)
+	}
+}
+
+func TestAServerThatWasStoppedHasForgottenItsConversations(t *testing.T) {
+	// Four agents work, are away for half an hour, and carry on. That is
+	// long enough for their server to be stopped.
+	l := sim.Load{Name: "away and back", Length: 2 * time.Hour}
+	for i := range 4 {
+		l.Agents = append(l.Agents, sim.Agent{
+			Name: fmt.Sprintf("agent-%d", i), Turns: 30, Seed: int64(i), Off: [][2]time.Duration{{10 * time.Minute, 40 * time.Minute}},
+			First: 20_000, Limit: 150_000, Add: [2]autoscale.Tokens{2_000, 6_000},
+			Reply: [2]autoscale.Tokens{300, 1_500}, Pause: [2]time.Duration{5 * time.Second, 40 * time.Second},
+		})
+	}
+	kept, stopped := run(autoscale.Fixed(1), l), run(autoscale.Forecast{}, l)
+	if kept.Reread != 0 {
+		t.Fatalf("a server that stayed on reread %d tokens, want none", kept.Reread)
+	}
+	if stopped.Starts != 2 {
+		t.Fatalf("%d starts, want 2: the server should be stopped while the agents are away", stopped.Starts)
+	}
+	// Each of the four comes back with a conversation of at least its
+	// first prompt, and the new server has none of it.
+	if stopped.Reread < 4*20_000 {
+		t.Errorf("after a stop and a start %d tokens were read again, want at least 80,000", stopped.Reread)
+	}
+}
+
+func TestRequestsWaitForMemoryThoughSlotsAreFree(t *testing.T) {
+	// Twelve requests at once on one server of sixteen slots. Each
+	// reserves its prompt and 1,024 for the reply, and 1,800,000 may be
+	// reserved in all.
+	at := func(prompt autoscale.Tokens) sim.Result {
+		l := sim.Load{Name: "at once", Length: 10 * time.Minute}
+		for i := range 12 {
+			l.Agents = append(l.Agents, sim.Agent{
+				Name: fmt.Sprintf("agent-%02d", i), Turns: 1, Seed: int64(i),
+				First: prompt, Reply: [2]autoscale.Tokens{500, 500},
+			})
+		}
+		return run(autoscale.Fixed(1), l)
+	}
+	if fit := at(100_000); fit.Swarm.WaitMax != 0 || fit.Swarm.N != 12 {
+		t.Errorf("twelve prompts of 100,000: %d answered, the longest wait %.0f s; want all twelve and no wait", fit.Swarm.N, fit.Swarm.WaitMax)
+	}
+	if tight := at(150_000); tight.Swarm.WaitMax == 0 || tight.Swarm.N != 12 {
+		t.Errorf("twelve prompts of 150,000: %d answered, the longest wait %.0f s; want all twelve and the twelfth to wait", tight.Swarm.N, tight.Swarm.WaitMax)
 	}
 }
 
