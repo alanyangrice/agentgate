@@ -109,7 +109,10 @@ if [ "$mode" = load ]; then
   fake=(-reply-tokens 64 -tokens-per-second "${LOAD_REPLY_SPEED:-200}" -prompt-tokens-per-second "$read_speed" -cache-tokens "${FAKE_CACHE_TOKENS:-$memory}")
 fi
 start_fake() { # start_fake <number> <port>: runs one model server and sets $fake_pid
-  "$work/fakeserver" -addr "127.0.0.1:$2" -id "fake-$1" -url "http://127.0.0.1:$2" "${fake[@]}" 2>> "$work/fake-$1.log" &
+  # The first server says it is in one cloud and the rest say another, so
+  # that the gateway's list shows both.
+  local cloud=azure; [ "$1" = 1 ] && cloud=aws
+  "$work/fakeserver" -addr "127.0.0.1:$2" -id "fake-$1" -url "http://127.0.0.1:$2" -cloud "$cloud" "${fake[@]}" 2>> "$work/fake-$1.log" &
   fake_pid=$!; pids+=("$fake_pid")
 }
 start_fake 1 "$f1"; fake1=$fake_pid
@@ -311,6 +314,17 @@ pass "gateway is up"
 ! grep -q '^servers:' "$work/config.yaml" && listed fake-1 && listed fake-2 \
   || fail "the two model servers are not on the gateway's list by their own heartbeats: $(snapshot)"
 pass "both model servers registered themselves; the gateway's config file names none"
+
+# Each server's heartbeats say which cloud it is in, and how long they take
+# to reach the gateway and come back. On one machine that is well under a
+# millisecond, and it is above zero once a heartbeat has been timed.
+where() { # where <id> <cloud>: /debug/servers shows the server in that cloud, with a delay above zero
+  local page; page="$(curl -s "$url/debug/servers" -H "Authorization: Bearer $key")"
+  grep -q "\"id\":\"$1\"[^}]*\"cloud\":\"$2\",\"delay_ms\":[0-9.e-]*[1-9]" <<<"$page"
+}
+both_placed() { where fake-1 aws && where fake-2 azure; }
+wait_until "/debug/servers shows fake-1 in aws and fake-2 in azure, each with a measured delay" both_placed
+pass "each model server tells the gateway its cloud and its measured delay: $(curl -s "$url/debug/servers" -H "Authorization: Bearer $key" | grep -o '"cloud":"[a-z]*","delay_ms":[0-9.e-]*' | tr '\n' ' ')"
 
 code="$(curl -s -o /dev/null -w '%{http_code}' "$url/v1/chat/completions" -d '{}')"
 [ "$code" = 401 ] || fail "a request with no key got $code, want 401"
