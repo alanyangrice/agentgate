@@ -82,6 +82,10 @@ type setup struct {
 	// leaseSeconds is how long a crashed gateway's slots stay held in
 	// Redis.
 	leaseSeconds int
+	// silenceLimit is how long a model server may send nothing during a
+	// reply before the gateway counts it as failed. 0 takes the gateway's
+	// own default, which is far longer than a test.
+	silenceLimit time.Duration
 }
 
 // cluster is one gateway in front of some fake model servers, each a
@@ -130,6 +134,9 @@ admission: {reply_reserve_tokens: %d, headroom: 0.1, interactive_slots: %d}
 `, listen, laptopKey, swarmKey, s.replyReserve, s.interactiveSlots)
 	if s.redis != "" {
 		config += fmt.Sprintf("redis: {url: %q, lease_ttl_seconds: %d}\n", s.redis, s.leaseSeconds)
+	}
+	if s.silenceLimit > 0 {
+		config += fmt.Sprintf("upstream: {idle_timeout: %s}\n", s.silenceLimit)
 	}
 	config += "servers:\n"
 	for i := range s.servers {

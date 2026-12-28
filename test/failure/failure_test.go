@@ -387,3 +387,96 @@ func TestGatewayKilledWhileItsSlotsAreInRedis(t *testing.T) {
 	}
 	c.wantNothingHeld()
 }
+
+// Scenario 6. A model server fails in mid-reply the way vLLM does: an
+// error event, and then the stream still ends with [DONE] on a healthy
+// connection.
+//
+// What must hold: the client is not told the reply is complete, and the
+// gateway does not count it as completed.
+func TestModelServerFailsMidReplyTheWayVLLMDoes(t *testing.T) {
+	c := start(t, setup{servers: 1, slots: 2})
+	c.behaveAll(fakeserver.Behavior{ReplyTokens: 50, ErrorAfterTokens: 5})
+
+	r := c.chat(context.Background(), laptopKey, "hello")
+	t.Logf("the client saw: %v", r)
+	if r.text != fakeserver.Reply(5) {
+		t.Errorf("the client got the text %q, want the 5 tokens sent before the failure", r.text)
+	}
+	if !r.failedCleanly() {
+		t.Errorf("the client saw %v, want an error event and no [DONE]", r)
+	}
+	completed, failed := c.counted("gateway_requests_total", `outcome="completed"`), c.counted("gateway_requests_total", `outcome="server_failed"`)
+	t.Logf("the gateway counted %d completed and %d server_failed", completed, failed)
+	if completed != 0 || failed != 1 {
+		t.Errorf("the gateway counted %d completed and %d server_failed, want 0 and 1", completed, failed)
+	}
+	c.wantNothingHeld()
+}
+
+// Scenario 7. A model server goes silent in mid-reply. The connection
+// stays open and nothing more arrives.
+//
+// What must hold: the client is not left waiting. Soon after the silence
+// limit it is plainly told the reply failed, the model server is told to
+// stop, and the slot comes back.
+func TestModelServerGoesSilentMidReply(t *testing.T) {
+	const silenceLimit = 500 * time.Millisecond
+	c := start(t, setup{servers: 1, slots: 2, silenceLimit: silenceLimit})
+	c.behaveAll(fakeserver.Behavior{ReplyTokens: 50, StallAfterTokens: 5})
+
+	replies := c.chatAll(context.Background(), 1, laptopKey, "hello")
+	r := c.collect(replies, 1, 10*time.Second)[0]
+	t.Logf("with a silence limit of %v the client saw: %v", silenceLimit, r)
+	if len(r.text) == 0 || !r.failedCleanly() {
+		t.Errorf("the client saw %v, want the first tokens, then an error event and no [DONE]", r)
+	}
+	if r.took < silenceLimit || r.took > silenceLimit+2*time.Second {
+		t.Errorf("the client was told after %v, want soon after the %v silence limit", r.took, silenceLimit)
+	}
+	c.eventually("the model server is told to stop", func() bool {
+		s := c.stats(c.fakes[0])
+		return s.InFlight == 0 && s.Canceled == 1
+	})
+	c.wantNothingHeld()
+}
+
+// Scenario 8. One of two model servers is broken in a way it shows before
+// any reply text: it refuses every request, it never answers, or it is
+// dead.
+//
+// What must hold: no client notices. Every request gets a whole reply from
+// the other server.
+func TestOneOfTwoModelServersIsBroken(t *testing.T) {
+	const requests, replyTokens = 12, 20
+	for name, breakIt := range map[string]func(c *cluster){
+		"it answers 500 to everything": func(c *cluster) {
+			c.behave(c.fakes[0], fakeserver.Behavior{FailStatus: http.StatusInternalServerError})
+		},
+		"it accepts requests and never answers": func(c *cluster) {
+			c.behave(c.fakes[0], fakeserver.Behavior{PromptTokensPerSecond: 0.001})
+		},
+		"it is dead": func(c *cluster) { c.kill(c.fakes[0]) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := start(t, setup{servers: 2, slots: 2, silenceLimit: 300 * time.Millisecond})
+			c.behave(c.fakes[1], fakeserver.Behavior{ReplyTokens: replyTokens, TokensPerSecond: 400})
+			breakIt(c)
+
+			whole := 0
+			for _, r := range c.collect(c.chatAll(context.Background(), requests, laptopKey, "hello"), requests, 60*time.Second) {
+				if r.whole(replyTokens) {
+					whole++
+				} else {
+					t.Errorf("a client saw: %v, want a whole reply", r)
+				}
+			}
+			t.Logf("%d of %d clients got a whole reply; the gateway counted %d failed tries on the broken server",
+				whole, requests, c.counted("gateway_server_failures_total", `server="fake-1"`))
+			if n := c.stats(c.fakes[1]).Completed; n != requests {
+				t.Errorf("the healthy server completed %d replies, want all %d", n, requests)
+			}
+			c.wantNothingHeld()
+		})
+	}
+}
