@@ -18,24 +18,36 @@ import (
 	"github.com/alanyangrice/agentgate/internal/autoscale/sim"
 )
 
-// candidate is one row of the comparison: a rule, and the fewest servers
-// it may keep.
+// candidate is one row of the comparison: a rule and what it is run with.
 type candidate struct {
 	name string
 	rule autoscale.Rule
-	min  int
+	// min is the fewest servers it may keep.
+	min int
+	// fastest runs it at the fastest setting whatever -setting says.
+	fastest bool
+	// patient gives it the forecast's patience. The forecast keeps a
+	// server for as long as a quiet agent still counts, and then for the
+	// quiet period. A rule that does not count agents has only the quiet
+	// period, so its quiet period is made as long as both together.
+	// Without this, a comparison with the forecast measures how long each
+	// rule holds an idle server and not how it decides.
+	// The what-if rule counts agents as the forecast does and needs none.
+	patient bool
 }
 
 var candidates = []candidate{
 	{name: "always 1", rule: autoscale.Fixed(1)},
 	{name: "always 3", rule: autoscale.Fixed(3)},
-	{name: "react to waiting", rule: autoscale.React{}},
-	{name: "react, with the setting", rule: autoscale.React{Dial: true}},
+	{name: "react, 30 s limit", rule: autoscale.React{}, patient: true},
+	{name: "react, 3 s limit", rule: autoscale.React{Dial: true}, fastest: true, patient: true},
+	{name: "react, 3 s, short quiet", rule: autoscale.React{Dial: true}, fastest: true},
 	{name: "forecast", rule: autoscale.Forecast{}},
 	{name: "forecast with a spare", rule: autoscale.Forecast{Spare: true}},
 	// What it costs never to make the first request wait for a start.
 	{name: "forecast, never below 1", rule: autoscale.Forecast{}, min: 1},
 	{name: "what-if", rule: autoscale.WhatIf{}},
+	{name: "what-if, fastest", rule: autoscale.WhatIf{}, fastest: true},
 }
 
 func main() {
@@ -46,6 +58,8 @@ func main() {
 		rules   = flag.String("rule", "", "run only rules whose name contains this")
 		startup = flag.Duration("startup", 0, "how long a server takes to start (default: the model's)")
 		quiet   = flag.Duration("quiet", 0, "the quiet period before a server is removed (default: the model's)")
+		cache   = flag.Int("cache", 0, "tokens of conversation one server holds (default: the model's)")
+		active  = flag.Duration("active", 0, "how long a quiet agent still counts for the forecast (default: the model's)")
 		events  = flag.Bool("events", false, "print each server's changes for the first seed")
 	)
 	flag.Parse()
@@ -57,6 +71,12 @@ func main() {
 	m := sim.Default()
 	if *startup > 0 {
 		m.Startup = *startup
+	}
+	if *active > 0 {
+		m.ActiveFor = *active
+	}
+	if *cache > 0 {
+		m.Shape.Cache = autoscale.Tokens(*cache)
 	}
 
 	var total []row
@@ -74,6 +94,12 @@ func main() {
 			cfg := m.Config(dial)
 			if *quiet > 0 {
 				cfg.Quiet = *quiet
+			}
+			if c.fastest {
+				cfg.Setting = autoscale.Fastest
+			}
+			if c.patient {
+				cfg.Quiet += m.ActiveFor
 			}
 			if cfg.Limits, err = autoscale.NewLimits(c.min, autoscale.HardMax); err != nil {
 				panic(err)
@@ -111,7 +137,7 @@ func main() {
 }
 
 // columns is the layout of one line of a table.
-const columns = "%-24s %8s %9s %10s %12s %11s %10s %11s %13s %7s %6s %4s"
+const columns = "%-26s %8s %9s %10s %12s %11s %10s %11s %13s %7s %6s %4s"
 
 var header = fmt.Sprintf(columns, "rule", "dollars", "finished", "unfinished",
 	"person first", "(worst p95)", "swarm wait", "(worst p95)", "swarm request", "reread", "starts", "cut")
