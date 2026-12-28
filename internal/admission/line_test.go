@@ -100,6 +100,15 @@ func (l *listing) set(servers ...core.Server) {
 func TestAServerThatLeftTheListIsNoLongerTakenToHoldConversations(t *testing.T) {
 	a := core.Server{ID: "a", URL: "http://a", Slots: 2, CacheTokens: 100_000}
 	b := core.Server{ID: "b", URL: "http://b", Slots: 2, CacheTokens: 100_000}
+	t.Run("while another server stayed", func(t *testing.T) { leaveAndComeBack(t, a, b, []core.Server{b}) })
+	// No request can be placed then, so nothing makes the line look at
+	// the list. It has to notice by itself.
+	t.Run("while no server was listed and no request arrived", func(t *testing.T) { leaveAndComeBack(t, a, b, nil) })
+}
+
+// leaveAndComeBack has a read eight conversations, lists only meanwhile for
+// a moment, lists a and b again, and checks where the next turns go.
+func leaveAndComeBack(t *testing.T, a, b core.Server, meanwhile []core.Server) {
 	reg := &listing{}
 	reg.set(a)
 	line := admission.NewMemory(reg, admission.Policy{ReplyReserveTokens: 100, Headroom: 0.1})
@@ -129,8 +138,8 @@ func TestAServerThatLeftTheListIsNoLongerTakenToHoldConversations(t *testing.T) 
 		admit(turn(uint64(1000*(i+1)), 1)) // a is the only server, so it reads them all
 	}
 
-	reg.set(b)
-	admit(turn(1, 1)) // the line looks at the list, and a is not on it
+	reg.set(meanwhile...)
+	time.Sleep(500 * time.Millisecond) // several of the line's own looks at the list
 	reg.set(a, b)
 	onA := 0
 	for i := range agents {
