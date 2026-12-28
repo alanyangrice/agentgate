@@ -67,9 +67,12 @@ func TestGatewayKilledUnderLoad(t *testing.T) {
 
 	t.Log("6 clients ask at once: 4 fill every slot, 2 wait in line")
 	replies := c.chatAll(context.Background(), 6, laptopKey, "hello")
-	c.eventually("both servers are generating two replies each and two requests wait", func() bool {
+	// Wait until the first text of all four replies has gone out. The
+	// gateway sends a client nothing before that, so a kill any earlier
+	// would look the same to all six clients.
+	c.eventually("four replies have started and two requests wait", func() bool {
 		snap, err := c.line()
-		return err == nil && snap.Waiting == 2 && c.stats(c.fakes[0]).InFlight == 2 && c.stats(c.fakes[1]).InFlight == 2
+		return err == nil && snap.Waiting == 2 && c.counted("gateway_time_to_first_token_seconds_count") == 4
 	})
 
 	c.kill(c.gateway)
