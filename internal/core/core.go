@@ -9,10 +9,12 @@ package core
 import (
 	"errors"
 	"fmt"
+	"strings"
+	"time"
 )
 
-// The gateway handles four kinds of name: a model server's, a source's, a
-// gateway's and a request's. All are short strings, and passing one where
+// The gateway handles five kinds of name: a model server's, a cloud's, a
+// source's, a gateway's and a request's. All are short strings, and passing one where
 // another is wanted would compile and misroute. So each has its own type,
 // and the compiler refuses the mix-up. A plain string becomes one of them
 // in a single place, where it enters the program: the config file, a
@@ -28,6 +30,22 @@ func ParseServerID(s string) (ServerID, error) {
 		return "", errors.New("a model server needs an id")
 	}
 	return ServerID(s), nil
+}
+
+// CloudName names the place a model server runs in, such as "aws" or
+// "azure". Servers in one place cost the same, take as long to start, and
+// are reached over the same network path, so two regions of one provider
+// are two names. The empty name means the server did not say.
+type CloudName string
+
+// ParseCloudName checks a cloud's name where it enters the program. The
+// name is used in file names and metric labels, so it is kept to lower-case
+// letters, digits and dashes.
+func ParseCloudName(s string) (CloudName, error) {
+	if s == "" || len(s) > 32 || strings.Trim(s, "abcdefghijklmnopqrstuvwxyz0123456789-") != "" {
+		return "", fmt.Errorf("cloud name %q must be 1 to 32 lower-case letters, digits or dashes, such as aws or azure-eastus", s)
+	}
+	return CloudName(s), nil
 }
 
 // SourceName names where requests come from, such as "laptop" or "swarm".
@@ -99,4 +117,11 @@ type Server struct {
 	// CacheTokens is how many tokens of conversation the server can hold
 	// in memory across all of its running requests.
 	CacheTokens int
+	// Cloud is the place the server runs in, when it said so.
+	Cloud CloudName
+	// Delay is how long a message takes to reach the server and come
+	// back, as the server last measured it with its heartbeats. A reply
+	// from there starts that much later than one from next door. Zero
+	// means not measured.
+	Delay time.Duration
 }

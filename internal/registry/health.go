@@ -135,7 +135,14 @@ type Status struct {
 	URL         string        `json:"url"`
 	Slots       int           `json:"slots"`
 	CacheTokens int           `json:"cache_tokens"`
-	State       State         `json:"state"`
+	// Cloud is the place the server said it runs in, and is left out
+	// when it did not say.
+	Cloud core.CloudName `json:"cloud,omitempty"`
+	// DelayMS is how many milliseconds a message takes to go from the
+	// server to this gateway and back, as the server last measured it.
+	// 0 means not measured.
+	DelayMS float64 `json:"delay_ms"`
+	State   State   `json:"state"`
 }
 
 // Known lists every server the gateway has heard from lately or was given
@@ -156,7 +163,10 @@ func (r *Live) Known() []Status {
 		if state == Serving && !m.asideUntil.IsZero() {
 			state = SetAside
 		}
-		out = append(out, Status{ID: m.server.ID, URL: m.server.URL, Slots: m.server.Slots, CacheTokens: m.server.CacheTokens, State: state})
+		out = append(out, Status{
+			ID: m.server.ID, URL: m.server.URL, Slots: m.server.Slots, CacheTokens: m.server.CacheTokens,
+			Cloud: m.server.Cloud, DelayMS: float64(m.server.Delay) / float64(time.Millisecond), State: state,
+		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out

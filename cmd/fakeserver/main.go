@@ -38,6 +38,7 @@ func main() {
 	flag.StringVar(&self.URL, "url", "", "address the gateway reaches this server at, such as http://localhost:9001")
 	flag.IntVar(&self.Slots, "slots", 2, "how many requests at once to tell the gateway this server runs")
 	interval := flag.Duration("heartbeat", time.Second, "time between heartbeats to the gateway")
+	cloud := flag.String("cloud", "", "the place this server runs in, such as aws or azure, to tell the gateway; empty to say nothing")
 	flag.Parse()
 
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
@@ -50,6 +51,12 @@ func main() {
 		if self.ID, err = core.ParseServerID(*id); err != nil {
 			log.Error("cannot register: set -id", "error", err)
 			os.Exit(2)
+		}
+		if *cloud != "" {
+			if self.Cloud, err = core.ParseCloudName(*cloud); err != nil {
+				log.Error("cannot register", "error", err)
+				os.Exit(2)
+			}
 		}
 		// Its heartbeats say what it is doing: still loading, serving,
 		// or draining after PUT /fake/drain.
