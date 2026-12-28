@@ -164,13 +164,17 @@ func TestARequestWaitingAtOneGatewayGetsASlotTheOtherGivesBackWithoutWaitingForA
 
 // lossy is a ledger that loses the answer to one call when told to. That
 // is not an outage: Redis is there, and the next call would get through.
+// Told that Redis is down, it loses every answer. It counts the calls.
 type lossy struct {
 	admission.Ledger
 	loseNext atomic.Bool
+	down     atomic.Bool
+	calls    atomic.Int64
 }
 
 func (l *lossy) Sync(ctx context.Context, g admission.GatewayID, held []admission.Held, take *admission.Take) (map[core.ServerID]admission.Usage, bool, error) {
-	if l.loseNext.CompareAndSwap(true, false) {
+	l.calls.Add(1)
+	if l.down.Load() || l.loseNext.CompareAndSwap(true, false) {
 		return nil, false, errors.New("the answer was lost")
 	}
 	return l.Ledger.Sync(ctx, g, held, take)
@@ -577,4 +581,27 @@ func (l *cuttableLink) restore() {
 		l.t.Fatalf("restore the link to Redis: %v", err)
 	}
 	l.serve(ln)
+}
+
+// The other side of asking again after a lost answer: in a real outage the
+// second ask fails too, and then the gateway must leave Redis alone until
+// its next renewal. Asking at every look, ten times a second, fills the
+// log with one failed connection after another for as long as Redis is
+// away.
+func TestAGatewayThatCannotReachRedisAsksAgainOnceAndThenWaitsForItsNextRenewal(t *testing.T) {
+	rdb := redistest.ClientDB(t, 2)
+	servers := []core.Server{{ID: "a", URL: "http://a", Slots: 2, CacheTokens: 1000}}
+	ledger := &lossy{Ledger: redisstore.NewSlots(rdb, time.Hour)}
+	ledger.down.Store(true)
+	// No renewal during the test, so every call counted is the gateway
+	// asking of its own accord.
+	alone := admission.NewShared(registry.Static(servers), policy, ledger, time.Hour, quiet)
+	t.Cleanup(func() { _ = alone.Close() })
+
+	admit(t, alone, "r1") // served from the gateway's own count
+	eventually(t, "the gateway has asked Redis a second time", func() bool { return ledger.calls.Load() >= 2 })
+	time.Sleep(600 * time.Millisecond) // six more looks at the line
+	if n := ledger.calls.Load(); n != 2 {
+		t.Fatalf("the gateway asked an unreachable Redis %d times in under a second, want 2: the call that failed and one more", n)
+	}
 }

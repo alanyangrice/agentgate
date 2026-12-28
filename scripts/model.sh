@@ -67,6 +67,7 @@ limit-redis-forgets           | NoOverfill        | 1 2 1 | FALSE | TRUE  | FALS
 limit-gateway-stalls          | NoOverfill        | 1 2 1 | FALSE | FALSE | TRUE  | none                  | INVARIANTS NoOverfill
 mistake-script-ignores-others | NoOverfill        | 1 2 1 | FALSE | FALSE | FALSE | script_ignores_others | INVARIANTS NoOverfill
 mistake-refusal-ignored       | NoOverfill        | 1 2 1 | FALSE | FALSE | FALSE | refusal_ignored       | INVARIANTS NoOverfill
+mistake-grant-before-answer   | NoOverfill        | 1 2 1 | FALSE | FALSE | FALSE | grant_before_answer   | INVARIANTS NoOverfill
 mistake-release-not-published | InStep            | 1 2 1 | FALSE | FALSE | FALSE | release_not_published | INVARIANTS InStep
 mistake-probe-trusts-its-list | InStep            | 1 2 1 | TRUE  | FALSE | FALSE | probe_trusts_its_list | INVARIANTS InStep
 mistake-lists-never-expire    | DeadSlotsComeFree | 1 1 1 | FALSE | FALSE | FALSE | lists_never_expire    | PROPERTY DeadSlotsComeFree

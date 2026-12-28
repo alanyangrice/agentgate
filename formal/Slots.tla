@@ -193,7 +193,7 @@ Reply(g) ==
     /\ UNCHANGED <<up, life, next, unpub, probe, ledger, redisUp>>
 
 \* The slot the ledger is being asked for is not with a request yet.
-Pending(g) == IF call[g].on /\ call[g].take # 0 THEN {call[g].take} ELSE {}
+Pending(g) == IF call[g].on /\ call[g].take # 0 /\ Bug # "grant_before_answer" THEN {call[g].take} ELSE {}
 
 \* A reply ends, for any reason, and its slot is given back.
 Release(g) ==

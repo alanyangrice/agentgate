@@ -41,7 +41,7 @@ scripts/model.sh promises-redis-healthy   # one check, with TLC's own output
 
 It needs Java. The checker (TLA+ tools 1.8.0) is downloaded once to `~/.cache` and its checksum is verified. CI runs `make model` on every push.
 
-There are three kinds of check, and all eleven must come out as expected:
+There are three kinds of check, and all twelve must come out as expected:
 
 | Checks | Must | Why |
 | --- | --- | --- |
@@ -55,6 +55,7 @@ The mistakes, and the code change each one stands for:
 | --- | --- |
 | `mistake-script-ignores-others` | `syncScript` adds up only the caller's own list when it decides whether there is room |
 | `mistake-refusal-ignored` | `Line.dispatch` keeps the lease when the ledger answers `granted == false` |
+| `mistake-grant-before-answer` | `Line.dispatch` hands a request its slot before `ledger.Sync` has answered for it |
 | `mistake-release-not-published` | `lease.Release` does not set `m.unpublished`, so the ledger is not told |
 | `mistake-probe-trusts-its-list` | `Line.probe` does not set `m.unpublished` when the ledger is back, so the list it sent, which may be out of date, stands |
 | `mistake-lists-never-expire` | `syncScript` counts lists that are past `until_ms` |
@@ -77,7 +78,7 @@ A pass means: within the bounds, no order of the modelled steps breaks the promi
 
 1. Change the step in `formal/Slots.tla` that stands for the code you changed, so that it says what the code now does. Keep the comment at the top of the file, which maps steps to code, true.
 2. If you added a new way for things to go wrong, add a `mistake-*` line to the table in `scripts/model.sh` that puts it in, and see it caught. A new promise needs one too.
-3. Run `make model`. All eleven lines, or more, must come out as expected.
+3. Run `make model`. All twelve lines, or more, must come out as expected.
 4. Run `scripts/model.sh confirm` and commit `formal/covered`. Do this only after you have read the changed code against section 1 and are sure the model describes it. It is the record the next agent relies on.
 5. Put the output of `make model` in the pull request.
 
@@ -93,6 +94,6 @@ Three cases break `NoOverfill`, and the model shows each one breaking:
 
 `docs/open-questions.md`, questions 7 and 19, has what each would cost to close.
 
-Left out of the model: tokens (a reply may grow past its reservation on purpose, so "never over" is not promised for them), the order of the waiting line (any gateway may ask at any time, which covers every order), every model server but one (the script counts each server by itself), the front door, and time itself. A lease running out is a step that may happen at any moment, so the model says nothing about how long anything takes. It also takes a call from a gateway that then crashes to reach Redis before the crash or not at all.
+Left out of the model: tokens (a reply may grow past its reservation on purpose, so "never over" is not promised for them), the order of the waiting line (any gateway may ask at any time, which covers every order), every model server but one (the script counts each server by itself), the front door, and time itself. A lease running out is a step that may happen at any moment, so the model says nothing about how long anything takes. It also takes a call from a gateway that then crashes to reach Redis before the crash or not at all, and a call that fails to have run in Redis by then or never. A call that timed out can still run later. With that step added to a copy of the model, `InStep` breaks until the gateway's next call (design note 26). If the code ever stops sending the whole list with every call, that assumption has to go into the model first.
 
 To bring the model back in line after changes that did not recheck it, use the pstack `/maintain-formal-verification-skill` skill.
