@@ -106,7 +106,8 @@ func start(t *testing.T, s setup) *cluster {
 	if s.replyReserve == 0 {
 		s.replyReserve = 100
 	}
-	c := &cluster{t: t, dir: t.TempDir()}
+	listen := freeAddr(t)
+	c := &cluster{t: t, dir: t.TempDir(), url: "http://" + listen}
 	t.Cleanup(c.stop)
 
 	config := fmt.Sprintf(`listen: %q
@@ -116,7 +117,7 @@ sources:
 models: [fake-model]
 admission: {reply_reserve_tokens: %d, headroom: 0.1}
 servers:
-`, freeAddr(t), laptopKey, swarmKey, s.replyReserve)
+`, listen, laptopKey, swarmKey, s.replyReserve)
 	for i := range s.servers {
 		addr := freeAddr(t)
 		fake := c.run(fmt.Sprintf("fake-%d", i+1), "fakeserver", "-addr", addr, "-tokens-per-second", "0",
@@ -129,7 +130,6 @@ servers:
 	if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	c.url = "http://" + strings.Trim(strings.SplitN(config, "\n", 2)[0][len("listen: "):], `"`)
 	c.gateway = c.run("gateway", "gateway", "-config", path)
 
 	for _, fake := range c.fakes {
