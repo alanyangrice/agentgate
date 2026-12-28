@@ -399,6 +399,69 @@ func TestReplyThatWasAlreadyRunningDoesNotPutABrokenServerBack(t *testing.T) {
 	}
 }
 
+// What counts is when a try began on the server, not when the request
+// reached the gateway. A request that stood in line while the server was
+// set aside, and is tried on it afterwards, is new evidence: its first
+// token and its good ending put the server back. On a real model a wait in
+// line that is longer than the time aside is the usual case.
+func TestRequestThatWaitedInLineWhileTheServerWasSetAsideIsNewEvidence(t *testing.T) {
+	failing := fakeserver.Behavior{ReplyTokens: 10, TokensPerSecond: 20, ErrorAfterTokens: 5} // fails after a quarter second
+	c := startCluster(t, setup{
+		servers: 1, slots: 1, tries: 1, behavior: failing,
+		setAside: registry.Limits{SetAsideAfter: 3, SetAsideFor: time.Minute},
+	})
+	id := core.ServerID("fake-1")
+	replies := make([]chan stream, 4)
+	for i := range replies {
+		replies[i] = make(chan stream, 1)
+		go func() {
+			resp, err := c.do(context.Background(), laptopKey, question(i))
+			if err != nil {
+				replies[i] <- stream{}
+				return
+			}
+			defer resp.Body.Close()
+			replies[i] <- readStream(t, resp.Body)
+		}()
+		// One runs, the rest wait in line in the order sent.
+		eventually(t, "the request is running or in line", func() bool {
+			return c.fakes[0].Stats().InFlight == 1 && c.snapshot(t).Waiting == i
+		})
+	}
+	// While the third failing try runs, the server gets well for new requests.
+	eventually(t, "the third try is running", func() bool { return c.fakes[0].Stats().Started == 3 })
+	c.fakes[0].SetBehavior(fakeserver.Behavior{ReplyTokens: 20, TokensPerSecond: 20}) // one second
+	for i := range 3 {
+		if got := <-replies[i]; got.done {
+			t.Fatalf("request %d got a whole reply %q, want it to fail", i, got.text)
+		}
+	}
+
+	// The fourth request arrived before the server was set aside, and is
+	// tried on it after. With only one server, a server set aside is
+	// still offered.
+	eventually(t, "the request that waited is running", func() bool { return c.fakes[0].Stats().Started == 4 })
+	time.Sleep(300 * time.Millisecond) // its first tokens have come by now
+	if s := c.servers(t)[id]; s.State != registry.Serving {
+		t.Errorf("while the reply to the request that waited is running the server is shown as %q, want serving: that reply began after the server was set aside", s.State)
+	}
+	if got := <-replies[3]; got.text != fakeserver.Reply(20) || !got.done {
+		t.Fatalf("the request that waited got %q done=%v, want a whole reply", got.text, got.done)
+	}
+	eventually(t, "nothing is running", func() bool { return c.servers(t)[id].Running == 0 })
+
+	// Its good ending wiped the failures out: one more is one, not three
+	// in a row.
+	c.fakes[0].SetBehavior(fakeserver.Behavior{FailStatus: http.StatusInternalServerError})
+	if resp, err := c.do(context.Background(), laptopKey, question(9)); err == nil {
+		resp.Body.Close()
+	}
+	eventually(t, "the failed request is over", func() bool { return c.fakes[0].Stats().Refused == 1 && c.servers(t)[id].Running == 0 })
+	if s := c.servers(t)[id]; s.State != registry.Serving {
+		t.Errorf("after a good reply and then one failure the server is shown as %q, want serving", s.State)
+	}
+}
+
 // A client that hangs up says nothing about the server. Clients leaving in
 // the middle of their replies must not get a healthy server set aside.
 func TestClientsLeavingDoNotGetAServerSetAside(t *testing.T) {
