@@ -264,9 +264,10 @@ func TestRequestThatAlwaysFailsIsKeptAsADeadLetter(t *testing.T) {
 // it stops, or it stays up and stops answering.
 //
 // What must hold: replies already streaming finish whole, new requests
-// are still served, the operator's view of the line still works, and
-// nothing is left held once the load ends. The gateway's slots are in
-// Redis before, are gone from it while it is lost, and are back after.
+// are still served and are not slowed down, the operator's view of the
+// line still works, and nothing is left held once the load ends. The
+// gateway's slots are in Redis before, are gone from it while it is lost,
+// and are back after.
 func TestRedisStoppedUnderLoad(t *testing.T) {
 	const replyTokens = 100
 	for name, lose := range map[string]func(*link){
@@ -307,6 +308,14 @@ func TestRedisStoppedUnderLoad(t *testing.T) {
 				slowest = max(slowest, r.took)
 			}
 			t.Logf("all 16 replies arrived whole; the last of the 8 sent while Redis was lost took %v", slowest.Round(10*time.Millisecond))
+			// 16 one-second replies on 4 slots are 4 seconds of work. A
+			// Redis that stops answering may hold up the one call that
+			// was under way for its 1-second limit, and no more. A
+			// gateway that waited on it for every request would take far
+			// longer than this.
+			if limit := 7 * time.Second; slowest > limit {
+				t.Errorf("the last request sent while Redis was lost took %v, want under %v: losing Redis must not slow requests down", slowest, limit)
+			}
 			c.wantNothingHeld()
 			// The gateway could not renew its list, so the list ran out.
 			c.eventually("the gateway's list is gone from Redis", func() bool {
