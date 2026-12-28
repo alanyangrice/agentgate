@@ -3,8 +3,12 @@
 // the gateway can be built and broken on a laptop with no GPU.
 //
 // Its behaviour can be changed while it runs, from Go (SetBehavior) or over
-// HTTP (PUT /fake/behavior), so a test can make a server slow, failing or
-// dying mid-reply at a chosen moment.
+// HTTP (PUT /fake/behavior), so a test can make a server slow, failing,
+// hanging or dying mid-reply at a chosen moment.
+//
+// It also models the two things about a GPU's memory that the gateway's
+// design depends on (memory.go): a limit on how many tokens the running
+// requests may hold, and a cache of prompts it has already read.
 package fakeserver
 
 import (
@@ -12,6 +16,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,6 +41,16 @@ type Behavior struct {
 	// DropAfterTokens, if above 0, cuts the connection after that many
 	// reply tokens, as a server that dies mid-reply would.
 	DropAfterTokens int `json:"drop_after_tokens"`
+	// ErrorAfterTokens, if above 0, fails the reply after that many
+	// tokens the way vLLM does when generation breaks: a streamed reply
+	// gets an error event and then still ends with [DONE] on a healthy
+	// connection. An unstreamed reply gets a 500.
+	ErrorAfterTokens int `json:"error_after_tokens"`
+	// StallAfterTokens, if above 0, sends nothing more after that many
+	// reply tokens and keeps the connection open, as a server that hangs
+	// would. The request ends only when the caller gives up. To hang
+	// before the first token, set a very low PromptTokensPerSecond.
+	StallAfterTokens int `json:"stall_after_tokens"`
 }
 
 // Config is the server's fixed setup.
@@ -45,6 +60,9 @@ type Config struct {
 	// StartupDelay is how long the server answers "not ready" after it
 	// is created, as a real server does while it loads its model.
 	StartupDelay time.Duration
+	// CacheTokens is how many tokens the running requests may hold in
+	// memory together. 0 means no limit. See memory.go.
+	CacheTokens int
 	// Behavior is the starting behaviour.
 	Behavior Behavior
 }
@@ -59,8 +77,20 @@ type Stats struct {
 	Canceled int `json:"canceled"`
 	// Dropped is replies the server cut itself, by DropAfterTokens.
 	Dropped int `json:"dropped"`
+	// Errored is replies the server failed itself, by ErrorAfterTokens.
+	Errored int `json:"errored"`
+	// Refused is requests answered with FailStatus. They are not counted
+	// in Started.
+	Refused int `json:"refused"`
 	// InFlight is replies being generated now.
 	InFlight int `json:"in_flight"`
+	// TokensHeld is how many tokens the running requests hold in memory
+	// now.
+	TokensHeld int `json:"tokens_held"`
+	// Preemptions is how many times a running request was paused because
+	// memory ran out. Each one costs that request a recompute. vLLM
+	// reports the same count as vllm:num_preemptions_total.
+	Preemptions int `json:"preemptions"`
 }
 
 // Server is one fake model server.
@@ -72,6 +102,7 @@ type Server struct {
 	mu       sync.Mutex
 	behavior Behavior
 	stats    Stats
+	memory   memory
 }
 
 // New creates a fake server. Serve it with Handler.
@@ -87,6 +118,7 @@ func New(cfg Config) *Server {
 		readyAt:  time.Now().Add(cfg.StartupDelay),
 		mux:      http.NewServeMux(),
 		behavior: cfg.Behavior,
+		memory:   memory{limit: cfg.CacheTokens},
 	}
 	s.mux.HandleFunc("GET /health", s.handleHealth)
 	s.mux.HandleFunc("GET /v1/models", s.handleModels)
@@ -114,7 +146,9 @@ func (s *Server) SetBehavior(b Behavior) {
 func (s *Server) Stats() Stats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.stats
+	st := s.stats
+	st.TokensHeld, st.Preemptions = s.memory.held, s.memory.preemptions
+	return st
 }
 
 func (s *Server) ready() bool { return !time.Now().Before(s.readyAt) }
@@ -169,6 +203,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	b := s.behavior
 	s.mu.Unlock()
 	if b.FailStatus != 0 {
+		s.count(func(st *Stats) { st.Refused++ })
 		openai.WriteError(w, b.FailStatus, "internal_error", "fake server told to fail")
 		return
 	}
@@ -190,6 +225,8 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			st.Canceled++
 		case dropped:
 			st.Dropped++
+		case errored:
+			st.Errored++
 		}
 	})
 	if outcome == dropped {
@@ -204,6 +241,7 @@ const (
 	completed outcome = iota
 	canceled
 	dropped
+	errored
 )
 
 // generate produces the reply and reports how it ended.
@@ -222,17 +260,30 @@ func (s *Server) generate(ctx context.Context, w http.ResponseWriter, req openai
 			return true
 		}
 	}
-
+	// read is how long the server takes to compute that many prompt
+	// tokens.
+	read := func(tokens int) time.Duration {
+		if b.PromptTokensPerSecond <= 0 {
+			return 0
+		}
+		return time.Duration(float64(tokens) / b.PromptTokensPerSecond * float64(time.Second))
+	}
 	var perToken time.Duration
 	if b.TokensPerSecond > 0 {
 		perToken = time.Duration(float64(time.Second) / b.TokensPerSecond)
 	}
-	if b.PromptTokensPerSecond > 0 {
-		reading := time.Duration(float64(usage.PromptTokens) / b.PromptTokensPerSecond * float64(time.Second))
-		if !pause(reading) {
-			return canceled
-		}
+
+	// The request's tokens are held in memory from here until it ends.
+	job := s.join()
+	defer s.leave(job)
+
+	// Only the part of the prompt that is not already cached takes time.
+	cached := s.cachedPrefix(req.Messages, usage.PromptTokens)
+	usage.PromptTokensDetails = &openai.PromptTokensDetails{CachedTokens: cached}
+	if _, ok := s.hold(job, usage.PromptTokens, pause); !ok || !pause(read(usage.PromptTokens-cached)) {
+		return canceled
 	}
+	s.remember(req.Messages)
 
 	id := fmt.Sprintf("chatcmpl-fake-%d", time.Now().UnixNano())
 	chunk := func(delta *openai.Message, finishReason *string) openai.Chunk {
@@ -241,46 +292,65 @@ func (s *Server) generate(ctx context.Context, w http.ResponseWriter, req openai
 			Choices: []openai.Choice{{Delta: delta, FinishReason: finishReason}},
 		}
 	}
-
-	if !req.Stream {
-		text := ""
-		for i := range n {
-			if !pause(perToken) {
-				return canceled
-			}
-			text += word(i)
-		}
-		usage.CompletionTokens, usage.TotalTokens = n, usage.PromptTokens+n
-		writeJSON(w, openai.Chunk{
-			ID: id, Object: "chat.completion", Created: time.Now().Unix(), Model: s.model,
-			Choices: []openai.Choice{{Message: &openai.Message{Role: "assistant", Content: text}, FinishReason: &finish}},
-			Usage:   usage,
-		})
-		return completed
-	}
-
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
 	rc := http.NewResponseController(w)
 	send := func(v any) {
 		data, _ := json.Marshal(v)
 		_ = openai.WriteEvent(w, data)
 		_ = rc.Flush()
 	}
+	if req.Stream {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		send(chunk(&openai.Message{Role: "assistant"}, nil))
+	}
 
-	send(chunk(&openai.Message{Role: "assistant"}, nil))
+	var text strings.Builder // the reply so far, for an unstreamed request
 	for i := range n {
-		if b.DropAfterTokens > 0 && i == b.DropAfterTokens {
+		switch {
+		case b.DropAfterTokens > 0 && i == b.DropAfterTokens:
 			return dropped
+		case b.StallAfterTokens > 0 && i == b.StallAfterTokens:
+			<-ctx.Done()
+			return canceled
+		case b.ErrorAfterTokens > 0 && i == b.ErrorAfterTokens:
+			// The shape and the closing [DONE] are vLLM's own
+			// (chat_completion/serving.py, checked 28 Dec 2026).
+			failure := openai.ErrorBody{Error: openai.Error{
+				Message: "fake server told to fail mid-reply", Type: "InternalServerError", Code: http.StatusInternalServerError,
+			}}
+			if !req.Stream {
+				openai.WriteError(w, http.StatusInternalServerError, failure.Error.Type, failure.Error.Message)
+				return errored
+			}
+			send(failure)
+			_ = openai.WriteEvent(w, []byte(openai.Done))
+			_ = rc.Flush()
+			return errored
 		}
-		if !pause(perToken) {
+		// A request that was paused for lack of memory computes
+		// everything it had again before it goes on.
+		recompute, ok := s.hold(job, 1, pause)
+		if !ok || !pause(read(recompute)) || !pause(perToken) {
 			return canceled
 		}
-		send(chunk(&openai.Message{Content: word(i)}, nil))
+		if req.Stream {
+			send(chunk(&openai.Message{Content: word(i)}, nil))
+		} else {
+			text.WriteString(word(i))
+		}
+	}
+
+	usage.CompletionTokens, usage.TotalTokens = n, usage.PromptTokens+n
+	if !req.Stream {
+		writeJSON(w, openai.Chunk{
+			ID: id, Object: "chat.completion", Created: time.Now().Unix(), Model: s.model,
+			Choices: []openai.Choice{{Message: &openai.Message{Role: "assistant", Content: text.String()}, FinishReason: &finish}},
+			Usage:   usage,
+		})
+		return completed
 	}
 	send(chunk(&openai.Message{}, &finish))
 	if req.StreamOptions != nil && req.StreamOptions.IncludeUsage {
-		usage.CompletionTokens, usage.TotalTokens = n, usage.PromptTokens+n
 		last := chunk(nil, nil)
 		last.Choices, last.Usage = []openai.Choice{}, usage
 		send(last)
@@ -304,11 +374,11 @@ func word(i int) string {
 
 // Reply is the full text of a reply of n tokens.
 func Reply(n int) string {
-	text := ""
+	var text strings.Builder
 	for i := range n {
-		text += word(i)
+		text.WriteString(word(i))
 	}
-	return text
+	return text.String()
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
