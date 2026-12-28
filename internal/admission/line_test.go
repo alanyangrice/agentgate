@@ -361,12 +361,18 @@ type answer struct {
 // It returns once the line counts it as waiting.
 func queue(t *testing.T, line *admission.Line, id admission.RequestID, waiting int) <-chan answer {
 	t.Helper()
+	return queueSized(t, line, id, 10, waiting)
+}
+
+// queueSized is queue for a request with a prompt of the given size.
+func queueSized(t *testing.T, line *admission.Line, id admission.RequestID, tokens, waiting int) <-chan answer {
+	t.Helper()
 	out := make(chan answer, 1)
 	start := time.Now()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		l, err := line.Admit(ctx, admission.Request{ID: id, Attempt: 1, PromptTokens: 10})
+		l, err := line.Admit(ctx, admission.Request{ID: id, Attempt: 1, PromptTokens: tokens})
 		if err == nil {
 			l.Release(admission.Result{Outcome: admission.Completed})
 		}
@@ -544,4 +550,88 @@ func TestWithNoWaitSetARequestInLineOutlastsAnEmptyList(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the request was not served after the server came back")
 	}
+}
+
+// Two servers of different sizes. Only the large one can hold a prompt of
+// 5,000 tokens; either can hold a small one.
+var (
+	largeServer = core.Server{ID: "large", URL: "http://large", Slots: 1, CacheTokens: 10_000}
+	smallServer = core.Server{ID: "small", URL: "http://small", Slots: 1, CacheTokens: 1_000}
+)
+
+// stranding returns a line where one large request runs on the large
+// server and another waits for it, and the answer the waiting one gets.
+func stranding(t *testing.T, reg *listing, wait time.Duration) (*admission.Line, admission.Lease, <-chan answer) {
+	t.Helper()
+	reg.set(largeServer, smallServer)
+	line := admission.NewMemory(reg, admission.Policy{ReplyReserveTokens: 100, Headroom: 0.1, WaitForServer: wait})
+	t.Cleanup(func() { _ = line.Close() })
+	running, err := line.Admit(context.Background(), admission.Request{ID: "running", Attempt: 1, PromptTokens: 5_000})
+	if err != nil || running.Server().ID != largeServer.ID {
+		t.Fatalf("the first large request: lease %v, error %v; want it on the large server", running, err)
+	}
+	return line, running, queueSized(t, line, "large", 5_000, 1)
+}
+
+// served fails the test unless the request is given a server within d.
+func served(t *testing.T, what string, got <-chan answer, d time.Duration) {
+	t.Helper()
+	select {
+	case a := <-got:
+		if a.err != nil {
+			t.Fatalf("%s: refused with %v, want it served", what, a.err)
+		}
+	case <-time.After(d):
+		t.Fatalf("%s: still waiting after %v, want it served", what, d)
+	}
+}
+
+// The request at the head waits for the large server. When that server
+// leaves the list, nothing that could happen on the small one would make
+// room for it, so it must not keep the small server idle while others wait.
+func TestARequestWhoseOnlyServerLeftHoldsNobodyBack(t *testing.T) {
+	reg := &listing{}
+	line, running, large := stranding(t, reg, 0)
+	reg.set(smallServer)
+
+	small := queueSized(t, line, "small", 50, 1)
+	served(t, "a small request behind the stranded one", small, time.Second)
+	// No wait for a server is set, so the stranded request stays in
+	// line, as a request does when the whole list is empty.
+	unanswered(t, "the stranded request", large, 600*time.Millisecond)
+
+	// Its server comes back, and it is served there once there is room.
+	reg.set(largeServer, smallServer)
+	running.Release(admission.Result{Outcome: admission.Completed})
+	served(t, "the large request, once its server is back and free", large, 2*time.Second)
+}
+
+// The limit on waiting for a server is for every request with no server
+// to wait for, not only when the list is empty.
+func TestARequestWhoseOnlyServerLeftIsRefusedAfterTheWait(t *testing.T) {
+	reg := &listing{}
+	_, running, large := stranding(t, reg, 400*time.Millisecond)
+	// With its server listed it may wait as long as it likes.
+	unanswered(t, "while the large server is listed", large, 600*time.Millisecond)
+
+	reg.set(smallServer)
+	gone := time.Now()
+	refused(t, "after the large server left", large, gone, 400*time.Millisecond)
+	running.Release(admission.Result{Outcome: admission.ServerFailed})
+}
+
+func TestTheWaitStartsAgainWhenTheOnlyServerLargeEnoughComesBack(t *testing.T) {
+	reg := &listing{}
+	_, running, large := stranding(t, reg, 400*time.Millisecond)
+
+	reg.set(smallServer)
+	unanswered(t, "while its server is away the first time", large, 250*time.Millisecond)
+	reg.set(largeServer, smallServer)
+	unanswered(t, "while its server is back and busy", large, 300*time.Millisecond)
+
+	reg.set(smallServer)
+	gone := time.Now()
+	// 250 ms were spent the first time. They do not count now.
+	refused(t, "after the large server left again", large, gone, 400*time.Millisecond)
+	running.Release(admission.Result{Outcome: admission.ServerFailed})
 }
