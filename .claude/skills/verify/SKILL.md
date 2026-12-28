@@ -21,6 +21,10 @@ make redis && make test-redis
 
 `make verify` builds both programs, starts a gateway and two fake model servers on ports 18080, 19001 and 19002, and checks from outside with `curl`: a streamed reply, a refused key, a client that disconnects, a model server killed with `kill -9` mid-reply, and the metrics page. It prints one `ok` line per check and stops everything.
 
+`make load` does the same on ports 28080, 29001 and 29002 and runs the k6 script `test/load/chat.js`: 20 agents and one person for 20 seconds. It passes when no request fails, every reply is whole, nothing is held afterwards and no fake server ran out of memory.
+
+`go test ./test/failure -v` runs the real programs as separate processes and breaks them: a model server killed, the gateway killed, clients leaving at random moments, a wrong memory size. Add a scenario there when a change is about what happens after something dies.
+
 ## 2. Check the thing you changed, by hand
 
 `make run` leaves the programs running. Then use the same views an operator has:
@@ -31,7 +35,7 @@ make redis && make test-redis
 | Slots and tokens held, requests waiting | `curl -s localhost:8080/debug/admission -H "Authorization: Bearer dev-laptop-key"` |
 | Counters and timings | `curl -s localhost:8080/metrics \| grep ^gateway_` |
 | What a fake server saw | `curl -s localhost:9001/fake/stats` |
-| Make a fake server slow, failing or dying | `curl -X PUT localhost:9001/fake/behavior -d '{"reply_tokens":100000,"tokens_per_second":50,"drop_after_tokens":0,"fail_status":0}'` |
+| Make a fake server slow, failing, dying, failing like vLLM or silent | `curl -X PUT localhost:9001/fake/behavior -d '{"reply_tokens":100000,"tokens_per_second":50,"drop_after_tokens":0,"fail_status":0,"error_after_tokens":0,"stall_after_tokens":0}'` |
 
 After any failure you cause, `/debug/admission` must go back to zero slots in use, zero tokens reserved and nobody waiting. A slot that stays held is the bug this project exists to prevent.
 
