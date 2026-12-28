@@ -153,7 +153,6 @@ type Line struct {
 	turn     uint64
 	caches   map[core.ServerID]*cache // by server ID: what that server is believed to have cached
 	seen     map[uint64]sighting      // by conversation: its latest request
-	empty    time.Time                // when the list of servers was first seen empty; zero while a server is listed
 	// hold is a running average of how many seconds a request holds its
 	// slot, from grant to release. 0 until the first reply has finished.
 	hold float64
@@ -196,6 +195,9 @@ type waiter struct {
 	// the line tells it, later, that none can or that none came.
 	unjudged bool
 	refuse   chan error // buffered, like grant
+	// stranded is since when no listed server could hold it, however
+	// long it waited. Zero while one could.
+	stranded time.Time
 	// joined is when this try joined the line. A retry keeps its
 	// request's Enqueued, and gets the full wait for a server again.
 	joined time.Time
@@ -316,45 +318,37 @@ func (m *Line) fits(servers []core.Server, need int) bool {
 	return slices.ContainsFunc(servers, func(s core.Server) bool { return s.Slots > 0 && m.budget(s) >= need })
 }
 
-// judge settles the requests that cannot be placed for want of a server.
-// The caller holds m.mu.
+// judge settles the requests that no listed server can hold, however long
+// they wait. The caller holds m.mu.
 //
 // A request that arrived while no server was listed has not been checked
 // against any. Once a server is listed it is checked as it would have been
-// on arrival, and one that no server can ever hold is refused.
+// on arrival, and one that no server can hold is refused as too large.
 //
-// While no server is listed, and a wait for one is allowed, every request
-// in line is refused once it has gone WaitForServer without a server:
-// counted from when it joined, or from when the list became empty if it
-// was in line already. That covers the first server of the day dying just
-// after it registered. Without one limit for every request, those that had
-// seen it would wait for ever.
+// Any other request is stranded while no listed server can hold it: the
+// list is empty, or the only server large enough has left it. The server
+// may come back, so the request is not refused at once. If a wait for a
+// server is allowed, it is refused once it has been stranded for
+// WaitForServer. That covers the first server of the day dying just after
+// it registered. The limit is one rule for every request in line, because
+// a rule for some of them leaves the others waiting for ever. Meanwhile a
+// stranded request holds nobody back (see next).
 func (m *Line) judge(servers []core.Server, now time.Time) {
-	switch {
-	case len(servers) > 0:
-		m.empty = time.Time{}
-	case m.empty.IsZero():
-		m.empty = now
-	}
 	m.waiters = slices.DeleteFunc(m.waiters, func(w *waiter) bool {
 		switch {
-		case len(servers) == 0:
-			since := w.joined
-			if m.empty.After(since) {
-				since = m.empty
-			}
-			if m.policy.WaitForServer <= 0 || now.Sub(since) < m.policy.WaitForServer {
-				return false
-			}
-			w.refuse <- ErrNoServers
-		case !w.unjudged:
-			return false
 		case m.fits(servers, w.need):
-			w.unjudged = false
+			w.unjudged, w.stranded = false, time.Time{}
 			return false
-		default:
+		case w.unjudged && len(servers) > 0:
 			w.refuse <- ErrTooLarge
+			return true
+		case w.stranded.IsZero():
+			w.stranded = now
 		}
+		if m.policy.WaitForServer <= 0 || now.Sub(w.stranded) < m.policy.WaitForServer {
+			return false
+		}
+		w.refuse <- ErrNoServers
 		return true
 	})
 }
