@@ -2,6 +2,7 @@ package fakeserver
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -232,63 +233,107 @@ func TestRepeatedStartOfAPromptIsCachedAndQuickToRead(t *testing.T) {
 	}
 }
 
-// Two requests that together need more memory than the server has. The
-// one that arrived second is paused and computed again, and both replies
-// still arrive whole.
-func TestRequestsBeyondMemoryArePausedAndStillFinishWhole(t *testing.T) {
-	// Each request holds about 5 prompt tokens and 40 reply tokens. The
-	// limit fits one of them and not two.
-	fake := New(Config{CacheTokens: 60, Behavior: Behavior{ReplyTokens: 40, TokensPerSecond: 400}})
-	ts := httptest.NewServer(fake.Handler())
-	defer ts.Close()
-
-	replies := make(chan string, 2)
-	for range 2 {
-		go func() {
-			var reply openai.Chunk
-			resp, err := http.Post(ts.URL+"/v1/chat/completions", "application/json",
-				strings.NewReader(`{"model":"fake-model","messages":[{"role":"user","content":"hi"}]}`))
-			if err != nil {
-				replies <- err.Error()
-				return
-			}
-			defer resp.Body.Close()
-			if err := json.NewDecoder(resp.Body).Decode(&reply); err != nil || len(reply.Choices) != 1 {
-				replies <- "no reply"
-				return
-			}
-			replies <- reply.Choices[0].Message.Content
-		}()
-	}
-	for range 2 {
-		if got := <-replies; got != Reply(40) {
-			t.Errorf("reply is %q, want all 40 tokens", got)
+// ask sends an unstreamed chat request with a prompt of about promptTokens
+// tokens and a reply capped at replyTokens. The channel delivers the reply
+// text, or the reason there was none.
+func ask(url string, promptTokens, replyTokens int) <-chan string {
+	// The messages are counted at four bytes a token, and the JSON around
+	// the content is 33 bytes.
+	content := strings.Repeat("x", max(0, promptTokens*4-33))
+	body := fmt.Sprintf(`{"model":"fake-model","max_tokens":%d,"messages":[{"role":"user","content":%q}]}`, replyTokens, content)
+	reply := make(chan string, 1)
+	go func() {
+		resp, err := http.Post(url+"/v1/chat/completions", "application/json", strings.NewReader(body))
+		if err != nil {
+			reply <- err.Error()
+			return
 		}
-	}
-	if s := fake.Stats(); s.Preemptions == 0 || s.Completed != 2 || s.TokensHeld != 0 {
-		t.Errorf("stats %+v, want at least one preemption, both replies completed and no tokens held", s)
+		defer resp.Body.Close()
+		var whole openai.Chunk
+		if err := json.NewDecoder(resp.Body).Decode(&whole); err != nil || len(whole.Choices) != 1 {
+			reply <- "no reply: " + resp.Status
+			return
+		}
+		reply <- whole.Choices[0].Message.Content
+	}()
+	return reply
+}
+
+// wantWhole checks that each request got its whole reply.
+func wantWhole(t *testing.T, replyTokens int, replies ...<-chan string) {
+	t.Helper()
+	for i, reply := range replies {
+		if got := <-reply; got != Reply(replyTokens) {
+			t.Errorf("request %d: reply is %q, want all %d tokens", i+1, got, replyTokens)
+		}
 	}
 }
 
-func TestRequestsWithinMemoryAreNeverPaused(t *testing.T) {
-	fake := New(Config{CacheTokens: 100, Behavior: Behavior{ReplyTokens: 40}})
+// Two requests fit when they start, and their replies then grow past the
+// server's memory. The one that started second is preempted and computed
+// again, and both replies still arrive whole.
+func TestRepliesThatOutgrowMemoryPreemptTheNewestRequest(t *testing.T) {
+	// Each request holds 10 prompt tokens and up to 60 reply tokens.
+	fake := New(Config{CacheTokens: 100, Behavior: Behavior{TokensPerSecond: 400}})
 	ts := httptest.NewServer(fake.Handler())
 	defer ts.Close()
-	done := make(chan struct{})
-	for range 2 {
-		go func() {
-			defer func() { done <- struct{}{} }()
-			resp, err := http.Post(ts.URL+"/v1/chat/completions", "application/json",
-				strings.NewReader(`{"model":"fake-model","messages":[{"role":"user","content":"hi"}]}`))
-			if err == nil {
-				resp.Body.Close()
-			}
-		}()
+
+	first := ask(ts.URL, 10, 60)
+	waitFor(t, "the first request is running", func() bool { return fake.Stats().TokensHeld >= 10 })
+	second := ask(ts.URL, 10, 60)
+	waitFor(t, "the replies outgrow memory", func() bool { return fake.Stats().Preemptions == 1 })
+
+	// A third request would fit beside the first one, but the preempted
+	// request is ahead of it in the line.
+	third := ask(ts.URL, 10, 1)
+	wantWhole(t, 60, first, second)
+	wantWhole(t, 1, third)
+	if s := fake.Stats(); s.Preemptions != 1 || s.Waited != 1 || s.Completed != 3 || s.TokensHeld != 0 {
+		t.Errorf("stats %+v, want 1 preemption, 1 request that waited behind it, 3 completed replies and no tokens held", s)
 	}
-	<-done
-	<-done
-	if s := fake.Stats(); s.Preemptions != 0 || s.Completed != 2 {
-		t.Errorf("stats %+v, want two completed replies and no preemption", s)
+}
+
+// A request whose prompt does not fit beside the running one waits inside
+// the server. That is not a preemption, because it had not started. A
+// smaller request behind it waits too, though it would fit.
+func TestRequestThatDoesNotFitWaitsAndHoldsUpTheOnesBehindIt(t *testing.T) {
+	fake := New(Config{CacheTokens: 150, Behavior: Behavior{TokensPerSecond: 20}})
+	ts := httptest.NewServer(fake.Handler())
+	defer ts.Close()
+
+	running := ask(ts.URL, 90, 4)
+	waitFor(t, "the first request is running", func() bool { return fake.Stats().TokensHeld >= 90 })
+	large := ask(ts.URL, 90, 4) // 90 + 90 is more than 150
+	waitFor(t, "the large request waits", func() bool { return fake.Stats().Waited == 1 })
+	small := ask(ts.URL, 10, 4) // 90 + 10 would fit
+	waitFor(t, "the small request waits behind it", func() bool { return fake.Stats().Waited == 2 })
+	if s := fake.Stats(); s.TokensHeld > 94 {
+		t.Errorf("stats %+v, want only the first request's tokens held while the others wait", s)
+	}
+
+	wantWhole(t, 4, running, large, small)
+	if s := fake.Stats(); s.Preemptions != 0 || s.Completed != 3 || s.TokensHeld != 0 {
+		t.Errorf("stats %+v, want no preemption, 3 completed replies and no tokens held", s)
+	}
+}
+
+func TestRequestAloneOnTheServerRunsHoweverLargeItIs(t *testing.T) {
+	fake := New(Config{CacheTokens: 50})
+	ts := httptest.NewServer(fake.Handler())
+	defer ts.Close()
+	wantWhole(t, 20, ask(ts.URL, 90, 20))
+	if s := fake.Stats(); s.Preemptions != 0 || s.Waited != 0 || s.Completed != 1 {
+		t.Errorf("stats %+v, want one completed reply that never waited and was never preempted", s)
+	}
+}
+
+func TestRequestsWithinMemoryNeverWait(t *testing.T) {
+	fake := New(Config{CacheTokens: 100})
+	ts := httptest.NewServer(fake.Handler())
+	defer ts.Close()
+	wantWhole(t, 30, ask(ts.URL, 10, 30), ask(ts.URL, 10, 30))
+	if s := fake.Stats(); s.Preemptions != 0 || s.Waited != 0 || s.Completed != 2 {
+		t.Errorf("stats %+v, want two completed replies, none preempted or kept waiting", s)
 	}
 }
 
