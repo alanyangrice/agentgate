@@ -1,0 +1,141 @@
+// Package config reads the gateway's config file and checks it once, at
+// startup, so the rest of the program can trust what it is given.
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+
+	"go.yaml.in/yaml/v3"
+
+	"github.com/alanyangrice/agentgate/internal/admission"
+	"github.com/alanyangrice/agentgate/internal/core"
+)
+
+// Config is the checked content of the config file.
+type Config struct {
+	// Listen is the address the gateway serves on, such as ":8080".
+	Listen string
+	// Keys maps each gateway key to the source that owns it.
+	Keys map[string]core.Source
+	// Servers is the fixed list of model servers.
+	Servers []core.Server
+	// Models is the list of model names the gateway reports.
+	Models []string
+	// Admission holds the numbers of the admission rule.
+	Admission admission.Policy
+	// MaxBodyBytes caps the size of a request body.
+	MaxBodyBytes int64
+}
+
+type file struct {
+	Listen  string `yaml:"listen"`
+	Sources []struct {
+		Name     string `yaml:"name"`
+		Priority string `yaml:"priority"`
+		Key      string `yaml:"key"`
+		KeyEnv   string `yaml:"key_env"`
+	} `yaml:"sources"`
+	Servers []struct {
+		ID          string `yaml:"id"`
+		URL         string `yaml:"url"`
+		Slots       int    `yaml:"slots"`
+		CacheTokens int    `yaml:"cache_tokens"`
+	} `yaml:"servers"`
+	Models    []string `yaml:"models"`
+	Admission struct {
+		ReplyReserveTokens int     `yaml:"reply_reserve_tokens"`
+		Headroom           float64 `yaml:"headroom"`
+	} `yaml:"admission"`
+	MaxBodyBytes int64 `yaml:"max_body_bytes"`
+}
+
+// Load reads and checks the config file at path.
+func Load(path string) (Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg, err := Parse(raw, os.Getenv)
+	if err != nil {
+		return Config{}, fmt.Errorf("%s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// Parse checks config text. getenv supplies keys named by key_env.
+func Parse(raw []byte, getenv func(string) string) (Config, error) {
+	var f file
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true) // a misspelled setting is an error, not a silent default
+	if err := dec.Decode(&f); err != nil {
+		return Config{}, err
+	}
+	cfg := Config{
+		Listen:       f.Listen,
+		Keys:         make(map[string]core.Source),
+		Models:       f.Models,
+		MaxBodyBytes: f.MaxBodyBytes,
+		Admission: admission.Policy{
+			ReplyReserveTokens: f.Admission.ReplyReserveTokens,
+			Headroom:           f.Admission.Headroom,
+		},
+	}
+	if cfg.Listen == "" {
+		cfg.Listen = ":8080"
+	}
+	if cfg.MaxBodyBytes <= 0 {
+		cfg.MaxBodyBytes = 32 << 20
+	}
+	if cfg.Admission.ReplyReserveTokens < 0 || cfg.Admission.Headroom < 0 || cfg.Admission.Headroom >= 1 {
+		return Config{}, errors.New("admission: reply_reserve_tokens must be 0 or more and headroom from 0 up to 1")
+	}
+
+	if len(f.Sources) == 0 {
+		return Config{}, errors.New("sources: at least one source with a key is needed")
+	}
+	names := make(map[string]bool)
+	for _, s := range f.Sources {
+		if s.Name == "" || names[s.Name] {
+			return Config{}, fmt.Errorf("sources: name %q is empty or used twice", s.Name)
+		}
+		names[s.Name] = true
+		prio, err := core.ParsePriority(s.Priority)
+		if err != nil {
+			return Config{}, fmt.Errorf("source %q: %w", s.Name, err)
+		}
+		key := s.Key
+		if s.KeyEnv != "" {
+			key = getenv(s.KeyEnv)
+		}
+		if key == "" {
+			return Config{}, fmt.Errorf("source %q: no key (set key, or key_env naming a non-empty variable)", s.Name)
+		}
+		if _, dup := cfg.Keys[key]; dup {
+			return Config{}, fmt.Errorf("source %q: its key is already used by another source", s.Name)
+		}
+		cfg.Keys[key] = core.Source{Name: s.Name, Priority: prio}
+	}
+
+	if len(f.Servers) == 0 {
+		return Config{}, errors.New("servers: at least one model server is needed")
+	}
+	ids := make(map[string]bool)
+	for _, s := range f.Servers {
+		if s.ID == "" || ids[s.ID] {
+			return Config{}, fmt.Errorf("servers: id %q is empty or used twice", s.ID)
+		}
+		ids[s.ID] = true
+		if u, err := url.Parse(s.URL); err != nil || u.Scheme == "" || u.Host == "" {
+			return Config{}, fmt.Errorf("server %q: url %q is not a full address such as http://host:port", s.ID, s.URL)
+		}
+		if s.Slots <= 0 || s.CacheTokens <= 0 {
+			return Config{}, fmt.Errorf("server %q: slots and cache_tokens must be above 0", s.ID)
+		}
+		cfg.Servers = append(cfg.Servers, core.Server{ID: s.ID, URL: s.URL, Slots: s.Slots, CacheTokens: s.CacheTokens})
+	}
+	return cfg, nil
+}
