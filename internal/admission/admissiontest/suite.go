@@ -445,6 +445,18 @@ func Run(t *testing.T, newAdmitter Factory) {
 		}
 	})
 
+	t.Run("a retry is not sent back to the server that failed it, though that server holds the conversation", func(t *testing.T) {
+		p := policy
+		p.PromptTokensPerSecond = 1 // reading the conversation again takes minutes
+		p.MoveMargin = 1000
+		a := build(t, pair, p)
+		done(read(t, a, turn("x", 1), "a"))
+		done(read(t, a, turn("y", 1), "b"))
+		retry := turn("x", 2)
+		retry.Attempt, retry.Avoid = 2, []string{"a"}
+		on(t, admit(t, a, retry), "b", "a has just failed this request")
+	})
+
 	t.Run("a conversation a server no longer has room to hold is not waited for there", func(t *testing.T) {
 		p := policy
 		p.PromptTokensPerSecond = 1
