@@ -292,6 +292,62 @@ func TestServerThatFailsEveryRequestIsSetAsideAndComesBackWhenItIsWell(t *testin
 	c.wantMetric(t, fmt.Sprintf(`gateway_requests_total{outcome="completed",source="laptop"} %d`, asked))
 }
 
+// A reply can take minutes. A server that is being tried again must not
+// wait that long with one slot: as soon as it begins a reply it is shown as
+// serving again, while that reply is still being written.
+func TestServerOnTrialIsBackInServiceWhenItBeginsAReply(t *testing.T) {
+	c := startCluster(t, setup{
+		servers: 2, tries: 3, behavior: fakeserver.Behavior{ReplyTokens: 5},
+		setAside: registry.Limits{SetAsideAfter: 3, SetAsideFor: 200 * time.Millisecond},
+	})
+	sick := c.fakes[0]
+	sick.SetBehavior(fakeserver.Behavior{FailStatus: http.StatusInternalServerError})
+	for i := 0; sick.Stats().Refused < 3; i++ {
+		if i == 200 {
+			t.Fatalf("after 200 requests the sick server has been tried only %d times", sick.Stats().Refused)
+		}
+		resp := c.chat(t, context.Background(), laptopKey, question(i))
+		readStream(t, resp.Body)
+		resp.Body.Close()
+	}
+	if s := c.servers(t)["fake-1"]; s.State != registry.SetAside {
+		t.Fatalf("after three failures in a row the server is shown as %q, want set_aside", s.State)
+	}
+
+	// The server is mended, and slow: a reply takes four seconds.
+	sick.SetBehavior(fakeserver.Behavior{ReplyTokens: 80, TokensPerSecond: 20})
+	ctx, hangUp := context.WithCancel(context.Background())
+	defer hangUp()
+	sent := time.Now()
+	for i := 1000; sick.Stats().InFlight == 0; i++ {
+		if time.Since(sent) > 5*time.Second {
+			t.Fatal("the mended server was not given a request again within 5 seconds")
+		}
+		go func() {
+			if resp, err := c.do(ctx, laptopKey, question(i)); err == nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+			}
+		}()
+		time.Sleep(50 * time.Millisecond)
+	}
+	// Well inside the four seconds the first reply takes.
+	began := time.Now()
+	for {
+		s := c.servers(t)["fake-1"]
+		if s.State == registry.Serving && s.Running >= 1 {
+			break
+		}
+		if time.Since(began) > 1500*time.Millisecond {
+			t.Fatalf("1.5 seconds into a reply of four seconds the server on trial is shown as %q with %d running, want serving", s.State, s.Running)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if n := sick.Stats().Completed; n != 0 {
+		t.Errorf("the server had completed %d replies by then, so this did not show it back in service during one", n)
+	}
+}
+
 // A client that hangs up says nothing about the server. Clients leaving in
 // the middle of their replies must not get a healthy server set aside.
 func TestClientsLeavingDoNotGetAServerSetAside(t *testing.T) {

@@ -279,7 +279,9 @@ func TestServerFromTheConfigFileIsSetAsideToo(t *testing.T) {
 	}
 }
 
-// set_aside_after 0 switches the breaker off.
+// A list made with no limit never sets a server aside. That is for programs
+// and tests that want no breaker. The gateway's config file cannot ask for
+// it: there, set_aside_after 0 means the default.
 func TestServersAreNeverSetAsideWhenTheLimitIsZero(t *testing.T) {
 	live := list(t, registry.Limits{DropAfter: time.Minute}, 1)
 	fail(live, "s1", 50)
