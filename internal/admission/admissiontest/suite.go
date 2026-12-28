@@ -100,6 +100,20 @@ func Run(t *testing.T, newAdmitter Factory) {
 		want(t, a, 0, usage{"a", 0, 0})
 	})
 
+	t.Run("a reply may grow past the server's limit, and new requests then wait", func(t *testing.T) {
+		a := build(t, one, policy) // 900 tokens may be reserved
+		l := admit(t, a, req("r1", 50))
+		l.Grow(2000)
+		want(t, a, 0, usage{"a", 1, 2050})
+		pending := admitAsync(a, req("r2", 10))
+		waitFor(t, a, func(s admission.Snapshot) bool { return s.Waiting == 1 })
+		l.Release(admission.Result{})
+		if got := <-pending; got.err != nil {
+			t.Fatalf("waiting request: %v", got.err)
+		}
+		want(t, a, 0, usage{"a", 1, 110})
+	})
+
 	t.Run("releasing twice frees the slot once", func(t *testing.T) {
 		a := build(t, one, policy)
 		l1 := admit(t, a, req("r1", 10))
