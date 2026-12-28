@@ -235,7 +235,7 @@ A is taken because it is the only one that works alone, and because the failure 
 | **B. Keep one on always** | A person's first token took 1.4 s on average against 16.1 s | 44% more over the ten loads, and $15 for the same four hours of questions |
 | **C. Keep one on in working hours** | Most of B's benefit when it matters | A schedule to configure. Not built or measured |
 
-**Still open.** Which of these Alan wants day to day. A three-minute wait also runs into question 2: OpenCode gives up on a request that has not answered in five minutes, and today a request that arrives with no server listed is refused at once rather than left to wait. Letting it wait changes a promise the waiting line makes, so that goes in its own pull request.
+**Still open.** Which of these Alan wants day to day. A three-minute wait also runs into question 2: OpenCode gives up on a request that has not answered in five minutes, so `admission.wait_for_server_seconds` (design note 18) has to stay under that. It is off by default: a request that arrives with no server listed is then refused at once, as before.
 
 ## 14. What is the spending cap, and what happens at it?
 
