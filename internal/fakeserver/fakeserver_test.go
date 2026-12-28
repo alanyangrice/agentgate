@@ -172,6 +172,38 @@ func TestStalledReplySendsNothingMoreUntilTheCallerLeaves(t *testing.T) {
 	})
 }
 
+// A gateway gives a slot to the next request the moment it reads the end
+// of a reply. The server must have counted that reply out by then, or its
+// own count would show one request too many for an instant.
+func TestReplyIsCountedOutBeforeItsClosingEventIsSent(t *testing.T) {
+	fake := New(Config{Behavior: Behavior{ReplyTokens: 3}})
+	ts := httptest.NewServer(fake.Handler())
+	defer ts.Close()
+
+	for i := range 200 {
+		resp := post(t, ts.URL+"/v1/chat/completions", streamBody)
+		r := openai.NewEventReader(resp.Body)
+		for {
+			data, err := r.Next()
+			if err != nil {
+				t.Fatalf("reply %d ended without [DONE]: %v", i, err)
+			}
+			if string(data) == openai.Done {
+				break
+			}
+		}
+		// Asked before the connection has ended.
+		s := fake.Stats()
+		resp.Body.Close()
+		if s.InFlight != 0 || s.Completed != i+1 {
+			t.Fatalf("at the [DONE] of reply %d the server counts %d in flight and %d completed, want 0 and %d", i+1, s.InFlight, s.Completed, i+1)
+		}
+	}
+	if s := fake.Stats(); s.PeakInFlight != 1 {
+		t.Fatalf("replies asked for one after another peaked at %d in flight, want 1", s.PeakInFlight)
+	}
+}
+
 func TestStatsKeepTheMostRepliesGeneratedAtOnce(t *testing.T) {
 	fake := New(Config{Behavior: Behavior{StallAfterTokens: 1}})
 	ts := httptest.NewServer(fake.Handler())

@@ -318,10 +318,8 @@ func TestModelServerIsNeverSentMoreRequestsAtOnceThanItHasSlots(t *testing.T) {
 	wg.Wait()
 
 	c.wantIdle(t)
-	// The fake counts a reply as ended only after its handler returns.
-	eventually(t, "the server has finished every reply", func() bool { return c.fakes[0].Stats().Completed == clients })
-	if s := c.fakes[0].Stats(); s.PeakInFlight != slots {
-		t.Fatalf("the model server worked on at most %d requests at once, want exactly its %d slots: fewer wastes a slot, more breaks the promise (%+v)", s.PeakInFlight, slots, s)
+	if s := c.fakes[0].Stats(); s.Completed != clients || s.PeakInFlight != slots {
+		t.Fatalf("the model server completed %d replies and worked on at most %d at once, want %d and exactly its %d slots: fewer wastes a slot, more breaks the promise (%+v)", s.Completed, s.PeakInFlight, clients, slots, s)
 	}
 }
 
