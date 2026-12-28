@@ -19,7 +19,7 @@ If the change touches Redis, also run:
 make redis && make test-redis
 ```
 
-`make verify` builds both programs, starts a gateway and two fake model servers on ports 18080, 19001 and 19002, and checks from outside with `curl`: a streamed reply, a refused key, a client that disconnects, a model server killed with `kill -9` mid-reply, and the metrics page. It prints one `ok` line per check and stops everything.
+`make verify` builds both programs, starts a gateway and two fake model servers on ports 18080, 19001 and 19002, and checks from outside with `curl`: a streamed reply, a refused key, a client that disconnects, a model server killed with `kill -9` mid-reply, new requests retried on the server that is left, and the metrics page. It prints one `ok` line per check and stops everything.
 
 ## 2. Check the thing you changed, by hand
 
