@@ -121,6 +121,7 @@ func TestParseRejects(t *testing.T) {
 		{"a server with no id", "id: s1", `id: ""`, swarmKey, "empty or used twice"},
 		{"a negative reading speed", "models:", "routing: {prompt_tokens_per_second: -1}\nmodels:", swarmKey, "prompt_tokens_per_second"},
 		{"a negative number of kept slots", "headroom: 0.1", "headroom: 0.1, interactive_slots: -1", swarmKey, "interactive_slots"},
+		{"a negative wait for a server", "headroom: 0.1", "headroom: 0.1, wait_for_server_seconds: -1", swarmKey, "wait_for_server_seconds"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

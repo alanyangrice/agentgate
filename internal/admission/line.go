@@ -53,12 +53,14 @@ type Policy struct {
 	// a conversation that costs little to read again never waits long
 	// (route.go). At 0 a conversation moves for any gain.
 	MoveMargin float64
-	// WaitForServer is how long a request that arrives while no server
-	// is listed stays in line for one to appear. An autoscaler that
-	// stops every server when nothing runs needs it: the first request
-	// of the day is what makes a server start, and it has to still be
-	// there when the server is ready. At 0 such a request is refused at
-	// once.
+	// WaitForServer is how long a request stays in line while no server
+	// is listed. An autoscaler that stops every server when nothing runs
+	// needs it: the first request of the day is what makes a server
+	// start, and it has to still be there when the server is ready. A
+	// request that was in line when the last server left gets the same
+	// time, counted from then. At 0 a request that arrives while no
+	// server is listed is refused at once, and one already in line waits
+	// with no limit, as it did before this setting existed.
 	WaitForServer time.Duration
 }
 
@@ -151,6 +153,7 @@ type Line struct {
 	turn     uint64
 	caches   map[core.ServerID]*cache // by server ID: what that server is believed to have cached
 	seen     map[uint64]sighting      // by conversation: its latest request
+	empty    time.Time                // when the list of servers was first seen empty; zero while a server is listed
 	// hold is a running average of how many seconds a request holds its
 	// slot, from grant to release. 0 until the first reply has finished.
 	hold float64
@@ -313,20 +316,39 @@ func (m *Line) fits(servers []core.Server, need int) bool {
 	return slices.ContainsFunc(servers, func(s core.Server) bool { return s.Slots > 0 && m.budget(s) >= need })
 }
 
-// judge settles the requests that arrived while no server was listed. Once
-// a server is listed, each is checked as it would have been on arrival, and
-// one that no server can ever hold is refused. While none is listed, one
-// that has waited WaitForServer is refused. The caller holds m.mu.
+// judge settles the requests that cannot be placed for want of a server.
+// The caller holds m.mu.
+//
+// A request that arrived while no server was listed has not been checked
+// against any. Once a server is listed it is checked as it would have been
+// on arrival, and one that no server can ever hold is refused.
+//
+// While no server is listed, and a wait for one is allowed, every request
+// in line is refused once it has gone WaitForServer without a server:
+// counted from when it joined, or from when the list became empty if it
+// was in line already. That covers the first server of the day dying just
+// after it registered. Without one limit for every request, those that had
+// seen it would wait for ever.
 func (m *Line) judge(servers []core.Server, now time.Time) {
+	switch {
+	case len(servers) > 0:
+		m.empty = time.Time{}
+	case m.empty.IsZero():
+		m.empty = now
+	}
 	m.waiters = slices.DeleteFunc(m.waiters, func(w *waiter) bool {
 		switch {
-		case !w.unjudged:
-			return false
 		case len(servers) == 0:
-			if now.Sub(w.joined) < m.policy.WaitForServer {
+			since := w.joined
+			if m.empty.After(since) {
+				since = m.empty
+			}
+			if m.policy.WaitForServer <= 0 || now.Sub(since) < m.policy.WaitForServer {
 				return false
 			}
 			w.refuse <- ErrNoServers
+		case !w.unjudged:
+			return false
 		case m.fits(servers, w.need):
 			w.unjudged = false
 			return false
