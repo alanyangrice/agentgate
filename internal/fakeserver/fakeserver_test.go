@@ -293,6 +293,44 @@ func TestRepliesThatOutgrowMemoryPreemptTheNewestRequest(t *testing.T) {
 	}
 }
 
+// A preempted request goes to the front of the line, ahead of a request
+// that was already waiting there. It had started, so it is the older of
+// the two, and vLLM serves it first.
+func TestPreemptedRequestGoesAheadOfOneThatWasAlreadyWaiting(t *testing.T) {
+	fake := New(Config{CacheTokens: 100, Behavior: Behavior{TokensPerSecond: 200}})
+	ts := httptest.NewServer(fake.Handler())
+	defer ts.Close()
+
+	first := ask(ts.URL, 10, 60)
+	waitFor(t, "the first request is running", func() bool { return fake.Stats().TokensHeld >= 10 })
+	second := ask(ts.URL, 10, 60)
+	waitFor(t, "the second request is running", func() bool { return fake.Stats().InFlight == 2 && fake.Stats().TokensHeld >= 20 })
+
+	// The newcomer's prompt never fits beside another request, so it waits
+	// from the moment it arrives.
+	var whenItArrived Stats
+	newcomer := ask(ts.URL, 90, 20)
+	waitFor(t, "the newcomer waits", func() bool { whenItArrived = fake.Stats(); return whenItArrived.Waited == 1 })
+	if whenItArrived.Preemptions != 0 {
+		t.Fatal("the newcomer arrived after the preemption, so this run shows nothing about who goes first")
+	}
+	waitFor(t, "the replies outgrow memory", func() bool { return fake.Stats().Preemptions == 1 })
+
+	wantWhole(t, 60, first)
+	select {
+	case <-newcomer:
+		t.Fatal("the newcomer was answered before the preempted request")
+	case got := <-second:
+		if got != Reply(60) {
+			t.Errorf("the preempted request: reply is %q, want all 60 tokens", got)
+		}
+	}
+	wantWhole(t, 20, newcomer)
+	if s := fake.Stats(); s.Preemptions != 1 || s.Waited != 1 || s.Completed != 3 || s.TokensHeld != 0 {
+		t.Errorf("stats %+v, want 1 preemption, 1 request that waited, 3 completed replies and no tokens held", s)
+	}
+}
+
 // A request whose prompt does not fit beside the running one waits inside
 // the server. That is not a preemption, because it had not started. A
 // smaller request behind it waits too, though it would fit.
