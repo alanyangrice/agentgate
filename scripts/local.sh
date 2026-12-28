@@ -124,6 +124,11 @@ stats() { curl -s "http://127.0.0.1:$1/fake/stats"; }
 slow() { # make a fake server's replies long enough to interrupt
   curl -sf -X PUT "http://127.0.0.1:$1/fake/behavior" -d '{"reply_tokens":100000,"tokens_per_second":50}'
 }
+fast() { # and short again
+  curl -sf -X PUT "http://127.0.0.1:$1/fake/behavior" -d '{"reply_tokens":20,"tokens_per_second":100,"prompt_tokens_per_second":5000}'
+}
+busy() { local st; st="$(stats "$1")"; grep -q '"in_flight":1' <<<"$st"; }
+started() { stats "$1" | grep -o '"started":[0-9]*' | cut -d: -f2; }
 
 # ---- load ----
 
@@ -194,6 +199,35 @@ wait_until "the model server stops generating for a client that left" canceled
 wait_until "the slot is free after a client left" idle
 pass "a client that disconnects stops generation and frees its slot"
 
+# Routing. An agent's first turn lands on one of the two servers, which is
+# then its home. One of the home's two slots is kept busy, so the other
+# server is the emptier one. The agent's second turn must go home all the
+# same, because only the home has read the first turn.
+fast "$f1"; fast "$f2"
+turn() { # turn <messages> <curl options...> -- one streamed turn of a conversation
+  local messages="$1"; shift
+  curl -sN "$url/v1/chat/completions" -H "Authorization: Bearer $key" \
+    -d "{\"model\":\"fake-model\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":$messages}" "$@"
+}
+first='[{"role":"system","content":"You are a coding agent. Follow the rules of this repository."},{"role":"user","content":"Fix the failing test in the parser."}'
+was="$(started "$f1")"
+turn "$first]" >/dev/null
+if [ "$(started "$f1")" -gt "$was" ]; then home=$f1; other=$f2; else home=$f2; other=$f1; fi
+slow "$home"
+turn "$first]" --max-time 2 >/dev/null & long=$! # this client hangs up after two seconds
+wait_until "a long reply is running on the agent's home server" busy "$home"
+fast "$home"
+home_was="$(started "$home")"; other_was="$(started "$other")"
+out="$(turn "$first,{\"role\":\"assistant\",\"content\":\"I will run the tests.\"},{\"role\":\"user\",\"content\":\"Tool result: 2 passed, 1 failed.\"}]")"
+[ "$(started "$home")" = $((home_was + 1)) ] && [ "$(started "$other")" = "$other_was" ] \
+  || fail "an agent's second turn did not go to the server that read its first: home $home_was -> $(started "$home"), other $other_was -> $(started "$other")"
+cached="$(grep -o '"cached_tokens":[0-9]*' <<<"$out" | cut -d: -f2)"
+[ "${cached:-0}" -gt 0 ] || fail "the model server found none of the second turn in its cache: $(tail -c 300 <<<"$out")"
+pass "an agent's next turn goes to the server that read the last one, though the other is emptier ($cached tokens found in its cache)"
+wait "$long" || true
+wait_until "the slot of the long reply is free" idle
+slow "$f1"; slow "$f2"
+
 if [ -n "${REDIS_URL:-}" ]; then
   # A second gateway on the same Redis takes a request and is then killed.
   # The first gateway must count that slot as held, and must see it come
@@ -219,7 +253,6 @@ if [ -n "${REDIS_URL:-}" ]; then
 fi
 
 chat > "$work/cut.txt" & client=$!
-busy() { local st; st="$(stats "$1")"; grep -q '"in_flight":1' <<<"$st"; }
 wait_until "a model server is generating" eval "busy $f1 || busy $f2"
 # Wait for reply text to reach the client. A server killed before that is
 # retried on the other one and the client sees nothing wrong (checked
@@ -266,10 +299,10 @@ wait_until "the model server that was started again is on the list" listed "$dea
 pass "a model server that is started again registers itself and is listed again"
 
 metrics="$(curl -s "$url/metrics")"
-for line in 'outcome="completed",source="laptop"} 4' 'outcome="canceled",source="laptop"} 1' 'outcome="server_failed",source="laptop"} 1'; do
+for line in 'outcome="completed",source="laptop"} 6' 'outcome="canceled",source="laptop"} 2' 'outcome="server_failed",source="laptop"} 1'; do
   grep -q "^gateway_requests_total{$line$" <<<"$metrics" \
     || fail "/metrics has no gateway_requests_total{$line: $(grep ^gateway_requests_total <<<"$metrics")"
 done
-pass "/metrics counts four completed, one canceled and one server_failed request"
+pass "/metrics counts six completed, two canceled and one server_failed request"
 
 echo "verify: all checks passed"
