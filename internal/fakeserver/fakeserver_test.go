@@ -172,6 +172,39 @@ func TestStalledReplySendsNothingMoreUntilTheCallerLeaves(t *testing.T) {
 	})
 }
 
+func TestStatsKeepTheMostRepliesGeneratedAtOnce(t *testing.T) {
+	fake := New(Config{Behavior: Behavior{StallAfterTokens: 1}})
+	ts := httptest.NewServer(fake.Handler())
+	defer ts.Close()
+
+	// Three replies that never end by themselves, so all three run at once.
+	var replies []*http.Response
+	for range 3 {
+		replies = append(replies, post(t, ts.URL+"/v1/chat/completions", streamBody))
+	}
+	waitFor(t, "three replies are being generated", func() bool { return fake.Stats().InFlight == 3 })
+	for _, resp := range replies {
+		resp.Body.Close() // the caller gives up
+	}
+	waitFor(t, "the server has let go of all three", func() bool { return fake.Stats().InFlight == 0 })
+	// One more, alone, must not lower the peak.
+	fake.SetBehavior(Behavior{ReplyTokens: 2})
+	post(t, ts.URL+"/v1/chat/completions", chatBody).Body.Close()
+
+	resp, err := http.Get(ts.URL + "/fake/stats")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var seen map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&seen); err != nil {
+		t.Fatal(err)
+	}
+	if seen["peak_in_flight"] != 3.0 || seen["in_flight"] != 0.0 {
+		t.Fatalf("GET /fake/stats says in_flight %v and peak_in_flight %v, want 0 and 3", seen["in_flight"], seen["peak_in_flight"])
+	}
+}
+
 func TestUnstreamedReplyIsCutWhenTheServerDropsIt(t *testing.T) {
 	ts := httptest.NewServer(New(Config{Behavior: Behavior{ReplyTokens: 10, DropAfterTokens: 2}}).Handler())
 	defer ts.Close()

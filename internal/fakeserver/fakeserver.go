@@ -108,6 +108,16 @@ type Stats struct {
 	Continued int `json:"continued"`
 	// InFlight is replies being generated now.
 	InFlight int `json:"in_flight"`
+	// PeakInFlight is the most replies that were being generated at the
+	// same moment since the server started. The gateway promises to send
+	// a server no more requests at once than it has slots, and this is
+	// what the server itself saw of that.
+	//
+	// It can pass the slots for a moment when callers leave. The gateway
+	// frees a slot the moment it drops its call, and the server stops the
+	// reply only once it has noticed the caller is gone. The next request
+	// can arrive in between.
+	PeakInFlight int `json:"peak_in_flight"`
 	// TokensHeld is how many tokens the running requests hold in memory
 	// now.
 	TokensHeld int `json:"tokens_held"`
@@ -283,6 +293,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	s.count(func(st *Stats) {
 		st.Started++
 		st.InFlight++
+		st.PeakInFlight = max(st.PeakInFlight, st.InFlight)
 		if req.ContinueFinalMessage {
 			st.Continued++
 		}
