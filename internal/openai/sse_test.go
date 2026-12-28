@@ -47,13 +47,14 @@ func TestEventReader(t *testing.T) {
 
 func TestWriteEventRoundTrip(t *testing.T) {
 	var buf bytes.Buffer
-	for _, s := range []string{`{"a":1}`, Done} {
+	events := []string{`{"a":1}`, "two\nlines", Done}
+	for _, s := range events {
 		if err := WriteEvent(&buf, []byte(s)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	r := NewEventReader(&buf)
-	for _, want := range []string{`{"a":1}`, Done} {
+	for _, want := range events {
 		got, err := r.Next()
 		if err != nil || string(got) != want {
 			t.Fatalf("got %q, %v; want %q", got, err, want)

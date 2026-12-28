@@ -52,12 +52,16 @@ func (e *EventReader) Next() ([]byte, error) {
 	}
 }
 
-// WriteEvent writes one event carrying data.
+// WriteEvent writes one event carrying data. Data that spans several lines
+// goes out as several "data:" lines, which is how EventReader read it.
 func WriteEvent(w io.Writer, data []byte) error {
 	buf := make([]byte, 0, len(data)+8)
-	buf = append(buf, "data: "...)
-	buf = append(buf, data...)
-	buf = append(buf, "\n\n"...)
+	for line := range bytes.SplitSeq(data, []byte("\n")) {
+		buf = append(buf, "data: "...)
+		buf = append(buf, line...)
+		buf = append(buf, '\n')
+	}
+	buf = append(buf, '\n')
 	_, err := w.Write(buf)
 	return err
 }
