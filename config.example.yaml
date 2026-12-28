@@ -21,18 +21,29 @@ sources:
     key: dev-swarm-key
     # key_env: GATEWAY_KEY_SWARM
 
-# The model servers. In phase 1 these are fake servers (make run-fakes).
+# Model servers add themselves to the gateway's list. Each one sends a
+# heartbeat to PUT /servers/{id} with this key, saying its address and size,
+# and repeats it for as long as it is up. The fake servers do this when
+# started with -register (make run does that).
+#   key:        what a model server must send to be listed. Whoever is
+#               listed is sent prompts, so this is not a source's key
+#   drop_after: a server that has sent no heartbeat for this long is given
+#               no new requests until it is heard from again. A placeholder
+#               (docs/open-questions.md, question 10)
+registration:
+  key: dev-server-key
+  # key_env: GATEWAY_SERVER_KEY
+  drop_after: 3s
+
+# Model servers can also be listed here. These send no heartbeats and are
+# never dropped. Use this for a server that cannot register itself.
 #   slots:        how many requests the server runs at once
 #   cache_tokens: how many tokens of conversation it can hold in memory
-servers:
-  - id: fake-1
-    url: http://localhost:9001
-    slots: 2
-    cache_tokens: 200000
-  - id: fake-2
-    url: http://localhost:9002
-    slots: 2
-    cache_tokens: 200000
+# servers:
+#   - id: fake-1
+#     url: http://localhost:9001
+#     slots: 2
+#     cache_tokens: 200000
 
 # Model names reported by GET /v1/models.
 models:

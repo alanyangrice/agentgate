@@ -22,8 +22,15 @@ type Config struct {
 	Listen string
 	// Keys maps each gateway key to the source that owns it.
 	Keys map[string]core.Source
-	// Servers is the fixed list of model servers.
+	// Servers is the fixed list of model servers. It may be empty when
+	// model servers register themselves.
 	Servers []core.Server
+	// ServerKey is the key a model server must send to register itself.
+	// Empty means model servers cannot register.
+	ServerKey string
+	// DropAfter is how long a registered model server may send no
+	// heartbeat before it is given no more requests.
+	DropAfter time.Duration
 	// Models is the list of model names the gateway reports.
 	Models []string
 	// Admission holds the numbers of the admission rule.
@@ -68,6 +75,11 @@ type file struct {
 		Slots       int    `yaml:"slots"`
 		CacheTokens int    `yaml:"cache_tokens"`
 	} `yaml:"servers"`
+	Registration struct {
+		Key       string        `yaml:"key"`
+		KeyEnv    string        `yaml:"key_env"`
+		DropAfter time.Duration `yaml:"drop_after"`
+	} `yaml:"registration"`
 	Models    []string `yaml:"models"`
 	Admission struct {
 		ReplyReserveTokens    int     `yaml:"reply_reserve_tokens"`
@@ -183,8 +195,26 @@ func Parse(raw []byte, getenv func(string) string) (Config, error) {
 		cfg.Keys[key] = core.Source{Name: s.Name, Priority: prio}
 	}
 
-	if len(f.Servers) == 0 {
-		return Config{}, errors.New("servers: at least one model server is needed")
+	cfg.ServerKey, cfg.DropAfter = f.Registration.Key, f.Registration.DropAfter
+	if f.Registration.KeyEnv != "" {
+		cfg.ServerKey = getenv(f.Registration.KeyEnv)
+		if cfg.ServerKey == "" {
+			return Config{}, fmt.Errorf("registration: the variable %s named by key_env is empty", f.Registration.KeyEnv)
+		}
+	}
+	if _, dup := cfg.Keys[cfg.ServerKey]; dup {
+		return Config{}, errors.New("registration: its key is already used by a source")
+	}
+	if cfg.DropAfter < 0 {
+		return Config{}, errors.New("registration: drop_after must not be negative")
+	}
+	if cfg.DropAfter == 0 {
+		// A placeholder until Alan decides it (docs/open-questions.md,
+		// question 10).
+		cfg.DropAfter = 3 * time.Second
+	}
+	if len(f.Servers) == 0 && cfg.ServerKey == "" {
+		return Config{}, errors.New("servers: list at least one model server, or set registration.key so that model servers can register themselves")
 	}
 	ids := make(map[string]bool)
 	for _, s := range f.Servers {

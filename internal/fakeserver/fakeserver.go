@@ -156,10 +156,12 @@ func (s *Server) Stats() Stats {
 	return st
 }
 
-func (s *Server) ready() bool { return !time.Now().Before(s.readyAt) }
+// Ready reports whether the server has finished "loading its model" and
+// answers requests.
+func (s *Server) Ready() bool { return !time.Now().Before(s.readyAt) }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
-	if !s.ready() {
+	if !s.Ready() {
 		http.Error(w, "loading model", http.StatusServiceUnavailable)
 		return
 	}
@@ -190,7 +192,7 @@ func (s *Server) handleBehavior(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
-	if !s.ready() {
+	if !s.Ready() {
 		openai.WriteError(w, http.StatusServiceUnavailable, "service_unavailable", "loading model")
 		return
 	}

@@ -53,6 +53,9 @@ type Deps struct {
 	Metrics     *metrics.Metrics
 	// Gatherer is what GET /metrics reports.
 	Gatherer prometheus.Gatherer
+	// Heartbeats, if set, serves PUT /servers/{id}, where model servers
+	// register themselves and say they are still alive.
+	Heartbeats http.Handler
 	// Models is the list of model names GET /v1/models reports.
 	Models []string
 	// MaxBodyBytes caps the size of a request body.
@@ -80,6 +83,9 @@ func New(d Deps) http.Handler {
 	mux.HandleFunc("GET /v1/models", g.withSource(g.handleModels))
 	mux.HandleFunc("POST /v1/chat/completions", g.withSource(g.handleChat))
 	mux.HandleFunc("GET /debug/admission", g.withSource(g.handleSnapshot))
+	if d.Heartbeats != nil {
+		mux.Handle("PUT /servers/{id}", d.Heartbeats)
+	}
 	return mux
 }
 

@@ -1,8 +1,9 @@
 // Package registry answers one question: which model servers exist right now?
 //
-// Phase 1 uses a fixed list from the config file. Phase 3 replaces it with
-// servers that register themselves and send heartbeats. Everything else asks
-// through the Registry interface, so that swap touches nothing else.
+// There are two answers. Static is a fixed list. Live (live.go) is a list
+// that model servers join by sending heartbeats and drop out of when they
+// stop. Everything else asks through the Registry interface and cannot tell
+// which one it has.
 package registry
 
 import (
@@ -13,8 +14,9 @@ import (
 
 // Registry lists the model servers that may be given work.
 type Registry interface {
-	// Servers returns the servers that may be given work now. Callers must
-	// not keep the slice across calls, because the set can change.
+	// Servers returns the servers that may be given work now, sorted by
+	// ID or in a fixed order. Callers must not keep the slice across
+	// calls, because the set can change: ask again for every decision.
 	Servers(ctx context.Context) ([]core.Server, error)
 }
 

@@ -87,6 +87,13 @@ type Ledger interface {
 // errClosed is what a waiting Admit returns when the line is closed.
 var errClosed = errors.New("admission: the waiting line is closed")
 
+// recheck is how often the line looks again when nothing has told it to.
+// Most changes wake it at once: a request arriving, a slot coming free. A
+// few do not: a model server that registers or is dropped, and a request
+// that has waited long enough to change its mind (route.go). For those, a
+// tenth of a second late is soon enough.
+const recheck = 100 * time.Millisecond
+
 // ledgerTimeout bounds one call to the ledger. A ledger that hangs must not
 // hold up the line for long: after this the gateway serves from its own
 // counts.
@@ -256,6 +263,8 @@ func (m *Line) wake() {
 // order, so an older list of slots can never overwrite a newer one.
 func (m *Line) run() {
 	defer close(m.stopped)
+	again := time.NewTicker(recheck)
+	defer again.Stop()
 	var tick <-chan time.Time
 	if m.ledger != nil {
 		t := time.NewTicker(m.every)
@@ -272,6 +281,7 @@ func (m *Line) run() {
 		case <-m.done:
 			return
 		case <-m.kick:
+		case <-again.C:
 		case <-tick:
 			// Time to renew this gateway's claim on its slots, and to
 			// look at what the other gateways hold now.
