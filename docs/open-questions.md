@@ -2,6 +2,8 @@
 
 Building and reviewing phase 1 turned up decisions the plan leaves open. Each one is Alan's to make. The code does something simple for each so that it runs, and that placeholder is named here so it is not mistaken for a decision. The options and trade-offs are listed without a recommendation, as the plan's design loop asks.
 
+Questions 10 and 11 are written differently. On 28 December 2026 Alan asked for the design the evidence best supports, and not one that waits for his decision. So each of them says which option the code takes and what the evidence is. They are still his to overrule.
+
 ## 1. What is the waiting line made of in Redis?
 
 **Why it comes up.** The plan says "Redis Streams queue with priorities". Two facts make that less obvious than it sounds.
@@ -146,3 +148,48 @@ The limit also has to fit inside the client's patience. OpenCode waits 5 minutes
 Open alongside it: how many tries (more tries hide more failures, and hold the client longer), how long to wait between them, and whether an unstreamed reply, which is silent until it is complete, gets any limit at all.
 
 **Placeholder.** Option A with these numbers, all in the `upstream:` block of the config file so they can be changed without touching code: 3 tries; a silence limit of 2 minutes on streamed replies; a wait before the second try of at most 250 ms, doubling for each later try, with a random part cut off. An unstreamed reply has no limit of its own and ends only when the server answers or the client leaves. Connecting to a server uses Go's default limit of 30 seconds.
+
+## 10. How does the gateway learn which model servers are alive?
+
+**Why it comes up.** With one fixed list in a config file, a server that dies is tried again and again, and a new server needs a gateway restart. Phase 3 asks for servers that register themselves, send heartbeats, and are dropped when they die.
+
+**What the code does, and why.** Each server sends the gateway a heartbeat every second with its address and size. The gateway drops a server it has not heard from for 3 seconds (design note 15).
+
+| Option | Good | Costs |
+| --- | --- | --- |
+| **A. Servers send heartbeats** (taken) | A new server needs no change at the gateway, which autoscaling needs. One request does both jobs: "I exist" and "I am alive" | Proves that the server's process can reach the gateway, not that the gateway can reach the server or that the GPU still answers |
+| **B. The gateway polls each server's `/health`** | Tests the direction requests travel in | The gateway must be told about each server first, so it still needs a list from somewhere |
+| **C. Both**: heartbeats to join, polls to stay | Catches a server that is alive and unreachable | Two mechanisms and two sets of numbers |
+
+A is taken because it is the only one that works alone, and because the failure B adds, a server that heartbeats and cannot serve, already shows up as failed requests, which the failover piece has to handle anyway.
+
+**Still open.**
+
+- *The numbers.* 1 second and 3 seconds are placeholders (`registration.drop_after`, and `-heartbeat` on the server). Dropping sooner means fewer requests tried on a dead server. Dropping later means a short network blip does not drop a healthy server, which costs more than it looks: the gateway forgets what that server has cached, and its conversations are read again elsewhere.
+- *Two gateways.* The list is in one gateway's memory. Either every server sends heartbeats to every gateway, or the list moves into Redis. The first keeps the property that a Redis outage changes nothing. The second is one place to look. It belongs to the second gateway piece.
+- *No server listed.* A request that arrives then is refused with `503` and `Retry-After: 5`. That was a promise of the waiting line before servers could come and go ("no servers is an error, not an endless wait"). Now the list is also empty for up to a second after the gateway starts, and a swarm would see a burst of errors. Waiting in line for a few seconds looks better. It changes a shared promise in `admissiontest`, so it is not done here.
+- *A real vLLM server* does not send heartbeats. A small program beside it has to watch its `/health` and send them. Phase 2.
+- *One server key for all servers.* Anyone with it can put an address on the list and receive prompts. Enough inside a private network, and a placeholder.
+
+## 11. Which server does a request go to?
+
+**Why it comes up.** The plan proposes: the lowest estimated time to first token, counting the wait for a slot and the reading of what the server has not cached, and "move an agent only for a clear margin". It is marked as a proposal.
+
+**What the code does, and why.** That rule, with one change found by measuring: the margin is a multiple of the extra reading a move costs (`move_margin: 3`), not a fixed time. The measurements and the reasons are in design note 16. In one line each:
+
+| Choice | Taken | Evidence |
+| --- | --- | --- |
+| Use what each server has cached | Yes | 80% of prompt tokens found cached against 44% for least loaded and 53% for hashing alone |
+| Let a request wait for a busy server | Yes, and it lets those behind it pass | Without it, 57% |
+| The margin | 3 times the extra reading | 0 loses a third of the cache under load. A fixed 2 seconds made a person's short question take five to ten times longer to start. 3 and 7 measure the same |
+| Tie-break | Rendezvous hashing of the conversation | Not measured against a hash ring. It needs no ring to keep in step between gateways, and the load is already in the estimate, so "bounded load" variants add nothing here |
+| What is cached where | The gateway's own account of what it sent | Not measured against asking the server. Whether vLLM can list what it holds was not checked |
+
+**Still open.**
+
+- *The numbers on a real GPU.* `prompt_tokens_per_second` is one configured number for every server, and the fake servers are told to read at the speed the gateway expects. A real server's speed depends on the GPU and on how busy it is. Phase 2's benchmarks give the number. The gateway could also learn it from the replies it sees.
+- *The margin on a real GPU.* 3 was chosen where prompts take a tenth of a second to read. With real prompts it is seconds, and replies are longer too. The reasoning for a multiple does not depend on the scale. The value might.
+- *Correcting the account.* A reply's usage block can say how many prompt tokens the server found cached, and the gateway already counts that in `gateway_cached_prompt_tokens_total`. It is not used to correct what the gateway believes.
+- *Two gateways.* Each knows only what it sent. The hash makes both choose the same server for a new conversation. A conversation whose turns alternate between gateways is known to each only in part. The second gateway piece decides whether that is enough or the account moves into Redis.
+- *The wait estimate* is simple: the average time a request holds a slot, divided among the busy slots, times the place in line. It ignores that requests on one server finish at different times. No measurement so far shows it matters.
+- *Memory too small for the agents.* With 20 agents and 8,000 tokens of memory per server, 1% is found cached under any rule. There the order of the line, and judging "small" by the uncached part (question 6), would matter more than routing, and adding a server matters most.

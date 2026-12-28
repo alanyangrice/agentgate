@@ -15,6 +15,8 @@ This is the skeleton. One request can travel the whole path, and the seams where
 - A client that disconnects stops generation on the model server and frees its slot.
 - A model server that fails before any of its reply reached the client is retried on another server, with backoff. The client sees one normal reply.
 - A model server that fails, dies or goes silent mid-reply produces a clear error, never a hung request.
+- Model servers register themselves with the gateway and send a heartbeat every second. One that goes silent is dropped from the list, and one that comes back is listed again.
+- Each request goes to the server expected to start its reply soonest: the wait for a slot, plus the time to read what that server has not already cached. An agent's next turn goes back to the server that read the earlier ones.
 - Prometheus metrics from the first request: queue wait, time to first token, tokens, outcomes.
 - A fake model server whose speed, reply length, memory and failures can be changed while it runs.
 - A k6 load test, and tests that kill the real programs in mid-request.
@@ -45,7 +47,7 @@ The keys in `config.example.yaml` are for local use only. For real keys, copy th
 | --- | --- |
 | `make test` | Unit and end-to-end tests with the race detector |
 | `make verify` | Starts the real programs, then checks them from outside with `curl`, including killing a model server mid-reply |
-| `make load` | Starts the real programs and runs a k6 load test against them: 20 agents and one person. The first run builds k6, which takes a minute or two |
+| `make load` | Starts the real programs and runs a k6 load test against them: 20 agents and one person. The first run builds k6, which takes a minute or two. `scripts/local.sh` lists the settings that give it another shape, for comparing routing settings |
 | `make lint` | Formatting, `go vet` and golangci-lint |
 | `make check` | All of the above, as CI runs them |
 | `make redis` then `make test-redis` | Also runs the tests that need a real Redis (needs Docker) |

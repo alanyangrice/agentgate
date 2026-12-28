@@ -33,7 +33,7 @@ All of it is in `handleChat` and `attempt` in `internal/gateway/gateway.go`, rea
 
 It works like the host at a restaurant. You give your party size, you wait, you are taken to one specific table, and you hand the table back when you leave. You never see how the host decides who is next. That is the point: priorities, fair turns between sources, aging and Redis all live behind `Admit`, and the handler does not change when they arrive.
 
-**2. Choosing a server and reserving it are one step.** `Admit` returns a lease on a named server. If choosing and reserving were two calls, twenty agents arriving together could all see the same idle server and pile onto it. The plan's routing rule for phase 3 asks for the same thing, so this interface already has room for cache-aware routing.
+**2. Choosing a server and reserving it are one step.** `Admit` returns a lease on a named server. If choosing and reserving were two calls, twenty agents arriving together could all see the same idle server and pile onto it. The routing rule (note 16) relies on it: the server it picks is taken before the next request is looked at.
 
 **3. Admission counts tokens, not only requests.** A server has a number of slots and a number of tokens it can hold. Each request reserves its prompt plus a guessed reply length, and a share of each server stays unreserved. `Grow` raises a reservation when a reply runs past the guess. The guess is bookkeeping only. It is never sent to the model server as a limit, because that would cut replies short. These numbers are the plan's proposed defaults and live in the config file.
 
@@ -78,7 +78,7 @@ To look at the ledger: `redis-cli HGETALL gateway:slots`. Dead letters are a Red
 
 **10. The fake model server can be changed while it runs.** Speed, reply length, failing with an error, dying after N tokens, failing the way vLLM does and going silent can be set from Go or over HTTP. Tests do not need a special build of the server to break it at a chosen moment, and neither do load tests.
 
-The fake also models a GPU's memory, because admission by tokens cannot be tested against a server that never runs out. A request starts only when its prompt fits, in order of arrival, and when running replies outgrow the limit the newest one is preempted and computed again later. Those are the rules of vLLM's scheduler, and the fake counts both. It reports the repeated start of a prompt as cached and reads it in no time. `internal/fakeserver/memory.go` says what is modelled and why. None of it has been checked against a real GPU yet. That is for phase 2.
+The fake also models a GPU's memory, because admission by tokens cannot be tested against a server that never runs out. A request starts only when its prompt fits, in order of arrival, and when running replies outgrow the limit the newest one is preempted and computed again later. Those are the rules of vLLM's scheduler, and the fake counts both. It reports the repeated start of a prompt as cached and reads it in no time. The cache lives in the same memory, so when that is full the conversation used longest ago is forgotten, as vLLM's block pool does. `internal/fakeserver/memory.go` says what is modelled and why. None of it has been checked against a real GPU yet. That is for phase 2.
 
 **11. Metric names are fixed now.** The plan says the "before" numbers cannot be recreated later, so queue wait, time to first token, tokens and outcomes are recorded from the first request, under names that should not change.
 
@@ -100,6 +100,67 @@ Giving up on a try ends that try's context, which drops the call to the model se
 
 **14. Silence is a failure, slowness is not.** A server that is switched off refuses the connection at once. A server that hangs says nothing, forever. So during a streamed reply the gateway runs a clock that restarts before each read from the server. If the server sends nothing for `idle_timeout`, the try has failed, in the same way as a cut connection. The clock measures gaps, not the length of the reply, and time spent writing to a slow client is not counted. An unstreamed reply is silent until it is complete, so no clock runs there.
 
+**15. Model servers put themselves on the list, and silence takes them off.** The gateway's config file no longer has to name the model servers. A server tells the gateway "I am here, at this address, with this many slots and this much memory", and repeats it every second. That repeat is the heartbeat. A server that has said nothing for `drop_after` (3 seconds) is taken off the list. It is the way a hotel front desk treats a guest who checks in and must wave at the desk every day: nobody has to report that the guest left.
+
+The server calls the gateway, and not the other way round, because a server knows where the gateway is and the gateway cannot know about a server that was started a minute ago. That is what autoscaling needs later.
+
+This is the interface the next pieces build on:
+
+| What | Where |
+| --- | --- |
+| The list of servers that are alive now | `registry.Registry.Servers(ctx)`. The waiting line asks it every time it places a request, so a change takes effect at the next request. Sorted by ID |
+| The kind used by the gateway | `registry.Live`, made by `registry.NewLive(fixed, dropAfter, log)`. Servers named in the config file are `fixed`: always listed, never dropped |
+| A heartbeat | `PUT /servers/{id}` with `Authorization: Bearer <server key>` and the body `{"url": "http://host:port", "slots": 2, "cache_tokens": 200000}`. `204` when taken, `401` for a wrong key, `400` for a bad body or the ID of a fixed server. Sending the same one again is harmless, and a changed address or size replaces the old one |
+| The sender | `registry.Announce`, which `cmd/fakeserver` runs with `-register <gateway url>`. It sends nothing until the server is ready, so a server that is still loading its model is not listed |
+| Seeing the list | `servers` in `/debug/admission`, and the log lines `model server registered` and `model server dropped: no heartbeat` |
+
+What dropping does, each line a test in `test/e2e/servers_test.go`: no new request is sent there, a reply already running there is left to finish, a request waiting in line is served by a server that registers while it waits, and a server that is heard from again is listed again. The gateway also forgets what it believed was in that server's cache, because a server that comes back is a new process with an empty one.
+
+What it does not do, on purpose, is in the table of gaps below: the list is in one gateway's memory, a heartbeat proves only that the server's process can reach the gateway, and a real vLLM server sends no heartbeats by itself.
+
+**16. A request goes to the server expected to start its reply soonest.** A model server keeps the conversations it has read in its cache. An agent's next turn repeats everything before it, so the server that read the earlier turns only has to read the new part. Any other server reads all of it. For each server the line estimates
+
+    wait for a slot and memory  +  time to read what that server has not cached
+
+and takes the lowest. It is the choice between the short checkout queue and the cashier who already has half your basket scanned. The rule and its reasons are at the top of `internal/admission/route.go`. In short:
+
+- *What a server has cached is the gateway's own bookkeeping.* The gateway fingerprints each prompt, one number per message (`internal/gateway/fingerprint.go`), and writes down what it sent where once the reply starts. It keeps no more per server than that server's memory holds, least recently used first out, which is how vLLM makes room. A wrong entry costs time, never correctness.
+- *A conversation is named by its first user message.* Every agent starts with the same long instructions, and every server has read those. They count for the reading time they save, and they never make a server look like the home of an agent it has not served.
+- *A request may wait for a busy server* when that is still the quickest way to its first token. It lets the requests behind it go ahead, and the time it has waited counts against the busy server, so it gives up on a slot that does not come.
+- *A conversation moves only for a clear gain* (`move_margin`): more than 3 times the extra reading the move costs.
+- *When servers are level, a hash of the conversation picks one* (rendezvous hashing). The same conversation gets the same server from any gateway, also after a restart, and a server that joins or leaves moves only the conversations that preferred it.
+
+The plan proposed this rule with a fixed time as the margin. It was measured against the alternatives on the fake servers, and one thing changed: the margin is a multiple of the reading a move costs, not a fixed time.
+
+Measured with `make load` in another shape: 4 servers, 2 slots and 40,000 tokens of memory each, prompts read at 20,000 tokens a second, 20 seconds. The first turn of a conversation can never be cached, so about 81% is the most the first column can reach.
+
+| 20 agents | Prompt tokens found cached | First token, agents | First token, person |
+| --- | --- | --- | --- |
+| Least loaded server, cache ignored (the rule before this) ¹ | 44% | 406 ms | not recorded |
+| Hash of the conversation only ¹ | 53% | 389 ms | not recorded |
+| Its own server only when that has room, no waiting ¹ | 57% | 383 ms | not recorded |
+| This rule, `move_margin: 0` | 56% | 383 ms | 7 ms |
+| This rule, a fixed margin of 2 seconds (the plan's form) ¹ | 80% | 336 ms | 33 to 74 ms |
+| This rule, `move_margin: 1` | 73% | 351 ms | 7 ms |
+| **This rule, `move_margin: 3`** | **80%** | **337 ms** | **7 ms** |
+| This rule, `move_margin: 7` | 80% | 336 ms | 7 ms |
+
+| `move_margin` | 8 agents | 20 agents | 40 agents |
+| --- | --- | --- | --- |
+| 0 | 75%, 49 ms | 56%, 383 ms | 57%, 909 ms |
+| 3 | 80%, 45 ms | 80%, 337 ms | 80%, 819 ms |
+
+¹ Measured with a one-off change to the rule that is not in the code. The other rows can be repeated: `LOAD_SERVERS=4 LOAD_SLOTS=2 LOAD_CACHE_TOKENS=40000 MOVE_MARGIN=3 make load`, and `LOAD_AGENTS` for the load.
+
+What the numbers say:
+
+- Knowing the cache is worth most. It nearly doubles what is found cached, at every load.
+- Taking the best server for each request alone (margin 0) is not best for all of them together. A move makes one request faster, and its reading takes server time from the requests in line behind it, its copy on the new server pushes other conversations out of memory, and the copy left behind is wasted. Under load that loses a third of the cache.
+- A fixed time as the margin makes a short question wait for a busy server to save a few milliseconds of reading. The person's question repeats, so it has a server of its own, and it waited up to the whole margin for it. A multiple of the reading has no such case: little to read again means little to wait for.
+- Between 3 and 7 nothing changes, and 1 is too little. 3 is the smallest value that reached the ceiling.
+
+Two limits of the measurement. With two servers of four slots the margin made no difference (80% with 0 and with 3), so it matters more the more servers there are. And when the servers' memory cannot hold the agents' conversations at all, which is the default shape of `make load`, about 1% is found cached under every rule: routing cannot save a cache that is too small, and that is a signal for adding servers (phase 4). All of it is on fake servers. The reading speed and the margin are to be measured again on a real GPU (open question 11).
+
 ## What the skeleton does not do
 
 These are deliberate gaps, each owned by one of the next pieces.
@@ -113,9 +174,14 @@ These are deliberate gaps, each owned by one of the next pieces.
 | A limit on an unstreamed reply, and on connecting to a server | No limit on an unstreamed reply. Connecting uses Go's default of 30 seconds | Open question 9 |
 | Carrying a half-sent reply on to another server | The stream ends with an error event | Phase 3 failover |
 | Exact token counts when the client does not ask for usage | Estimates: bytes divided by 4 for the prompt, one per event for the reply, no cache count | Open question 5 |
-| A request's conversation, and how much of its prompt is probably cached | Not on `admission.Request`, because nothing in the gateway knows it yet. Until then "small" is judged by the whole prompt | Phase 3 routing, as a contract change |
+| "Small" judged by the part of the prompt that is not cached | The line now knows what is cached where (note 16), and the order of the line still judges "small" by the whole prompt | Open question 6 |
+| One list of servers for two gateways | The list is in one gateway's memory, and a server sends heartbeats to one gateway | Phase 3, with the second gateway (open question 10) |
+| What two gateways believe about the caches | Each gateway knows only what it sent itself. The hash makes both pick the same server for a new conversation | Phase 3, with the second gateway (open question 11) |
+| A real vLLM server on the list | vLLM sends no heartbeats. Something beside it has to: watch its `/health` and send them | Phase 2 |
+| A request that arrives while no server is listed | Refused with `503` and `Retry-After`. A gateway that has just started has an empty list until the first heartbeats, up to a second | Open question 10 |
+| The reading speed of a server | One number in the config for all servers | Phase 2 benchmarks (open question 11) |
 | Idempotency keys | No key is read. The gateway's own retries never run twice (note 13) | Open question 4 |
-| A server that just failed is avoided by other requests | Only the request it failed avoids it. Every other request still tries it first and pays one failed try | Phase 3 health checks and circuit breakers |
+| A server that just failed is avoided by other requests | Only the request it failed avoids it. Other requests still try it and pay one failed try, until it has been silent for `drop_after` and leaves the list. A server that keeps sending heartbeats and fails every request stays listed | Phase 3 failover (health checks and circuit breakers) |
 | A model server whose machine vanishes without closing its connections | Cannot be staged on one laptop. `kill -9` still lets the kernel close them | Phase 2 |
 | Prometheus and Grafana containers, dashboards | `/metrics` only | Not assigned yet |
 
@@ -128,6 +194,7 @@ Three pieces are built next, in parallel. Each has its own folders, so they shou
 | Redis waiting line and slots | `internal/admission/line.go` and `order.go`, and `internal/admission/redisstore` | Implements `admission.Admitter`, `admission.Ledger` and `admission.DeadLetters`, passes `admissiontest`, and is chosen in `cmd/gateway/main.go` when the config has a Redis address |
 | Gateway streaming, cancels and retries | `internal/gateway` | The marked retry point in `handleChat`, using `Request.Attempt` and `Request.Avoid` |
 | Fake servers and failure tests | `internal/fakeserver`, `test/`, `scripts/` | `fakeserver.Behavior` and the `/fake/` endpoints |
+| The list of servers and routing (phase 3) | `internal/registry`, `internal/admission/route.go`, `internal/gateway/fingerprint.go` | `registry.Registry` for who is alive, `Request.Prefixes` and `Request.Conversation` for what a prompt is, `place` in `route.go` for where it goes |
 
 Shared contracts. A change to any of these changes what the other pieces rely on, so it goes in its own small pull request first:
 
