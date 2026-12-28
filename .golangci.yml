@@ -1,0 +1,11 @@
+version: "2"
+linters:
+  default: standard
+  settings:
+    errcheck:
+      exclude-functions:
+        # Closing a reply body that has been read has no useful error.
+        - (io.Closer).Close
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
