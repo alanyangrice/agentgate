@@ -1,6 +1,6 @@
 # Everyday commands. "make check" is what CI runs.
 
-.PHONY: build test test-redis redis redis-down lint verify verify-redis check run
+.PHONY: build test test-redis redis redis-down lint verify verify-redis load check run
 
 build: ## Build both programs into bin/
 	go build -o bin/ ./cmd/...
@@ -28,7 +28,10 @@ verify: ## Run the real programs and check the request path from outside
 verify-redis: ## The same, through the Redis-backed waiting line (run "make redis" first)
 	REDIS_URL=redis://localhost:6379/0 scripts/local.sh verify
 
-check: lint test verify ## Everything CI runs, except the Redis tests
+load: ## Run the real programs under a k6 load test
+	scripts/local.sh load
+
+check: lint test verify load ## Everything CI runs, except the Redis tests
 
 run: ## Run the gateway and two fake model servers until Ctrl-C
 	scripts/local.sh run
