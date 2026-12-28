@@ -14,8 +14,9 @@ This is the skeleton. One request can travel the whole path, and the seams where
 - With a Redis address in the config, slots are recorded in Redis: a crashed gateway's slots free themselves, and dead letters are kept in a Redis Stream. If Redis goes down, the gateway keeps serving from its own counts.
 - A client that disconnects stops generation on the model server and frees its slot.
 - A model server that fails before any of its reply reached the client is retried on another server, with backoff. The client sees one normal reply.
-- A model server that fails, dies or goes silent mid-reply produces a clear error, never a hung request.
-- Model servers register themselves with the gateway and send a heartbeat every second. One that goes silent is dropped from the list, and one that comes back is listed again.
+- A model server that fails, dies or goes silent mid-reply is hidden from the client too: another server is asked to write on from the part the client already has, and the client gets one whole reply. A tool call is never sent in part. If the reply cannot be finished, the client gets a clear error, never a hung request. Proven on the fake model servers only, not yet on a real model.
+- A model server that keeps failing is set aside for a while, and tried again with one request (a circuit breaker).
+- Model servers register themselves with the gateway and send a heartbeat every second that says whether they are starting, serving or draining. One that goes silent is dropped from the list, and one that comes back is listed again. A draining server gets no new requests and finishes the replies it is writing.
 - Each request goes to the server expected to start its reply soonest: the wait for a slot, plus the time to read what that server has not already cached. An agent's next turn goes back to the server that read the earlier ones.
 - Prometheus metrics from the first request: queue wait, time to first token, tokens, outcomes.
 - A fake model server whose speed, reply length, memory and failures can be changed while it runs.
