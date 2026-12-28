@@ -1,0 +1,58 @@
+# Open design questions
+
+Building the skeleton turned up four decisions the plan leaves open. Each one is Alan's to make. The skeleton does something simple for each so that it runs, and that placeholder is named here so it is not mistaken for a decision. The options and trade-offs are listed without a recommendation, as the plan's design loop asks.
+
+## 1. What is the waiting line made of in Redis?
+
+**Why it comes up.** The plan says "Redis Streams queue with priorities". Two facts make that less obvious than it sounds.
+
+First, a streamed reply flows back over the connection the client opened to one gateway. So a waiting request is never handed to a different worker, the way a job in a classic work queue is. It is more like a ticket at a deli counter: the customer stays at the counter and waits for their number. What Redis holds is the line of tickets, not the work.
+
+Second, the fairness decision needs the line to be reordered. Interactive requests go ahead of swarm requests, sources take turns, waiting raises priority, and small requests are fast-tracked. A Redis Stream is an append-only log in arrival order. It can be read from, but its entries cannot be reordered.
+
+| Option | Good | Costs |
+| --- | --- | --- |
+| **A. Streams with consumer groups**, one stream per priority level | Built-in "pending" list and claiming, which is leases for free. The best-known Redis queue, so it is good interview material | Order inside a stream is fixed. Fair turns, aging and small-first all need reordering, so they must be faked with many streams or done outside Redis. Removing a canceled request from the middle is awkward |
+| **B. Sorted set scored by priority, with Lua scripts** | Any order is possible, because each ticket's score can be recomputed. Canceling is one delete. Taking a slot is one atomic script | Leases are built by hand, with expiring keys and renewal. Less famous than Streams, though a sorted set as a priority queue is a classic pattern too |
+| **C. Both**: a sorted set for the line, a Stream for the dead-letter queue and the event log | Each structure does the job it suits. An append-only log is exactly what a dead-letter queue and an event history want | Two structures to learn, test and keep consistent |
+
+**Placeholder in the skeleton.** No Redis. An in-memory line, first come, first served.
+
+## 2. What happens when a request waits in line longer than the client will wait?
+
+**Why it comes up.** OpenCode gives up if no response headers arrive within 5 minutes, and then waits up to 15 minutes between pieces of a reply (checked on 28 Dec 2026). A request queued behind a busy swarm could wait more than 5 minutes for a slot. OpenCode would treat that as a timeout and retry, up to 3 times.
+
+| Option | Good | Costs |
+| --- | --- | --- |
+| **A. Say nothing until a slot is granted** | Simplest. Every refusal can still be a proper HTTP error (400, 429, 503) | A wait over 5 minutes looks like a timeout. Each retry joins the back of the line again unless the line remembers the request |
+| **B. Answer `200` at once and send keep-alive lines while waiting** | The 5-minute limit never fires. The request keeps its place | After `200` there are no more HTTP errors, so every later failure must be an error event inside the stream. The client cannot tell "queued" from "thinking" |
+| **C. Refuse early**: answer `429` with a retry time when the expected wait is too long | Fast, honest feedback. The line stays short | Something must retry. Whether OpenCode retries a `429` by itself is not confirmed, and an unattended swarm must never need a person to type "continue" |
+
+**Placeholder in the skeleton.** Option A, with no limit on the wait and no limit on the length of the line.
+
+## 3. How does the gateway count a prompt's tokens before any model server has seen it?
+
+**Why it comes up.** Admission is by tokens, so the gateway needs a number before it forwards anything. If the number is too low, a server is overfilled and vLLM starts pausing and recomputing requests. If it is too high, GPU capacity sits idle.
+
+| Option | Good | Costs |
+| --- | --- | --- |
+| **A. Rough estimate**, one token per four bytes | Instant, no dependencies | Off by a wide margin for code and non-English text |
+| **B. Ask a model server** through vLLM's tokenize endpoint | Exact | One extra round trip per request, and the whole prompt is sent twice. It needs a running server, which clashes with scaling to zero |
+| **C. Run the model's tokenizer inside the gateway** | Exact, no round trip | Needs a Go tokenizer that matches this model exactly. Changing models means changing the gateway |
+| **D. Rough estimate, corrected by what servers report** | Cheap and self-correcting: every reply reports the true prompt length, so the gateway can learn its own error | Never exact for any single request |
+
+**Placeholder in the skeleton.** Option A, behind the `tokens.Estimator` interface.
+
+## 4. What does an idempotency key mean for a streamed reply?
+
+**Why it comes up.** The plan asks for "idempotency keys so a retry never runs twice". For a bank transfer the meaning is clear: a repeat with the same key returns the stored result and moves no money. A streamed reply is not stored in version one, because decision 1 says a disconnect stops generation and the request is sent again.
+
+| Option | Good | Costs |
+| --- | --- | --- |
+| **A. No two copies at once.** A request whose key matches one still running replaces it, or is refused | Protects GPU time from duplicate work. Small to build | Does nothing for a repeat that arrives after the first has ended |
+| **B. Cover the gateway's own retries only.** Before the gateway retries on another server, it makes sure the first attempt has stopped. Keys from clients are ignored | Matches what version one can actually promise. No client support needed | A client that resends on its own is treated as new work |
+| **C. Store the reply briefly and replay it** for a repeat with the same key | True idempotency | This is the resumable-streams upgrade that decision 1 put off |
+
+A second part of the question: who makes the key? The client, if OpenCode sends one (not confirmed), or the gateway, from the source and a hash of the request.
+
+**Placeholder in the skeleton.** None. No key is read, and the gateway makes one attempt per request.
