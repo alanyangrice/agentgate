@@ -1,6 +1,6 @@
 # Open design questions
 
-Building and reviewing the skeleton turned up five decisions the plan leaves open. Each one is Alan's to make. The skeleton does something simple for each so that it runs, and that placeholder is named here so it is not mistaken for a decision. The options and trade-offs are listed without a recommendation, as the plan's design loop asks.
+Building and reviewing the skeleton and the pieces after it turned up six decisions the plan leaves open. Each one is Alan's to make. The skeleton does something simple for each so that it runs, and that placeholder is named here so it is not mistaken for a decision. The options and trade-offs are listed without a recommendation, as the plan's design loop asks.
 
 ## 1. What is the waiting line made of in Redis?
 
@@ -68,3 +68,19 @@ A second part of the question: who makes the key? The client, if OpenCode sends 
 | **C. Require it from clients**: configure OpenCode to send it, and refuse or warn on requests without it | True counts, and the gateway still edits nothing | Depends on every client being set up correctly. Whether OpenCode sends it by default is not confirmed |
 
 **Placeholder in the skeleton.** Option A.
+
+## 6. What must the load test measure to pass, and how fast is "promptly"?
+
+**Why it comes up.** The phase 1 exit test says "a k6 load test passes" and "a quick interactive request starts promptly" while a 20-agent swarm fills the servers. Neither says what number makes the test pass or fail. A load test with no limit on waiting passes even when a person's question sits behind the whole swarm, and a limit picked by whoever writes the test is a design decision made by accident.
+
+There is a second snag. k6 reads a streamed reply to its end before the script sees it, so it can time a whole request and not the first token. The gateway does record time to first token, on `/metrics`.
+
+| Option | Good | Costs |
+| --- | --- | --- |
+| **A. A fixed limit**, such as "a person's first token within one second, 95 times in 100" | Simple to say and to check. It is what a service-level objective looks like | The right number depends on the hardware. A limit tuned to fake servers on a laptop means little on a real GPU, and has to be set again in phase 2 |
+| **B. A limit relative to an idle cluster**, such as "no more than twice as slow as with no swarm running" | Travels from fake servers to real ones unchanged. It measures the thing fairness is for | Needs two runs each time. A slow run of the idle case makes the limit looser |
+| **C. A rule about order, not time**: "a person's request never waits behind more than one swarm request" | Tests the fairness rule itself and does not depend on speed at all | It is checked from the waiting line's own records, not from what a client sees. It says nothing about how long that one swarm request takes |
+
+Whichever is chosen, the script can time whole requests with k6, or read first-token times from the gateway's metrics after the run.
+
+**Placeholder.** No limit on waiting. `make load` passes when no request fails, every reply arrives whole, nothing is held afterwards and no model server ran out of memory. It prints how long the swarm's and the person's requests took, so the numbers are on record before a fairness rule changes them.

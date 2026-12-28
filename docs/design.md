@@ -48,7 +48,9 @@ It works like the host at a restaurant. You give your party size, you wait, you 
 
 **9. The in-memory line is a real line, not a mock.** It is correct for one gateway. The plan's decision for a Redis outage is that a single gateway keeps serving from its own slot counts, and this is that bookkeeping. Whether the Redis line falls back to it is for the piece that builds the Redis line. One thing to watch: if the ordering rule (priorities, turns, aging) is written only as Redis scripts, a Redis outage quietly falls back to first come, first served. Writing the ordering once in Go, for both lines to use, avoids that.
 
-**10. The fake model server can be changed while it runs.** Speed, reply length, failing with an error, and dying after N tokens can be set from Go or over HTTP. Tests do not need a special build of the server to break it at a chosen moment, and neither will load tests.
+**10. The fake model server can be changed while it runs.** Speed, reply length, failing with an error, dying after N tokens, failing the way vLLM does and going silent can be set from Go or over HTTP. Tests do not need a special build of the server to break it at a chosen moment, and neither do load tests.
+
+The fake also models a GPU's memory, because admission by tokens cannot be tested against a server that never runs out. Past its limit it pauses the newest request and computes it again later, as vLLM does, and counts the pause. It reports the repeated start of a prompt as cached and reads it in no time. `internal/fakeserver/memory.go` says what is modelled and why. None of it has been checked against a real GPU yet. That is for phase 2.
 
 **11. Metric names are fixed now.** The plan says the "before" numbers cannot be recreated later, so queue wait, time to first token, tokens and outcomes are recorded from the first request, under names that should not change.
 
@@ -68,8 +70,8 @@ These are deliberate gaps, each owned by one of the next pieces.
 | A request's conversation, and how much of its prompt is probably cached | Not on `admission.Request` | Redis waiting line, as a contract change ("small" is judged by the uncached part) |
 | Idempotency keys | None | Open question 4 |
 | A server that just failed is avoided next time | It is tried again | Gateway streaming (`Avoid`), then phase 3 health checks |
-| Memory pressure and prefix cache in the fake server | Not modelled | Fake servers |
-| Load tests (k6) and crash tests | `make verify` kills one server once | Fake servers and failure tests |
+| Failure tests that need retries, timeouts, priorities or Redis | Written as scenarios 6 to 12 in `docs/failures/predictions.md`, not yet as tests | Fake servers and failure tests, as each piece is merged |
+| A model server whose machine vanishes without closing its connections | Cannot be staged on one laptop. `kill -9` still lets the kernel close them | Phase 2 |
 | Prometheus and Grafana containers, dashboards | `/metrics` only | Not assigned yet |
 
 ## Who owns what
