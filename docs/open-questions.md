@@ -197,3 +197,47 @@ A is taken because it is the only one that works alone, and because the failure 
 - *Two gateways.* Each knows only what it sent. The hash makes both choose the same server for a new conversation. A conversation whose turns alternate between gateways is known to each only in part. The second gateway piece decides whether that is enough or the account moves into Redis.
 - *The wait estimate* is simple: the average time a request holds a slot, divided among the busy slots, times the place in line. It ignores that requests on one server finish at different times. No measurement so far shows it matters.
 - *Memory too small for the agents.* With 20 agents and 8,000 tokens of memory per server, 1% is found cached under any rule. There the order of the line, and judging "small" by the uncached part (question 6), would matter more than routing, and adding a server matters most.
+
+## 12. When is a server added, and when is one removed?
+
+**Why it comes up.** The plan asks for three versions of the autoscaler: one that reacts to the wait, one with a setting between cost and speed, and one that predicts from the active agents and how their conversations grow. It says to model it on Redshift. Alan's own idea was to have a server warmed up already, and to use new agents starting as the early signal. He called removing a server the hard part.
+
+**What the code does, and why.** `docs/autoscaling.md` has the rules, the ten loads and the tables. The rules were compared on a simulator, not on GPUs, so the ranking is what to trust and the dollar amounts are not.
+
+| Choice | Taken | Evidence |
+| --- | --- | --- |
+| What to size by | The active agents' conversations, forecast one startup time ahead | 20.3 s a request against 28.3 s for reacting to the wait, and a tenth of the tokens read twice. A full server slows requests before it makes them wait |
+| A warm spare at all times | No | 63% more cost for requests 1% faster |
+| Redshift's `time × cost^weight` as the rule | No, kept as a candidate | Cheaper and slower than the forecast at every setting, and it swings with the quiet period |
+| When to remove a server | When the others could hold every active agent, quiet ones included, for a quiet period of 5 minutes, looking ahead by that long as well | 5 minutes is the shortest quiet period that cost no time. Agents on a 13-minute tool call keep their servers |
+| How to remove it | Drain the server that holds the fewest conversations, one at a time, stop it when its last reply ends or after 5 minutes | No reply was cut on any load |
+| Missing counts | Change nothing, then wait a full quiet period | Not measured. A rule fed zeros would stop every server |
+
+**Still open.**
+
+- *The numbers on a real GPU.* See the last section of `docs/autoscaling.md`.
+- *The dial.* For the forecast it moves the cost and not the speed on these loads. It needs loads recorded from real use to be set properly, or it should go.
+- *How long a quiet agent counts.* Ten minutes, which covers the 13-minute pause in load 6 only with the quiet period on top. Not swept yet.
+- *A drain deadline of 5 minutes* is a placeholder. A reply longer than that is cut and retried.
+
+## 13. From no servers, does the first request wait or is one kept on?
+
+**Why it comes up.** Scaling to zero is in the plan. A server takes minutes to start, so the first request after a quiet spell waits that long, and no rule can remove the wait.
+
+**What the code does.** It scales to zero. `min_servers: 1` keeps one on.
+
+| Option | Good | Costs |
+| --- | --- | --- |
+| **A. Scale to zero** (taken) | Nothing is paid while nothing runs. A question every half hour cost $8 over four hours | Each of those questions waited 182 seconds for its first token |
+| **B. Keep one on always** | A person's first token took 0.8 s on average against 15.6 s | 43% more over the ten loads, and $15 for the same four hours of questions |
+| **C. Keep one on in working hours** | Most of B's benefit when it matters | A schedule to configure. Not built or measured |
+
+**Still open.** Which of these Alan wants day to day. A three-minute wait also runs into question 2: OpenCode gives up on a request that has not answered in five minutes, and today a request that arrives with no server listed is refused at once rather than left to wait. Letting it wait changes a promise the waiting line makes, so that goes in its own pull request.
+
+## 14. What is the spending cap, and what happens at it?
+
+**Why it comes up.** Three GPUs left on by a bug cost about $240 a day. The plan has a hard limit of three servers and no limit in dollars.
+
+**What the code does.** `Decide` takes a cap in dollars and asks for zero servers once it is reached, which beats `min_servers`. Servers drain first, so replies that are running finish, and the bill can pass the cap by what the servers cost while they drain: at most 84 cents with three servers and a 5-minute deadline. No cap is set by default. This is a placeholder.
+
+**Still open.** The amount, and over what period (a day, a month, the life of the credit). What clients are told when the cap has stopped the servers. Whether stopping at the cap should cut running replies to hold the cap exactly.
