@@ -87,9 +87,14 @@ type Stats struct {
 	// TokensHeld is how many tokens the running requests hold in memory
 	// now.
 	TokensHeld int `json:"tokens_held"`
-	// Preemptions is how many times a running request was paused because
-	// memory ran out. Each one costs that request a recompute. vLLM
-	// reports the same count as vllm:num_preemptions_total.
+	// Waited is how many requests could not start when they arrived,
+	// because their prompt did not fit in memory beside the running
+	// requests. They waited inside the server for room.
+	Waited int `json:"waited"`
+	// Preemptions is how many times a running request was stopped because
+	// the replies outgrew memory. Each one costs that request a recompute
+	// from the start. vLLM reports the same count as
+	// vllm:num_preemptions_total.
 	Preemptions int `json:"preemptions"`
 }
 
@@ -147,7 +152,7 @@ func (s *Server) Stats() Stats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := s.stats
-	st.TokensHeld, st.Preemptions = s.memory.held, s.memory.preemptions
+	st.TokensHeld, st.Waited, st.Preemptions = s.memory.held, s.memory.waited, s.memory.preemptions
 	return st
 }
 
@@ -273,8 +278,11 @@ func (s *Server) generate(ctx context.Context, w http.ResponseWriter, req openai
 		perToken = time.Duration(float64(time.Second) / b.TokensPerSecond)
 	}
 
-	// The request's tokens are held in memory from here until it ends.
-	job := s.join()
+	// The request's tokens are held in memory until its reply ends. On a
+	// clean end they are freed before the last events are sent, so that a
+	// caller who sends the next request the moment this one ends finds the
+	// memory free.
+	job := &job{}
 	defer s.leave(job)
 
 	// Only the part of the prompt that is not already cached takes time.
@@ -327,8 +335,8 @@ func (s *Server) generate(ctx context.Context, w http.ResponseWriter, req openai
 			_ = rc.Flush()
 			return errored
 		}
-		// A request that was paused for lack of memory computes
-		// everything it had again before it goes on.
+		// A request that was preempted computes everything it had
+		// again before it goes on.
 		recompute, ok := s.hold(job, 1, pause)
 		if !ok || !pause(read(recompute)) || !pause(perToken) {
 			return canceled
@@ -340,6 +348,7 @@ func (s *Server) generate(ctx context.Context, w http.ResponseWriter, req openai
 		}
 	}
 
+	s.leave(job)
 	usage.CompletionTokens, usage.TotalTokens = n, usage.PromptTokens+n
 	if !req.Stream {
 		writeJSON(w, openai.Chunk{

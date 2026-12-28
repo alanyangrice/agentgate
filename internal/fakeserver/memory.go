@@ -11,23 +11,37 @@ import (
 // "KV cache" in vLLM). Two things about it shape the gateway's design.
 //
 // Running out. Every running request holds its prompt and the reply so
-// far. When the total passes the limit, vLLM does not fail anything and
-// does not cut a reply short. It pauses the newest request, frees what it
-// held, and computes it again from the start once there is room. That is a
-// preemption. Replies still arrive whole, only later, which is why the
-// gateway admits by tokens: a few preemptions are harmless and many are a
-// slow cluster that reports no errors.
+// far. vLLM never fails a request or cuts a reply short for lack of
+// memory. It makes requests wait, in two ways:
+//
+//   - A request starts only when its whole prompt fits, and requests start
+//     in the order they arrived. One that does not fit waits inside the
+//     server, and so does everything behind it.
+//   - When the replies of running requests grow past the limit, the newest
+//     running request is preempted: it gives up everything it held, goes
+//     to the front of that line, and is computed again from the start once
+//     it fits.
+//
+// Replies still arrive whole, only later, and the server reports no error.
+// That is why the gateway admits by tokens: its own line can be reordered
+// and costs nothing, and a line inside the server can not be reordered and
+// costs recomputing.
 //
 // The prefix cache. A prompt that starts the same way as one the server
 // has already read costs time only for the part that is new. The next turn
 // of a conversation repeats everything before it, so it is quick on the
 // server that served the last turn and slow on any other.
 //
+// The rules follow vLLM's scheduler (vllm/v1/core/sched/scheduler.py,
+// read 28 Dec 2026). They have not been checked on a real GPU.
+//
 // Every field is guarded by Server.mu.
 type memory struct {
 	limit       int    // tokens the running requests may hold; 0 means no limit
 	held        int    // tokens the running requests hold now
-	running     []*job // in order of arrival, oldest first
+	running     []*job // in the order they started or resumed, oldest first
+	waiting     []*job // not yet started, or preempted, in the order they will run
+	waited      int
 	preemptions int
 
 	prompts [][]byte // prompts read lately, oldest first
@@ -38,35 +52,19 @@ type memory struct {
 // tell "this server has seen the conversation" from "it has not".
 const rememberedPrompts = 64
 
-// job is one running request's share of memory.
+// job is one request's share of memory.
 type job struct {
-	tokens int  // prompt plus reply so far
-	paused bool // preempted: holds nothing until there is room again
+	tokens    int  // prompt plus reply so far
+	running   bool // holds its tokens in memory; otherwise it is in the line
+	preempted bool // lost its place while running and has to recompute
 }
 
-func (s *Server) join() *job {
-	j := &job{}
-	s.mu.Lock()
-	s.memory.running = append(s.memory.running, j)
-	s.mu.Unlock()
-	return j
-}
-
-func (s *Server) leave(j *job) {
-	s.mu.Lock()
-	m := &s.memory
-	if !j.paused {
-		m.held -= j.tokens
-	}
-	m.running = slices.DeleteFunc(m.running, func(o *job) bool { return o == j })
-	s.mu.Unlock()
-}
-
-// hold adds tokens to j. If memory is full and j is the newest request
-// still running, j is preempted: it frees everything, waits until all of
-// it fits again, and reports how many tokens it then has to recompute.
-// An older request keeps going, so memory can sit a little over the limit
-// until the newest one reaches its next token.
+// hold adds tokens to j and returns once j is running with all of its
+// tokens in memory. The first call, with the prompt, waits for j's turn to
+// start. A later call, with one more reply token, may find that memory is
+// full: then the newest running request is preempted, and if that is j,
+// hold waits for j's turn again and reports how many tokens j has to
+// recompute.
 //
 // pause waits and reports false if the caller went away. hold reports
 // false in that case too.
@@ -75,38 +73,63 @@ func (s *Server) hold(j *job, tokens int, pause func(time.Duration) bool) (recom
 	defer s.mu.Unlock()
 	m := &s.memory
 	j.tokens += tokens
-	m.held += tokens
-	if m.limit == 0 || m.held <= m.limit || !m.newestRunning(j) {
+	switch {
+	case j.running:
+		m.held += tokens
+		// A request alone on the server keeps its memory however large
+		// it grows. There is nobody to give way to.
+		for m.limit > 0 && m.held > m.limit && len(m.running) > 1 {
+			newest := m.running[len(m.running)-1]
+			m.running = m.running[:len(m.running)-1]
+			newest.running, newest.preempted = false, true
+			m.held -= newest.tokens
+			m.waiting = slices.Insert(m.waiting, 0, newest)
+			m.preemptions++
+		}
+	case !j.preempted:
+		m.waiting = append(m.waiting, j) // a new request joins the back
+	}
+	if j.running {
 		return 0, true
 	}
 
-	m.preemptions++
-	j.paused = true
-	m.held -= j.tokens
-	// A request that is alone gets the memory however large it is.
-	// Otherwise it could wait forever for room that will never exist.
-	for m.held > 0 && m.held+j.tokens > m.limit {
+	fits := func() bool {
+		return m.waiting[0] == j && (m.limit == 0 || len(m.running) == 0 || m.held+j.tokens <= m.limit)
+	}
+	if !fits() && !j.preempted {
+		m.waited++
+	}
+	for !fits() {
 		s.mu.Unlock()
-		gone := !pause(5 * time.Millisecond)
+		gone := !pause(2 * time.Millisecond)
 		s.mu.Lock()
 		if gone {
 			return 0, false
 		}
 	}
-	j.paused = false
+	m.waiting = m.waiting[1:]
+	m.running = append(m.running, j)
 	m.held += j.tokens
-	return j.tokens, true
+	j.running = true
+	if j.preempted {
+		j.preempted = false
+		return j.tokens, true
+	}
+	return 0, true
 }
 
-// newestRunning reports whether j arrived after every other request that
-// is not paused.
-func (m *memory) newestRunning(j *job) bool {
-	for _, o := range slices.Backward(m.running) {
-		if !o.paused {
-			return o == j
-		}
+// leave frees everything j holds. It is safe to call more than once.
+func (s *Server) leave(j *job) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := &s.memory
+	if j.running {
+		m.held -= j.tokens
+		j.running = false
 	}
-	return false
+	same := func(o *job) bool { return o == j }
+	m.running = slices.DeleteFunc(m.running, same)
+	m.waiting = slices.DeleteFunc(m.waiting, same)
 }
 
 // cachedPrefix is how many of a prompt's tokens the server already holds,
