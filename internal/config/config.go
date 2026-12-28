@@ -59,6 +59,15 @@ type Upstream struct {
 	// IdleTimeout is how long a model server may send nothing during a
 	// streamed reply before it counts as failed.
 	IdleTimeout time.Duration `yaml:"idle_timeout"`
+	// StallTimeout is the same limit once the server has begun its
+	// reply, when a long silence is no longer the reading of a prompt.
+	StallTimeout time.Duration `yaml:"stall_timeout"`
+	// SetAsideAfter is how many tries in a row must fail on a model
+	// server before it is given no more requests for a while.
+	SetAsideAfter int `yaml:"set_aside_after"`
+	// SetAsideFor is how long that while is the first time. It doubles
+	// each time the server fails the request that tries it afterwards.
+	SetAsideFor time.Duration `yaml:"set_aside_for"`
 }
 
 type file struct {
@@ -162,8 +171,23 @@ func Parse(raw []byte, getenv func(string) string) (Config, error) {
 	if up.IdleTimeout == 0 {
 		up.IdleTimeout = 2 * time.Minute
 	}
+	// Chosen on the fake servers and to be measured again on a real GPU
+	// (docs/open-questions.md, questions 9 and 16).
+	if up.StallTimeout == 0 {
+		// Never longer than the limit it takes over from.
+		up.StallTimeout = min(30*time.Second, up.IdleTimeout)
+	}
+	if up.SetAsideAfter == 0 {
+		up.SetAsideAfter = 3
+	}
+	if up.SetAsideFor == 0 {
+		up.SetAsideFor = 5 * time.Second
+	}
 	if up.MaxAttempts < 1 || up.MaxAttempts > 10 || up.RetryBackoff < 0 || up.IdleTimeout < 0 {
 		return Config{}, errors.New("upstream: max_attempts must be from 1 to 10, and retry_backoff and idle_timeout must not be negative")
+	}
+	if up.StallTimeout < 0 || up.SetAsideAfter < 1 || up.SetAsideFor < 0 {
+		return Config{}, errors.New("upstream: stall_timeout and set_aside_for must not be negative, and set_aside_after must be 1 or more")
 	}
 	if cfg.Admission.ReplyReserveTokens < 0 || cfg.Admission.Headroom < 0 || cfg.Admission.Headroom >= 1 {
 		return Config{}, errors.New("admission: reply_reserve_tokens must be 0 or more and headroom from 0 up to 1")

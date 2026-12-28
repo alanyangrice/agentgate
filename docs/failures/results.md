@@ -2,7 +2,11 @@
 
 > **Stop.** This file says what happened in each scenario of [predictions.md](predictions.md). Write your prediction first.
 
-Observed on 28 Dec 2026 on phase 1 as merged: one gateway, the priority waiting line, up to three tries per request before any reply text, and a limit on how long a model server may stay silent. Scenarios 9, 10 and 12 run with Redis, where the gateway records the slots it holds. Scenarios 1 to 12 otherwise run without it. Scenarios 13 to 19 were added with the second gateway and observed the same day. Times are from one laptop-sized machine and will differ on yours.
+Observed on 28 Dec 2026: one gateway, the priority waiting line, up to three tries per request, and limits on how long a model server may stay silent. Scenarios 9, 10 and 12 run with Redis, where the gateway records the slots it holds. Scenarios 1 to 13 otherwise run without it. Times are from one laptop-sized machine and will differ on yours.
+
+Scenarios 1, 6, 7 and 8 were observed again after failover was added in phase 3, and scenario 13 is new with it. Each of those says what happened before as well, because the difference is the lesson. If you predicted from the phase 1 gateway, compare with the "before" paragraphs.
+
+Scenarios 14 to 20 were added with the second gateway, and observed with failover in place.
 
 <br><br><br><br><br><br><br><br><br><br><br><br><br><br><br><br><br><br><br><br>
 
@@ -10,17 +14,21 @@ Observed on 28 Dec 2026 on phase 1 as merged: one gateway, the priority waiting 
 
 | Client | Saw |
 | --- | --- |
-| The two on the killed server | `200`, the first tokens of the reply, then an `upstream_error` event and the end of the stream with no `[DONE]`, within a few milliseconds of the kill |
-| The two on the other server | Their whole replies, three seconds after they asked, as if nothing had happened |
-| The two waiting in line | Their whole replies, six seconds after they asked. They never saw an error |
+| The two on the killed server | `200` and their whole replies, each token once, 6.2 seconds after they asked. No error |
+| The two on the other server | Their whole replies, 3.1 seconds after they asked, as if nothing had happened |
+| The two waiting in line | Their whole replies, 9.3 seconds after they asked. They never saw an error |
 
-Afterwards the gateway held no slot and no tokens. No client hung.
+Afterwards the gateway held no slot and no tokens. No client hung, and none could tell that a server had died, except by the clock.
 
-**The two that were waiting were sent to the dead server first.** When the killed server's two replies ended, its two slots were freed. The line gave them to the next two requests, because the dead server was now the only one with a free slot, and nothing had taken it off the list. Both were refused at once ("connection refused"). Neither had been sent any of its reply, so the gateway put each one back in line and told the line to avoid the dead server. They waited three seconds for the two replies on the live server to finish, then ran there for three more.
+**The two cut replies were finished by the server that lived.** The gateway had sent each client the first tokens. It asked the other server to write on from exactly those tokens, and joined what came back onto the stream the client was already reading (design note 19). That server was asked to write on twice, and `gateway_reply_resumes_total` went to 2.
 
-**Before the gateway retried, those two failed.** They got `502 upstream_error` within a few milliseconds of the kill, although a healthy server was running. Until something marks a dead server as dead, it swallows every request sent its way, faster than a healthy server could, because failing is quick. This is why the review of the skeleton found that one dead server took the whole gateway down (six of six requests failed).
+**They finished late because the other server was full.** It has two slots, and both were busy until second 3. The two cut replies waited for them, then ran for the three seconds they still needed. Failover moves the work. It does not make capacity: one server now did the work of two.
 
-**Retries hide the dead server. They do not remove it.** A new request is still sent there whenever it is the server with room, or the one the request's conversation prefers, and pays one refused try, which shows as `gateway_server_failures_total` climbing while clients see nothing. Since phase 3 a server that registered itself is dropped from the list after three seconds of silence (design note 15). The servers in this scenario are named in the config file, and those are never dropped. Dropping a server because its requests fail is part of the failover work. The two replies that had already begun cannot be retried without the client noticing, because their first tokens were already sent. Hiding that is the failover work of phase 3.
+**The two that were waiting were sent to the dead server first.** When the killed server's two replies ended, its two slots were free, and nothing had taken it off the list. Both waiting requests were sent there and refused at once ("connection refused"). Neither had been sent any of its reply, so each was put back in line, avoiding the dead server. They ran last, from second 6 to 9.
+
+**After that the dead server got nothing more.** Four tries had failed on it: the two cut replies and the two refusals. Three in a row is the limit, so the gateway set it aside (design note 21). The servers in this scenario are named in the config file and are never dropped for silence, so before, every later request sent its way would have paid for a refused try, for as long as it stayed dead.
+
+**Before failover (phase 1).** The two clients on the killed server saw `200`, the first tokens, then an `upstream_error` event and the end of the stream with no `[DONE]`, within milliseconds of the kill. An agent would have stopped there. The two waiting requests finished at second 6, because the cut replies were not competing with them for the live server.
 
 ## 2. The gateway is killed while replies stream through it
 
@@ -84,37 +92,49 @@ These numbers were measured again after the fake's prompt cache was limited by i
 
 **Almost no preemptions, because replies here are short.** A preemption needs running replies to outgrow memory. In this load a reply is 30 tokens on a prompt of over a thousand, so requests failed to start and only one or two in a run had to be preempted. Long replies on a full server would shift the balance toward preemptions, as in scenario 4.
 
-## 6. A model server fails the way vLLM does
+## 6. Model servers fail the way vLLM does
 
-The client saw `200`, the first five tokens, then an `upstream_error` event that said "the model server failed: it reported: fake server told to fail mid-reply", and the end of the stream with no `[DONE]`. The gateway counted the request as `server_failed` and not as completed. The slot came back.
+**The 12-token reply** arrived whole: `200`, twelve tokens, each once, then `[DONE]`, 0.5 seconds after the client asked. Three tries worked on it. The first server wrote five tokens and failed. The second was asked to write on from those five, wrote five more and failed. The third was asked to write on from ten, wrote the last two and finished. The client saw one reply with one reply ID.
 
-**A healthy connection and a closing `[DONE]` do not make a reply complete.** The model server sent both. The gateway reads every event for an `error` field, and once it has seen one it never passes the server's `[DONE]` on. Before this check existed, the gateway passed the stream through as it came and counted it as completed. A client would have taken five tokens for the whole answer.
+**The 50-token reply** did not: the client saw `200`, fifteen tokens, each once, then an `upstream_error` event that said "the model server failed: it reported: fake server told to fail mid-reply", and the end of the stream with no `[DONE]`. Three tries of five tokens are fifteen, and three tries is the limit. The gateway counted one request completed and one `server_failed`. Every slot came back.
 
-**The gateway did not try again.** Five tokens were already with the client. A second try would write a different reply, and it cannot be glued onto the first five tokens. So the client has to ask again. For an unattended swarm that means the agent must retry by itself when it sees this error event. That has not been checked against real OpenCode yet. It is listed in `docs/design.md`.
+**A healthy connection and a closing `[DONE]` do not make a reply complete.** The model server sent both, every time. The gateway reads every event for an `error` field, and once it has seen one it never passes the server's `[DONE]` on. Without that check a client would take five tokens for the whole answer.
 
-## 7. A model server goes silent in mid-reply
+**Each try makes progress, so the limit on tries is a limit on how broken things may be.** A try that writes on keeps what the tries before it produced. Three servers that each die once cost a reply nothing but time. Servers that die every time, as here, are a broken cluster, and at some point the client has to be told.
 
-With the limit on silence set to 500 ms, the client saw `200`, the first five tokens, and 504 ms after it asked an `upstream_error` event that said "the model server failed: it sent nothing for 500ms". The stream ended with no `[DONE]`. The model server counted one canceled reply and stopped. The slot came back.
+**When it does fail, the client must retry by itself.** For an unattended swarm that means OpenCode has to ask again when it sees this error event. That has not been checked against real OpenCode yet. It is listed in `docs/design.md`.
+
+**Before failover (phase 1).** One server, a 50-token reply: the client saw five tokens and the error event. The gateway did not try again, because a second try would have written a different reply from the start, and the client already held five tokens.
+
+## 7. Model servers go silent in mid-reply
+
+With the limit on silence in mid-reply set to 500 ms, and the limit before a reply begins left at a minute, the client got its whole 12-token reply, 1.6 seconds after it asked: five tokens, a pause, five more, a pause, and the last two with `[DONE]`. Both servers that went silent were told to stop and counted one canceled reply each. Every slot came back.
 
 **Only a clock ends a silence.** The connection was healthy the whole time. The network had nothing to report, and neither side would ever have closed it. Without the limit, the client waits forever and the slot is never freed.
 
-**The limit is a trade-off, and the default is two minutes.** A model server reading a very long prompt also sends nothing until its first token, and so does one that has been preempted. A short limit would cut those off though they are alive. A long limit means a client of a stuck server waits that long before it hears anything. With the default, the client in this scenario would have waited two minutes.
+**The client's wait is the limit, once for each silence.** Two servers went silent, so the reply was late by two limits and the short waits between tries. That is why there are now two limits (design note 14). Before a reply begins, a server may be reading a long prompt, and the limit is two minutes. Once it has begun, a long gap is a hang, and the limit is 30 seconds. With the defaults this client would have waited a minute for its reply. With the single two-minute limit there was before, it would have waited four.
+
+**Giving up on a silent server also stops it.** Dropping the call is what tells the model server to stop generating. A try the gateway has given up on never runs beside the one that replaces it.
+
+**Before failover (phase 1).** One server: the client saw five tokens and, 504 ms after it asked, an `upstream_error` event that said "it sent nothing for 500ms".
 
 ## 8. One of two model servers is broken
 
-| The broken server | Clients | Tries that failed on it |
-| --- | --- | --- |
-| Answers `500` to everything | 12 of 12 got a whole reply | 10 |
-| Accepts requests and never answers (silence limit 300 ms) | 12 of 12 got a whole reply | 2 |
-| Is dead | 12 of 12 got a whole reply | 10 |
+| The broken server | Clients | Tries that failed on it | `GET /debug/servers` afterwards |
+| --- | --- | --- | --- |
+| Answers `500` to everything | 12 of 12 got a whole reply | 4 | `set_aside` |
+| Accepts requests and never answers (silence limit 300 ms) | 12 of 12 got a whole reply | 2 | `serving` |
+| Is dead | 12 of 12 got a whole reply | 4 | `set_aside` |
 
 No client noticed anything except time. Every failure came before any reply text, so the gateway tried the request again on the other server.
 
-**Ten of twelve requests went to the broken server first.** A server that fails fast gives its slot back at once, so it always has room. When two servers have room, a hash of the conversation picks one (design note 16). The twelve clients here send the same prompt, so to the line they are one conversation, and its hash puts the broken server first. With twelve different prompts about half would be expected to try it first. That was not measured. Each of those requests paid for a failed try and a wait of up to a quarter of a second before the next one.
+**Four failures, then the broken server was left alone.** The twelve clients send the same prompt, so to the line they are one conversation, and its hash puts the broken server first. A server that fails fast gives its slot back at once, so it always has room. The third failure in a row set it aside (design note 21). A fourth try was already running there, since the server has two slots. The other requests went straight to the healthy server and paid nothing.
 
-**The silent server spoiled only two tries, and it is still the worst of the three.** Its two slots stayed taken by the two requests that were stuck on it, so the line sent everyone else to the healthy server. But those two clients waited out the whole limit on silence before their second try. Here that was 300 ms. With the default it is two minutes.
+**The silent server spoiled only two tries, and it is still the worst of the three.** Its two slots stayed taken by the two requests that were stuck on it, so the line sent everyone else to the healthy server, and it never reached three failures. But those two clients waited out the whole limit on silence before their second try. Here that was 300 ms. With the default it is two minutes, because no reply had begun.
 
-**What is missing is the same as in scenario 1.** The gateway learns that a server is broken one failed try at a time and forgets it for the next request. Health checks are phase 3.
+**Set aside is not forever.** After five seconds one request is sent to try the server, on a single slot. If it fails, the server rests for ten seconds, then twenty, then forty. If it works, the server is back. The broken servers here would cost one failed try every forty seconds for as long as they stay broken.
+
+**Before failover (phase 1).** Ten of the twelve requests failed on the broken server first in the `500` and dead cases, and each paid for a failed try and a wait of up to a quarter of a second. The gateway learned that a server was broken one failed try at a time and forgot it for the next request.
 
 ## 9. Every model server fails every request
 
@@ -188,11 +208,31 @@ The model servers stopped generating as soon as the gateway died, as in scenario
 
 **A short lease has its own danger.** A gateway that is alive but stalls for longer than the lease looks dead. Its slots are given away while it is still using them, and the server is overfilled. How long the lease should be is open question 7.
 
+## 13. A model server is killed at three points of a reply
+
+The reply is 10 tokens of text and then a tool call that the model server sends in 20 pieces.
+
+| Killed | The client saw | Behind it |
+| --- | --- | --- |
+| While it read the prompt, before any reply | The whole reply, 3.7 seconds after it asked | The request was sent again as it came. The other server read the prompt from the start |
+| In the middle of the text, with 5 tokens sent | The whole reply, 1.7 seconds after it asked: ten tokens, each once, then the tool call | The other server was asked to write on from the five tokens |
+| In the middle of the tool call, with all the text sent | The whole reply, 2.1 seconds after it asked: ten tokens, then the tool call, once and complete | The other server was asked to write on from the ten tokens. It wrote the call again from its first piece |
+
+Each time the client got `200`, one reply, `[DONE]` and no error. The gateway counted one completed request and held nothing afterwards.
+
+**The client never held half a tool call.** When the server died in the middle of the call, some of its pieces had already reached the gateway. None had reached the client. The gateway holds a call back from its first piece until the reply's finish event (design note 20). So the client had ten tokens of text and nothing else, which is a state another server can carry on from. Half a call is not: no server can be asked to finish one, and an agent that ran one would run a command with half its arguments.
+
+**What it costs is the look of typing.** A client sees text appear as it is written, and a tool call all at once. An agent does nothing with a call until it is whole, so nothing is lost.
+
+**The kill before the first token cost the most time, and is the oldest trick.** Nothing had been sent, so the request simply went again (phase 1 did this already). All the reading the dead server had done was lost.
+
+**This is the fake.** The fake server writes on from a partial reply because it was written to. Whether a real model does it cleanly, in the middle of a sentence, after thinking, and into a tool call, is checked in phase 2 (open question 15).
+
 ## Two gateways
 
-The answer to the question before scenario 13: the first gateway in the front door's list answers every request, and the second answers none while the first is healthy. The test checks that the standby has handled nothing.
+The answer to the question before scenario 14: the first gateway in the front door's list answers every request, and the second answers none while the first is healthy. The test checks that the standby has handled nothing.
 
-## 13. One of two gateways is killed under load
+## 14. One of two gateways is killed under load
 
 | Client | Saw |
 | --- | --- |
@@ -204,11 +244,11 @@ No model server ran more than two replies at once, and nothing was held afterwar
 
 **A request that has been sent nothing can change gateways unseen.** The gateway sends no status and no text until the first text of a reply exists (design note 13). So when its connection broke, the front door still had the whole request and sent it to the second gateway. The client only waited longer.
 
-**A reply that has begun cannot.** Part of it is already with the client. The front door ends it the way the gateway ends a reply when a model server dies, so the client can tell it from a whole one.
+**A reply that has begun cannot.** Part of it is already with the client. The front door ends it with the error event the gateway uses for a reply it cannot finish, so the client can tell it from a whole one. Compare scenario 13: a gateway carries a reply on when a model server dies, and the front door does not do that when a gateway dies. The client has to ask again.
 
 **With Redis, the takeover waits for the lease.** The dead gateway's four slots stayed booked in Redis for the two-second lease, as in scenario 12, so the four moved requests waited two seconds longer. With the default lease that is up to fifteen seconds. Without Redis the second gateway knows nothing of the dead one's slots, and the model servers were free the moment it died.
 
-## 14. The killed gateway comes back
+## 15. The killed gateway comes back
 
 The request sent the moment the first gateway was up again was still answered by the second. The front door went back to the first gateway 250 ms after it started, which is three health checks 100 ms apart. The three-second reply running through the second gateway finished whole, there. With Redis, the first gateway started by counting one slot in use: the one the second gateway held.
 
@@ -218,7 +258,7 @@ The request sent the moment the first gateway was up again was still answered by
 
 **The slot count is the one thing the two share.** For a moment both gateways held requests. Redis is what told the first gateway that a slot was taken by a reply it had never seen.
 
-## 15. A gateway freezes under load
+## 16. A gateway freezes under load
 
 Nothing broke, so no client found out by itself. The front door did, by its health checks: two in a row got no answer, 260 ms after the freeze. Then:
 
@@ -231,17 +271,17 @@ When the gateway was allowed to run on, it found its clients gone and gave back 
 
 **Silence needs a clock.** A killed process has its connections closed for it by the operating system. A frozen one, or one whose machine has dropped off the network, closes nothing. Only something that expects an answer by a certain time can tell. Here that is the health check.
 
-**Refusing and saying nothing are told apart.** A gateway that refuses a check has stopped, or is stopping (scenario 19), and its replies end or finish by themselves. Only one that says nothing has its running replies ended by the front door, because they would otherwise wait for ever.
+**Refusing and saying nothing are told apart.** A gateway that refuses a check has stopped, or is stopping (scenario 20), and its replies end or finish by themselves. Only one that says nothing has its running replies ended by the front door, because they would otherwise wait for ever.
 
-**The model servers were filled twice for a moment: one ran 4 replies with 2 slots.** A frozen gateway cannot hang up on the model servers, so they went on generating its four replies for nobody. Without Redis the second gateway knew nothing of them and started the four moved requests at once. With Redis the frozen gateway's list kept the slots booked, but only for the lease of two seconds, and the replies it could no longer renew for were not quite done. This is the dangerous side of the lease from scenario 12, seen for real. No reply was lost. The servers were slower for as long as the orphaned replies ran. A longer lease closes the gap and makes scenario 13 slower (open question 7).
+**The model servers were filled twice for a moment: one ran 4 replies with 2 slots.** A frozen gateway cannot hang up on the model servers, so they went on generating its four replies for nobody. Without Redis the second gateway knew nothing of them and started the four moved requests at once. With Redis the frozen gateway's list kept the slots booked, but only for the lease of two seconds, and the replies it could no longer renew for were not quite done. This is the dangerous side of the lease from scenario 12, seen for real. No reply was lost. The servers were slower for as long as the orphaned replies ran. A longer lease closes the gap and makes scenario 14 slower (open question 7).
 
-## 16. A model server dies while two gateways run
+## 17. A model server dies while two gateways run
 
 Both gateways dropped the dead server from their lists within the drop time of one second, each on its own. The request sent to each gateway got a whole reply from the server that was left.
 
 **Neither gateway tells the other, and neither asks Redis.** Every model server sends its heartbeat to every gateway. Each gateway notices the silence by itself. So the list of servers survives a Redis outage, and the standby gateway already has it when it takes over.
 
-## 17. Redis stops while two gateways run
+## 18. Redis stops while two gateways run
 
 | Step | Saw |
 | --- | --- |
@@ -255,13 +295,13 @@ Both gateways dropped the dead server from their lists within the drop time of o
 
 **Nothing is repaired when Redis returns.** Each gateway asks now and then whether Redis is back, and its next call writes its whole list there again.
 
-## 18. Both gateways are used at once
+## 19. Both gateways are used at once
 
 All 24 replies arrived whole, and no model server ran more than two at once.
 
 **The hard limit holds across gateways, the order does not.** Taking a slot is one step inside Redis, so two gateways can never both take the last one. But there are two lines here, and each is fair only inside itself. Between a request waiting at one gateway and a request waiting at the other, it is whoever asks Redis first. That is why the front door uses one gateway at a time (design note 23).
 
-## 19. The gateway in use is told to stop, as for a planned restart
+## 20. The gateway in use is told to stop, as for a planned restart
 
 | Client | Saw |
 | --- | --- |
@@ -273,7 +313,7 @@ No client saw an error. The first gateway ended by itself once its four replies 
 
 **Told to stop is not the same as killed.** A gateway that gets `SIGTERM` closes its door to new connections and finishes the replies it has begun. The front door sees the closed door, sends new requests to the other gateway, and leaves the running replies alone.
 
-**The waiting requests are moved, because they can be.** They had been sent nothing, so the front door took them to the second gateway, as in scenario 13. Left where they were, they would have had no future: a stopping gateway takes no heartbeats, so it soon lists no model server.
+**The waiting requests are moved, because they can be.** They had been sent nothing, so the front door took them to the second gateway, as in scenario 14. Left where they were, they would have had no future: a stopping gateway takes no heartbeats, so it soon lists no model server.
 
 **So the gateways can be upgraded one at a time while agents run.** Compare scenario 2, where the only gateway was killed and every client lost its request.
 

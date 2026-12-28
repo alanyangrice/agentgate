@@ -6,11 +6,13 @@ Do not open these until you have written your prediction, because they give the 
 
 - [results.md](results.md), the observed results
 - `test/failure/failure_test.go` and `test/failure/two_gateways_test.go`, the tests themselves
-- notes 23 to 25 of [the design notes](../design.md), for scenarios 13 to 19
+- notes 23 to 25 of [the design notes](../design.md), for scenarios 14 to 20
 
 Every command prints what it does and what each client saw. The first run takes about a minute, because it builds the programs with the race detector.
 
-Scenarios 9, 10, 12, 17 and 18 need Redis. Start one with `make redis`. Without `REDIS_URL` those five are skipped. Scenarios 13, 14, 15 and 19 run twice, without Redis and with it, and the second run is skipped without `REDIS_URL`.
+Scenarios 9, 10, 12, 18 and 19 need Redis. Start one with `make redis`. Without `REDIS_URL` those five are skipped. Scenarios 14, 15, 16 and 20 run twice, without Redis and with it, and the second run is skipped without `REDIS_URL`.
+
+Scenarios 1, 6, 7 and 8 changed on 28 Dec 2026, when the gateway learned to hide a failing model server (phase 3). Scenario 13 is new. If you had already written a prediction for one of the four, keep it: the results say what happened before the change as well.
 
 ## Scenarios
 
@@ -18,10 +20,11 @@ Scenarios 9, 10, 12, 17 and 18 need Redis. Start one with `make redis`. Without 
 
 Two model servers with two slots each. Six clients ask at once, so four replies are streaming and two requests wait in line. Each reply takes three seconds. One model server is then killed with `kill -9`.
 
-- What do the two clients whose replies came from the killed server see?
+- What do the two clients whose replies came from the killed server see? They already hold the first tokens of their replies.
 - What do the two clients on the other server see?
 - What happens to the two requests that were waiting in line?
-- What does the gateway hold afterwards?
+- In what order do the six finish, and how long does each take?
+- What does the gateway do about the dead server afterwards?
 
 Your prediction:
 
@@ -87,13 +90,13 @@ make load
 FAKE_CACHE_TOKENS=4000 make load
 ```
 
-### 6. A model server fails the way vLLM does
+### 6. Model servers fail the way vLLM does
 
-One model server. A client asks for a 50-token reply. After 5 tokens the server sends an error event and then still ends the stream with `[DONE]`, on a healthy connection. This is what vLLM does when a request fails inside it.
+Two model servers. Each one fails five tokens into whatever it is asked to write: it sends an error event and then still ends the stream with `[DONE]`, on a healthy connection. This is what vLLM does when a request fails inside it. A request gets three tries. A client asks for a 12-token reply, and then for a 50-token reply.
 
-- What should the client see, and how does it tell this from a complete reply?
-- What does the gateway count the request as?
-- What can the gateway do about it by itself?
+- What does the client see for the 12-token reply? How many tries work on it, and what is each one asked?
+- What does the client see for the 50-token reply, and how does it tell this from a complete reply?
+- What does the gateway count each request as?
 
 Your prediction:
 
@@ -101,13 +104,13 @@ Your prediction:
 go test ./test/failure -run TestModelServerFailsMidReplyTheWayVLLMDoes -v
 ```
 
-### 7. A model server goes silent in mid-reply
+### 7. Model servers go silent in mid-reply
 
-One model server. After 5 tokens it sends nothing more and keeps the connection open. The gateway's limit on silence is set to half a second for the test. The default is two minutes.
+Two model servers. Each one sends five tokens of whatever it is asked to write, then nothing more, and keeps the connection open. For the test, the gateway's limit on silence in the middle of a reply is set to half a second, and its limit before a reply begins to a minute. The defaults are 30 seconds and two minutes. A client asks for a 12-token reply.
 
-- How long does the client wait, and what ends the wait?
-- What is the model server told?
-- What happens to the slot?
+- What does the client see, and how long does it take?
+- What are the silent model servers told?
+- How long would it take with the default limits?
 
 Your prediction:
 
@@ -117,10 +120,10 @@ go test ./test/failure -run TestModelServerGoesSilentMidReply -v
 
 ### 8. One of two model servers is broken
 
-Two model servers, and twelve requests at once. One server is healthy. The other is broken in one of three ways: it answers `500` to everything, it accepts requests and never answers, or it is dead.
+Two model servers with two slots each, and twelve requests at once. One server is healthy. The other is broken in one of three ways: it answers `500` to everything, it accepts requests and never answers, or it is dead.
 
 - What do the twelve clients see in each case?
-- How many tries land on the broken server?
+- How many tries land on the broken server in each case, and what stops more from landing there?
 - Which of the three would cost clients the most time with the default settings?
 
 Your prediction:
@@ -190,15 +193,30 @@ Your prediction:
 REDIS_URL=redis://localhost:6379/0 go test ./test/failure -run TestGatewayKilledWhileItsSlotsAreInRedis -v
 ```
 
+### 13. A model server is killed at three points of a reply
+
+Two model servers and one client. The reply is 10 tokens of text followed by a tool call, which the model server sends in 20 pieces: first the call's name, then its arguments a few characters at a time. The server that is writing the reply is killed with `kill -9`. The test does this three times: while the server is still reading the prompt, in the middle of the text, and in the middle of the tool call.
+
+- What does the client hold at the moment of each kill?
+- What does the client see in the end, each time?
+- What is the other server asked to do, each time?
+- In the third case some pieces of the tool call had already left the model server. Where are they?
+
+Your prediction:
+
+```
+go test ./test/failure -run TestModelServerKilledAtThreePointsOfAReply -v
+```
+
 ## Two gateways
 
-Scenarios 13 to 19 run two gateways. Clients talk to a small program on their own machine, the front door, which passes each request to a gateway. It is given the two gateways in order, and it checks each one's health every 100 ms in these tests. Every model server sends its heartbeats to both gateways. Where Redis is used, the lease is two seconds.
+Scenarios 14 to 20 run two gateways. Clients talk to a small program on their own machine, the front door, which passes each request to a gateway. It is given the two gateways in order, and it checks each one's health every 100 ms in these tests. Every model server sends its heartbeats to both gateways. Where Redis is used, the lease is two seconds.
 
 Before you start: both gateways are healthy. Which one answers a request?
 
 Your prediction:
 
-### 13. One of two gateways is killed under load
+### 14. One of two gateways is killed under load
 
 Two model servers with two slots each. Eight clients ask at once through the front door, so four replies are streaming and four requests wait in line. Each reply takes two seconds. The gateway that is serving them is killed with `kill -9`.
 
@@ -213,7 +231,7 @@ Your prediction:
 REDIS_URL=redis://localhost:6379/0 go test ./test/failure -run TestOneOfTwoGatewaysKilledUnderLoad -v
 ```
 
-### 14. The killed gateway comes back
+### 15. The killed gateway comes back
 
 The first gateway has been killed, and a client's three-second reply is running through the second. The first gateway is started again.
 
@@ -227,9 +245,9 @@ Your prediction:
 REDIS_URL=redis://localhost:6379/0 go test ./test/failure -run TestKilledGatewayComesBack -v
 ```
 
-### 15. A gateway freezes under load
+### 16. A gateway freezes under load
 
-The same load as scenario 13. This time the gateway is not killed. Its process is stopped where it stands (`kill -STOP`): every connection stays open, nothing is refused, and it says nothing. Later it is allowed to run on.
+The same load as scenario 14. This time the gateway is not killed. Its process is stopped where it stands (`kill -STOP`): every connection stays open, nothing is refused, and it says nothing. Later it is allowed to run on.
 
 - How does anything find out, when no connection breaks?
 - What do the four clients whose replies were streaming see? And the four that were waiting?
@@ -242,7 +260,7 @@ Your prediction:
 REDIS_URL=redis://localhost:6379/0 go test ./test/failure -run TestGatewayFreezesUnderLoad -v
 ```
 
-### 16. A model server dies while two gateways run
+### 17. A model server dies while two gateways run
 
 Two model servers and two gateways, no Redis. One model server is killed with `kill -9`. Then one request is sent straight to each gateway.
 
@@ -255,7 +273,7 @@ Your prediction:
 go test ./test/failure -run TestModelServerDiesWithTwoGateways -v
 ```
 
-### 17. Redis stops while two gateways run
+### 18. Redis stops while two gateways run
 
 Two model servers with two slots each, and replies of one second. Redis stops. Then, in order:
 
@@ -273,7 +291,7 @@ Your prediction:
 REDIS_URL=redis://localhost:6379/0 go test ./test/failure -run TestRedisStopsWithTwoGateways -v
 ```
 
-### 18. Both gateways are used at once
+### 19. Both gateways are used at once
 
 Redis is up. Twelve clients ask the first gateway directly and twelve ask the second, at the same time. Replies take half a second.
 
@@ -286,14 +304,14 @@ Your prediction:
 REDIS_URL=redis://localhost:6379/0 go test ./test/failure -run TestBothGatewaysUsedAtOnce -v
 ```
 
-### 19. The gateway in use is told to stop, as for a planned restart
+### 20. The gateway in use is told to stop, as for a planned restart
 
-The same load as scenario 13: four replies streaming, four requests waiting in line. The gateway is told to stop with `kill -TERM`, the way a supervisor asks before an upgrade. Four more clients ask while it is stopping.
+The same load as scenario 14: four replies streaming, four requests waiting in line. The gateway is told to stop with `kill -TERM`, the way a supervisor asks before an upgrade. Four more clients ask while it is stopping.
 
 - What do the four clients whose replies were streaming see?
 - What do the four that were waiting see?
 - Who answers the four new requests?
-- How is this different from scenario 13, and why can it be?
+- How is this different from scenario 14, and why can it be?
 
 Your prediction:
 

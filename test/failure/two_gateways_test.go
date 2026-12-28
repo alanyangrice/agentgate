@@ -66,7 +66,7 @@ func wantHalfCutHalfWhole(t *testing.T, c *cluster, replies <-chan reply, replyT
 	}
 }
 
-// Scenario 13. One of two gateways is killed while it serves 4 replies and
+// Scenario 14. One of two gateways is killed while it serves 4 replies and
 // holds 4 more requests in line.
 //
 // What must hold: no client hangs. A request that had not begun its reply
@@ -100,7 +100,7 @@ func TestOneOfTwoGatewaysKilledUnderLoad(t *testing.T) {
 	})
 }
 
-// Scenario 14. The killed gateway is started again while the second one is
+// Scenario 15. The killed gateway is started again while the second one is
 // in the middle of a reply.
 //
 // What must hold: the front door goes back to the first gateway once it
@@ -151,7 +151,7 @@ func TestKilledGatewayComesBack(t *testing.T) {
 	})
 }
 
-// Scenario 15. A gateway freezes: its process is stopped where it stands,
+// Scenario 16. A gateway freezes: its process is stopped where it stands,
 // with every connection still open. Nothing is refused and nothing is
 // closed. It just says nothing.
 //
@@ -187,7 +187,7 @@ func TestGatewayFreezesUnderLoad(t *testing.T) {
 	})
 }
 
-// Scenario 16. A model server dies while two gateways run.
+// Scenario 17. A model server dies while two gateways run.
 //
 // What must hold: both gateways had it on their list by its own
 // heartbeats, and both drop it. Neither depends on the other, or on Redis,
@@ -210,7 +210,7 @@ func TestModelServerDiesWithTwoGateways(t *testing.T) {
 	}
 }
 
-// Scenario 17. Redis stops while two gateways run.
+// Scenario 18. Redis stops while two gateways run.
 //
 // What must hold, with clients going through the front door: nothing
 // changes. One gateway is in use, so its own counts are all the counts
@@ -290,7 +290,7 @@ func TestRedisStopsWithTwoGateways(t *testing.T) {
 	c.wantNothingHeld()
 }
 
-// Scenario 18. Clients skip the front door and use both gateways at once,
+// Scenario 19. Clients skip the front door and use both gateways at once,
 // with Redis up.
 //
 // What must hold: the two gateways share the model servers' slots through
@@ -319,7 +319,7 @@ func TestBothGatewaysUsedAtOnce(t *testing.T) {
 	c.wantNothingHeld()
 }
 
-// Scenario 19. The gateway in use is told to stop (SIGTERM), as before a
+// Scenario 20. The gateway in use is told to stop (SIGTERM), as before a
 // planned restart, while it serves 4 replies and holds 4 more requests in
 // line.
 //

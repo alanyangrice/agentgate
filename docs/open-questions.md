@@ -88,6 +88,8 @@ A second part of the question: who makes the key? The client, if OpenCode sends 
 
 **Since retries were added (28 Dec 2026).** Option B, in its simplest form, because it adds no code beyond the retries themselves and rules nothing out. No key is read from the client. The gateway retries only when none of the reply has reached the client, and before it retries it drops its call to the failed server, which makes that server stop generating. So the gateway's own retry never runs beside the try it replaces, and a client never receives two replies. Two things this does not do: the gateway does not wait for proof that the first server stopped, and a client that sends the same request again is treated as new work.
 
+**Since failover was added (28 Dec 2026).** Still option B. The gateway now also tries again after part of the reply has reached the client, and the same holds: the failed try's call is dropped before the next one starts, and the next server is asked only for the part the client does not have (question 15), so no token is generated for the client twice. Option C, storing a reply to replay it, is still not built. Failover removes the most common reason to want it: a reply cut off by a server dying no longer has to be asked for again.
+
 ## 5. Should the gateway ask the model server for token counts on the client's behalf?
 
 **Why it comes up.** A model server reports its true token counts, including how much of the prompt came from its cache, only when the request says `stream_options.include_usage`. If the client does not ask, the gateway's metrics are estimates and the cache count stays at zero. The plan wants tokens and cache use recorded from the first request, because the "before" numbers cannot be recreated later.
@@ -174,6 +176,12 @@ Open alongside it: how many tries (more tries hide more failures, and hold the c
 
 **Placeholder.** Option A with these numbers, all in the `upstream:` block of the config file so they can be changed without touching code: 3 tries; a silence limit of 2 minutes on streamed replies; a wait before the second try of at most 250 ms, doubling for each later try, with a random part cut off. An unstreamed reply has no limit of its own and ends only when the server answers or the client leaves. Connecting to a server uses Go's default limit of 30 seconds.
 
+**Since failover was added (28 Dec 2026): option B.** Chosen by Claude on the reasoning below, not measured, and Alan's to overrule. There are now two limits: `idle_timeout`, 2 minutes, until a try sends its first piece of output, and `stall_timeout`, 30 seconds, from then on. The reason is what a hang in mid-reply now costs. Before, it ended in an error either way. Now the reply is carried on by another server (question 15), and the client waits for as long as the hang takes to notice. Two minutes of nothing in the middle of a reply is long enough for a person to give up, and a third of OpenCode's patience for a whole reply.
+
+Why 30 seconds and not 2: the one known reason for a healthy server to pause in mid-reply is vLLM's preemption. When its memory fills, it stops the newest running request and later computes that request's whole prompt again, in silence. For a 100,000-token conversation read at 5,000 tokens a second that is 20 seconds. The gateway admits by tokens so that this should not happen, and 30 seconds leaves room for it when it does. Giving up too early is the worse mistake of the two: the reply is still carried on, and the long prompt is read a second time on another server. For comparison, Envoy's limit on a silent stream is 5 minutes by default and nginx's is 60 seconds, and both guard against a dead peer only, with nothing to gain from noticing sooner.
+
+Still open here: both numbers on a real GPU, where the pause of a preempted request can be measured (phase 2). Option C, scaling the first limit to the prompt's length, which needs the measured reading speed. A limit on connecting, and on an unstreamed reply: neither can be staged on one machine, where a dead server refuses at once, so neither was changed.
+
 ## 10. How does the gateway learn which model servers are alive?
 
 **Why it comes up.** With one fixed list in a config file, a server that dies is tried again and again, and a new server needs a gateway restart. Phase 3 asks for servers that register themselves, send heartbeats, and are dropped when they die.
@@ -187,6 +195,8 @@ Open alongside it: how many tries (more tries hide more failures, and hold the c
 | **C. Both**: heartbeats to join, polls to stay | Catches a server that is alive and unreachable | Two mechanisms and two sets of numbers |
 
 A is taken because it is the only one that works alone, and because the failure B adds, a server that heartbeats and cannot serve, already shows up as failed requests, which the failover piece has to handle anyway.
+
+**Since failover was added (28 Dec 2026).** It does handle it: a server whose requests keep failing is set aside, whatever its heartbeats say (question 16). And a heartbeat now carries the server's state, so being heard from is no longer the same as being sent requests (question 17).
 
 **Still open.**
 
@@ -268,6 +278,118 @@ A is taken because it is the only one that works alone, and because the failure 
 
 **Still open.** The amount, and over what period (a day, a month, the life of the credit). What clients are told when the cap has stopped the servers. Whether stopping at the cap should cut running replies to hold the cap exactly.
 
+## 15. What does the gateway do when a model server dies in the middle of a reply?
+
+**Why it comes up.** Alan's requirement is that an agent working alone never needs a person to type "continue". OpenCode takes a reply that is cut off as final. The plan proposes: resume the reply on another server by sending the prompt with the partial reply attached and asking vLLM to continue, hold tool calls in the gateway until they are complete, and if that fails, end with an error that OpenCode retries by itself.
+
+**What the code does, and why.** The plan's proposal, built as proposed (design notes 19 and 20). What was checked first is whether vLLM can do it, in its source on 28 Dec 2026: `continue_final_message` makes the server write on from the last message and send only the new part, it is refused unless `add_generation_prompt` is sent as false, and an assistant message's `reasoning` field is read and given to the chat template. The fake servers follow the same rules, refusals included.
+
+| Choice | Taken | Evidence, or the reason where nothing was measured |
+| --- | --- | --- |
+| A reply cut off after text | Another server writes on from the text | On the fakes, a server killed in mid-text, in mid-tool-call and before the first token: the client held one whole reply each time (`TestModelServerKilledAtThreePointsOfAReply`). The alternative, an error for the client to retry, depends on every client retrying, and regenerates the whole reply |
+| A reply cut off while the model is only thinking | The next server gets the request unchanged and thinks again | Reasoned, not measured. See below |
+| A tool call | Held back from its first piece until the reply's finish event | Half a call cannot be continued by any server and cannot be used by the client. The cost is that a call arrives in one burst and not as it is typed |
+| The server that writes on | Any server but the one that failed, chosen by the ordinary routing rule | The partial reply is new to every server, so none has an edge beyond the cached prompt |
+| How many times | Each try counts toward `max_attempts` (3), whether it starts over or writes on | One number to explain. A reply too long for three dying servers ends with the error event |
+| The next server refuses to write on | Error event for the client, no third server, and not counted against that server | Servers run the same vLLM, so the next one would refuse too. If that stops being true, try the others |
+| The token counts at the end | Rewritten for the whole reply. Everything the client was sent is reply, thoughts that were thrown away included. What the last server was handed is taken off its prompt count | A client that reads the counts must not see part of its reply counted as prompt. What is sent and what is handed over are counted apart, because they differ once a try has died thinking: its thoughts went to the client and to no server (found in review) |
+| The client's cap on the reply | Lowered by what is handed to the next server. Thoughts that were thrown away do not count against it | The client then gets the reply one healthy server would have written. The other choice, counting everything the client was sent, cuts an answer short because a server died, which is the failure showing. The cost: more tokens are generated than the cap, at most one try's thinking for each try that died thinking |
+
+**While the model is thinking: the three options.**
+
+| Option | Good | Costs |
+| --- | --- | --- |
+| **A. Think again from the start** (taken) | The answer rests on a whole thought. Nothing depends on how a model's template treats a half thought | The client is shown the thinking twice. The time spent thinking is lost |
+| **B. Hand the half thought over** in the assistant message's `reasoning` field and ask the server to write on | No time lost | vLLM's templates put that field inside closed thinking marks, so the model would treat half a thought as finished and answer from it. The answer could be worse and nothing would show it |
+| **C. Hold all thinking back** until the first text, as tool calls are held | The client never sees thinking twice | A client that shows thinking as it happens would show nothing for the whole thinking time, which can be most of a reply |
+
+A is taken because B risks a wrong answer silently and C makes every healthy reply worse to tidy a rare one. If real OpenCode handles repeated thinking badly, C for thinking is the fallback.
+
+**What is not known until phase 2**, because it needs a real model and none of it can be seen on a fake:
+
+- *Does the model write on cleanly?* The join is in the middle of a sentence or a line of code. A real tokenizer may split the text differently when it reads it back than when it wrote it, and the first new token may repeat or drop a space. The exit test for phase 2: cut a real reply at many points and compare the joined text with an uncut one.
+- *After thinking.* The request to write on carries the earlier reasoning. Whether Muse Glimmer's template then continues the answer, or starts thinking again, or treats the text as thinking, has to be seen. vLLM decides whether the thinking is over by looking at the prompt for the model's end-of-thinking mark.
+- *Into a tool call.* The model is asked to write on from text and is expected to go on to the tool call it was about to make. With a grammar-constrained tool format it may not be able to start one in mid-message.
+- *Tokens against events.* The gateway counts one token for each event it sent. vLLM puts several tokens in one event when its reader falls behind, which is when servers are busy. The gateway then counts too few: the total may pass the client's cap by a few tokens, and the counts the client is told move a few tokens from reply to prompt (their sum stays right). Exact counts need the server's running count in every event, which is question 5.
+- *Whitespace at the join.* To continue a final message, the transformers library renders the chat template with a marker at the end of the message and cuts there. If the template trims the message, as many do, it also strips the whitespace before the marker. A reply cut just after a newline or an indent would then be continued from before that whitespace, and the client could get it twice. The fake cannot show this. It does now refuse text that is not an exact start of its reply, so every test checks the text handed over, to the last space. A candidate fix, if the real template does this: hold trailing whitespace back until the next piece, so that what the client holds never ends in whitespace.
+- *OpenCode and the error event.* When resuming fails, the plan relies on OpenCode retrying by itself on the gateway's error event. Still unchecked (design note 7).
+
+**Still open.**
+
+- *A different sample.* The second server continues with its own random choices. For a client that is the same as one server writing the whole reply. It does mean a reply cannot be reproduced from a seed across a failover.
+- *An unstreamed reply* that fails is sent again from the start, since the client has seen none of it. That costs time on a long reply and is otherwise invisible.
+- *A cap on resumes of their own.* Not built. `max_attempts` covers it.
+- *One token over the cap.* If a server dies when the cap is exactly used up and before it has said so, the next server is asked for one token, since a server refuses a cap of zero. The client gets one token more than it asked for. The gateway could end the reply itself with `length`. Not built: it is one token, in a rare case.
+- *A client that itself asks for its message to be written on* (`continue_final_message` with an assistant message last). The request to carry on then ends with two assistant messages, the client's and the gateway's. A server continues only the last, and some templates refuse two in a row, which the client would see as the error event. Merging the text into the client's message would be right. OpenCode does not send this.
+- *Finish event sent, token counts lost.* If a server dies between its finish event and its token counts, the gateway closes the reply and a client that asked for counts gets none.
+- *Thoughts that come after text* are handed over as one block of thoughts and one of text, so their order is lost. Rare.
+
+## 16. When does the gateway stop sending requests to a server that keeps failing?
+
+**Why it comes up.** The plan asks for circuit breakers and gives no numbers. Without one, a server that sends heartbeats and fails every request, or a server named in the config file, costs every request sent there a failed try, for as long as it is broken.
+
+**What the code does, and why.** Design note 21. After 3 failed tries in a row a server is given no requests for 5 seconds, then one request tries it on a single slot, and each failed trial doubles the time aside, up to 40 seconds.
+
+Measured with `make load` (two servers of 8 slots, 20 agents and one person, 20 seconds) while one server answered 500 to every request. Repeat with `LOAD_BROKEN=1 SET_ASIDE_AFTER=3 make load`.
+
+| `set_aside_after` | Tries that failed on the broken server | A person's first token | The agents' first token | Requests completed |
+| --- | --- | --- | --- | --- |
+| Never set aside | 432 | 196 ms | 851 ms | 490 |
+| 1 | 3 | 7 ms | 880 ms | 490 |
+| 2 | 8 | 25 ms | 885 ms | 491 |
+| **3** | **9** | **25 ms** | **880 ms** | **491** |
+| 5 | 12 | 24 ms | 882 ms | 490 |
+
+What the numbers say: having a breaker matters, and which limit from 1 to 5 hardly does, for a server that is broken for good. The agents' times do not move because they are waiting for a slot on the one good server either way. So the limit is decided by the other mistake a breaker can make, setting a healthy server aside:
+
+| `set_aside_after` | One request that fails on every server it is sent to, two healthy servers |
+| --- | --- |
+| 1 | Both servers set aside |
+| 2 | One server set aside, and the next six requests all went to the other |
+| **3** | **Neither. Both keep serving** |
+
+That is `TestOneRequestThatFailsOnEveryServerGetsNoServerSetAside` run at each limit. A request has 3 tries and avoids the servers that failed it, so over two or more servers it puts at most two failures on the same one. 3 is the smallest limit one request cannot reach.
+
+| Choice | Taken | Alternatives |
+| --- | --- | --- |
+| What counts | Failed tries in a row, per server, as this gateway sees them | A failure rate over a window, as Hystrix and resilience4j do (50% of the last calls). It needs a minimum number of calls to mean anything, and a GPU server runs few requests at a time. Envoy's outlier detection also counts in a row: 5 by default |
+| The time aside | 5 seconds, doubling to 40 | Envoy: 30 seconds times the number of times set aside. Hystrix: 5 seconds, fixed. resilience4j: 60 seconds, fixed. Short is right here because a trial costs one request a retry of a quarter of a second, and a server that is back is wanted back |
+| The trial | One slot for real requests | A probe of the server's `/health` by the gateway. It adds a second mechanism, and a server can answer `/health` and fail requests, which is the case this is for |
+| Every server set aside | All are offered | Refuse requests. Envoy does the same as here and calls it panic mode |
+
+**Still open.**
+
+- *Several bad requests at once.* The limit of 3 is argued from one request that fails on every server. A swarm that sends the same bad prompt from several agents sends several at once, and together they can set a healthy server aside. Offering every server when all are set aside keeps that from becoming an outage.
+- *No off switch in the config file.* `set_aside_after: 0` means the default, 3. A very large number switches the breaker off, which is how the "never" row above was measured.
+- *The time aside on a real GPU.* 5 and 40 seconds are placeholders, not measured: on the fakes any value works. A vLLM that crashes and restarts takes minutes to load, and should say `starting` for that time (question 17), which the breaker never sees.
+- *Two gateways.* Each counts for itself. Two gateways each pay their own three failures. Sharing the count through Redis would save a few tries and add something that can fail. It belongs to the second gateway piece.
+- *A slow server.* A server that answers, far slower than the others, is never set aside. Nothing here measures speed.
+- *It cannot be switched off* in the config file, since nothing needs that yet.
+
+## 17. How is a model server taken out of service without anyone noticing?
+
+**Why it comes up.** The plan asks for graceful draining, and scaling down (question 12) depends on it: a server must stop getting new work, finish what it has, and only then be stopped. The thread that builds the autoscaler and this one settled the interface together on 28 Dec 2026.
+
+**What the code does, and why.** Design note 22. A server's heartbeat carries its state: `starting`, `serving` or `draining`. Whoever wants a server gone tells the server (`PUT /fake/drain` on the fake), and `GET /debug/servers` on the gateway shows every server, its state and how many tries are running on it.
+
+| Option | Good | Costs |
+| --- | --- | --- |
+| **A. The server says it is draining, in its heartbeat** (taken) | Reaches every gateway with no new call, and repeats, so a gateway that restarts knows within a second. One place holds the truth: the server | The drain takes effect at the next heartbeat, up to a second later. Something beside a real vLLM has to hold the flag, the same small program that sends its heartbeats |
+| **B. The autoscaler tells the gateway** to drain a server | Takes effect at once. Works for a server that sends no heartbeats | It must be told to every gateway, and again to one that restarts, or kept in Redis. Two places to disagree |
+| **C. Stop the heartbeats** and let the server be dropped | Nothing to build | The gateway cannot tell a drain from a death, forgets what the server has cached, and cannot show that it is emptying |
+
+**Choices inside A.**
+
+- *A request that arrives while the only server drains* gets the same `503` as with no server listed. The autoscaler should not drain the last server while requests arrive, and question 13 covers waiting in line.
+- *The reply a draining server is writing* is left alone, with no deadline at the gateway. A deadline is the autoscaler's: it stops the server when it is idle or after its own limit. A reply cut that way is carried on by another server (question 15), so the limit no longer costs the client the reply.
+- *"Idle" is read in two places*: `running` in `GET /debug/servers`, which is this gateway's count, and the server's own count of running requests. With two gateways the server's own count is the one that covers both.
+- *No token counts* in `GET /debug/servers`. The autoscaler asked whether they were cheap. They are in `/debug/admission` already.
+
+**Still open.**
+
+- *A real vLLM server* has no drain flag. The program beside it that sends heartbeats would hold it. Phase 2.
+- *A conversation's cache* on a drained server is lost when it stops. The agent's next turn is read in full by another server. Moving the busiest conversations first, or draining the server with the fewest, is the autoscaler's choice (question 12).
+
 ## 18. With two gateways, how many take requests, and what stands in front of them?
 
 **Why it comes up.** Phase 3 asks for a second gateway so that no single machine can stop the agents. A client such as OpenCode is given one address. Two things have to be decided together: whether both gateways take requests or one waits, and what answers at the one address.
@@ -304,6 +426,7 @@ What settled it: the front door is the only option that needs no new machine, an
 - *The numbers.* A check every second, out of use after 2 failures, back after 3 passes. Placeholders. Faster checks notice a frozen gateway sooner and take a healthy one out of use more easily.
 - *The phone* cannot run the front door. Today it would be given one gateway's address. Option F is the likely answer, for phase 2.
 - *A gateway that is up and cannot serve.* The health check asks only whether the process answers. A gateway that hears from no model server stays in use and answers `503`, or holds requests in line when `wait_for_server_seconds` is set. The front door could try the next gateway on a `503`. Not built, because it would also hide a `503` that is the honest answer.
+- *A reply cut off by a gateway's death is not carried on.* When a model server dies in mid-reply, the gateway has another server write on from the text the client holds, and the client sees one whole reply (question 15). When a gateway dies in mid-reply, the front door ends the reply with the error event and the client must ask again. The front door could do what the gateway does: keep the text it has passed on, and send the second gateway the request with that text as the start of the answer. Not built, for three reasons. It would put a second copy of the joining rules (tool calls held back, thinking, token counts) in the front door, and they are the hardest code in the gateway. A gateway dies far less often than one of many model servers. And whether a real model writes on cleanly is itself unproven until phase 2. If it does, and if OpenCode does not ask again by itself after the error event, this is the next thing to build here, with the joining rules moved to a package both programs use.
 - *Real OpenCode.* Checked with `curl`, the Go tests and k6. Whether OpenCode sends a request again after the error event is still unchecked (design note 7).
 - *A gateway told to stop, without a front door.* Its waiting requests can end in a `500` after 30 seconds (table of gaps in the design notes). That is in the gateway, and older than this piece.
 

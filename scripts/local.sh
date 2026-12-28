@@ -15,6 +15,9 @@
 #       (default 200 and 20000)
 #   DURATION      how long the load runs (default 20s)
 #   MOVE_MARGIN   routing.move_margin in the gateway's config
+#   LOAD_BROKEN=1 the first model server answers 500 to every request for
+#       the whole run, to see what a broken server costs
+#   SET_ASIDE_AFTER   upstream.set_aside_after in the gateway's config
 #   LOAD_GATEWAYS=2   run a second gateway and put the front door before
 #       both, as two gateways are meant to be run (docs/design.md, "Two
 #       gateways"). With LOAD_SPREAD=both the load skips the front door and
@@ -75,7 +78,7 @@ fake=(-reply-tokens 20 -tokens-per-second 100 -prompt-tokens-per-second 5000 -ca
 if [ "$mode" = verify ]; then
   # Quick heartbeats and a short limit, so that waiting for a killed server
   # to be dropped does not slow the checks down.
-  sed -i "s/drop_after: 3s/drop_after: 2s/" "$work/config.yaml"
+  sed -i -e "s/drop_after: 3s/drop_after: 2s/" -e "s/set_aside_for: 5s/set_aside_for: 2s/" "$work/config.yaml"
   # Let a request wait for a server when none is listed, for the last check.
   sed -i "s/# wait_for_server_seconds: 240/wait_for_server_seconds: 30/" "$work/config.yaml"
   grep -q "^  wait_for_server_seconds: 30" "$work/config.yaml" || { echo "config.example.yaml has no wait_for_server_seconds line to switch on" >&2; exit 1; }
@@ -98,7 +101,8 @@ if [ "$mode" = load ]; then
   # routing rule is told so.
   read_speed="${LOAD_READ_SPEED:-20000}"
   sed -i -e "s/prompt_tokens_per_second: 5000/prompt_tokens_per_second: $read_speed/" \
-    ${MOVE_MARGIN:+-e "s/move_margin: .*/move_margin: $MOVE_MARGIN/"} "$work/config.yaml"
+    ${MOVE_MARGIN:+-e "s/move_margin: .*/move_margin: $MOVE_MARGIN/"} \
+    ${SET_ASIDE_AFTER:+-e "s/set_aside_after: .*/set_aside_after: $SET_ASIDE_AFTER/"} "$work/config.yaml"
   fake=(-reply-tokens 64 -tokens-per-second "${LOAD_REPLY_SPEED:-200}" -prompt-tokens-per-second "$read_speed" -cache-tokens "${FAKE_CACHE_TOKENS:-$memory}")
 fi
 start_fake() { # start_fake <number> <port>: runs one model server and sets $fake_pid
@@ -185,6 +189,15 @@ chat() { # chat <curl options...> -- sends a streamed chat request
   curl -sN "$url/v1/chat/completions" -H "Authorization: Bearer $key" \
     -d '{"model":"fake-model","stream":true,"messages":[{"role":"user","content":"hello"}]}' "$@"
 }
+ask() { # ask <question> -- a streamed chat request that opens a conversation of its own
+  curl -sN "$url/v1/chat/completions" -H "Authorization: Bearer $key" \
+    -d "{\"model\":\"fake-model\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"$1\"}]}"
+}
+whole() { # whole <reply> <tokens> -- the reply has that many tokens, each once, then [DONE], and no error
+  local tokens; tokens="$(grep -o '"content":"tok[0-9]* "' <<<"$1")"
+  [ "$(wc -l <<<"$tokens")" = "$2" ] && [ "$(sort -u <<<"$tokens" | wc -l)" = "$2" ] \
+    && [ "$(tail -n 1 <<<"$1")" = "data: [DONE]" ] && ! grep -q '"error"' <<<"$1"
+}
 wait_until() { # wait_until <description> <command...>
   local what="$1"; shift
   for _ in $(seq 50); do "$@" && return 0; sleep 0.1; done
@@ -206,12 +219,28 @@ slow() { # make a fake server's replies long enough to interrupt
 fast() { # and short again
   curl -sf -X PUT "http://127.0.0.1:$1/fake/behavior" -d '{"reply_tokens":20,"tokens_per_second":100,"prompt_tokens_per_second":5000}'
 }
+two_seconds() { # a reply of 100 tokens that takes two seconds
+  curl -sf -X PUT "http://127.0.0.1:$1/fake/behavior" -d '{"reply_tokens":100,"tokens_per_second":50,"prompt_tokens_per_second":5000}'
+}
 busy() { local st; st="$(stats "$1")"; grep -q '"in_flight":1' <<<"$st"; }
 started() { stats "$1" | grep -o '"started":[0-9]*' | cut -d: -f2; }
+# shows <id> <state> [running]: GET /debug/servers lists the server in that
+# state, and with that many tries running on it if a number is given.
+shows() {
+  local page; page="$(curl -s "$url/debug/servers" -H "Authorization: Bearer $key")"
+  grep -q "\"id\":\"$1\"[^}]*\"state\":\"$2\",\"running\":${3:-[0-9]*}" <<<"$page"
+}
+failed_on() { # failed_on <id>: how many tries /metrics counts as failed on that server
+  local n; n="$(curl -s "$url/metrics" | sed -n "s/^gateway_server_failures_total{server=\"$1\"} //p")"; echo "${n:-0}"
+}
 
 # ---- load ----
 
 if [ "$mode" = load ]; then
+  if [ -n "${LOAD_BROKEN:-}" ]; then
+    curl -sf -X PUT "http://127.0.0.1:$f1/fake/behavior" -d '{"fail_status":500}'
+    echo "note the model server fake-1 answers 500 to every request"
+  fi
   # k6 is built from source the first time, which takes a minute or two.
   # Set K6 to use an installed one, for example K6=k6.
   ${K6:-go run go.k6.io/k6@v1.8.3} run --quiet --no-usage-report -e "GATEWAY_URL=$clients" -e "AGENTS=${LOAD_AGENTS:-20}" test/load/chat.js \
@@ -255,6 +284,9 @@ if [ "$mode" = load ]; then
       $1 == "gateway_time_to_first_token_seconds_count{source=\"" s "\"}" { n += $NF }
       END { if (n > 0) printf "note time to first token, %s: %.0f ms on average over %d replies\n", s, 1000 * sum / n, n }' <<<"$metrics"
   done
+  # What failing model servers cost: tries that failed and had to be made
+  # again elsewhere. The circuit breaker is there to keep this number small.
+  awk '/^gateway_server_failures_total/ { gsub(/.*server="|"}/, "", $1); printf "note failed tries on %s: %d\n", $1, $NF }' <<<"$metrics"
   echo "load: all checks passed"
   exit 0
 fi
@@ -333,43 +365,45 @@ if [ -n "${REDIS_URL:-}" ]; then
   wait_until "the second gateway is up again" curl -sf -o /dev/null "$url2/healthz"
 fi
 
+# A model server is killed in the middle of a reply, after part of it has
+# reached the client. The other server is asked to write on from that part,
+# and the client must hold one whole reply: 100 tokens, each once, then
+# [DONE], and no error.
+two_seconds "$f1"; two_seconds "$f2"
 chat > "$work/cut.txt" & client=$!
 wait_until "a model server is generating" eval "busy $f1 || busy $f2"
-# Wait for reply text to reach the client. A server killed before that is
-# retried on the other one and the client sees nothing wrong (checked
-# below). Killed after it, the client must be told the reply is cut off.
 wait_until "reply text has reached the client" grep -q '"content":"tok' "$work/cut.txt"
 if busy "$f1"; then victim=$fake1; else victim=$fake2; fi
 kill -9 "$victim"; wait "$victim" 2>/dev/null || true
-wait "$client" || true # returning at all shows the request did not hang
-grep -q '"type":"upstream_error"' "$work/cut.txt" || fail "no error event after the model server was killed: $(tail -c 300 "$work/cut.txt")"
-! grep -q '\[DONE\]' "$work/cut.txt" || fail "a cut-off reply ended with [DONE]"
-wait_until "the slot is free after the model server died" idle
-pass "killing a model server mid-reply ends the stream with an error event, no hang, slot freed"
-
-# One model server is now dead. Two requests at once cannot both land on
-# the live one first, so at least one is refused by the dead server and has
-# to be retried on the other.
-if [ "$victim" = "$fake1" ]; then dead=fake-1; dead_n=1; dead_port=$f1; alive=$f2; else dead=fake-2; dead_n=2; dead_port=$f2; alive=$f1; fi
-failures() { curl -s "$url/metrics" | sed -n "s/^gateway_server_failures_total{server=\"$dead\"} //p"; }
-curl -sf -X PUT "http://127.0.0.1:$alive/fake/behavior" -d '{"reply_tokens":20,"tokens_per_second":100}'
+# Two more requests arrive at once, while the dead server is still on the
+# list. It was the last to read this conversation, so both are sent there
+# first, are refused, and have to be retried on the other server.
 chat > "$work/retry-1.txt" & first=$!
 chat > "$work/retry-2.txt" & second=$!
-wait "$first" "$second" || true
+wait "$client" "$first" "$second" || true # returning at all shows no request hung
+if [ "$victim" = "$fake1" ]; then dead=fake-1; dead_n=1; dead_port=$f1; alive=$f2; else dead=fake-2; dead_n=2; dead_port=$f2; alive=$f1; fi
+whole "$(cat "$work/cut.txt")" 100 \
+  || fail "after its model server was killed mid-reply, the client does not hold one whole reply; it ends: $(tail -c 300 "$work/cut.txt")"
+grep -q '"continued":1' <<<"$(stats "$alive")" || fail "the model server that lived was not asked to write the reply on: $(stats "$alive")"
+grep -q '^gateway_reply_resumes_total{source="laptop"} 1$' <<<"$(curl -s "$url/metrics")" \
+  || fail "/metrics does not count one reply carried on: $(curl -s "$url/metrics" | grep ^gateway_reply_resumes_total)"
+wait_until "the slot is free after the model server died" idle
+pass "a model server killed mid-reply is hidden from the client: the other one writes on, and the reply arrives whole, each token once"
+
+failures() { failed_on "$dead"; }
 for file in "$work/retry-1.txt" "$work/retry-2.txt"; do
-  out="$(cat "$file")"
-  grep -q '"content":"tok19 "' <<<"$out" && [ "$(tail -n 1 <<<"$out")" = "data: [DONE]" ] \
-    || fail "with one model server dead, a reply is not whole; it ends: $(tail -c 300 <<<"$out")"
+  whole "$(cat "$file")" 100 || fail "with one model server dead, a reply is not whole; it ends: $(tail -c 300 "$file")"
 done
 before="$(failures)"
-[ "${before:-0}" -ge 2 ] || fail "/metrics counts ${before:-0} failed tries on $dead, want the killed reply and at least one refused retry"
-pass "with one model server dead, new requests are retried on the other and arrive whole"
+[ "${before:-0}" -ge 2 ] || fail "/metrics counts ${before:-0} failed tries on $dead, want the killed reply and at least one refused try"
+pass "with one model server dead and still listed, new requests are retried on the other and arrive whole"
 
 # The dead server sends no more heartbeats, so the gateway takes it off its
 # list. From then on no request is tried on it, so none pays for a retry.
 gone() { ! listed "$dead"; }
 wait_until "the killed model server is off the gateway's list" gone
 pass "a killed model server is dropped from the list once its heartbeats stop"
+fast "$alive"
 out="$(chat)"
 [ "$(tail -n 1 <<<"$out")" = "data: [DONE]" ] || fail "with the dead server dropped, a reply is not whole; it ends: $(tail -c 300 <<<"$out")"
 [ "$(failures)" = "$before" ] || fail "a request was tried on $dead after it was dropped: $(failures) failed tries, was $before"
@@ -380,11 +414,61 @@ wait_until "the model server that was started again is on the list" listed "$dea
 pass "a model server that is started again registers itself and is listed again"
 
 metrics="$(curl -s "$url/metrics")"
-for line in 'outcome="completed",source="laptop"} 6' 'outcome="canceled",source="laptop"} 2' 'outcome="server_failed",source="laptop"} 1'; do
+for line in 'outcome="completed",source="laptop"} 7' 'outcome="canceled",source="laptop"} 2'; do
   grep -q "^gateway_requests_total{$line$" <<<"$metrics" \
     || fail "/metrics has no gateway_requests_total{$line: $(grep ^gateway_requests_total <<<"$metrics")"
 done
-pass "/metrics counts six completed, two canceled and one server_failed request"
+! grep -q '^gateway_requests_total{outcome="server_failed"' <<<"$metrics" \
+  || fail "/metrics counts a failed request, and no client saw one: $(grep ^gateway_requests_total <<<"$metrics")"
+pass "/metrics counts seven completed and two canceled requests, and none failed"
+
+# Draining. A model server that is told to drain gets no new requests and
+# finishes the reply it is writing. Then it is idle, which is when whoever
+# asked for the drain may stop it. GET /debug/servers shows each step.
+two_seconds "$f1"; two_seconds "$f2"
+chat > "$work/drain.txt" & client=$!
+wait_until "a model server is generating" eval "busy $f1 || busy $f2"
+if busy "$f1"; then drained=fake-1; drained_port=$f1; other_port=$f2; else drained=fake-2; drained_port=$f2; other_port=$f1; fi
+curl -sf -X PUT "http://127.0.0.1:$drained_port/fake/drain" -d '{"draining":true}'
+wait_until "the gateway shows $drained as draining with its reply still running" shows "$drained" draining 1
+! listed "$drained" || fail "/debug/admission still lists the draining server among those that take requests"
+fast "$other_port"
+was="$(started "$drained_port")"
+for i in 1 2 3; do
+  whole "$(ask "during the drain $i")" 20 || fail "a request sent during the drain did not get a whole reply"
+done
+[ "$(started "$drained_port")" = "$was" ] || fail "the draining server was sent a new request: started $was -> $(started "$drained_port")"
+pass "a draining model server gets no new requests; they are served by the other one"
+wait "$client" || true
+whole "$(cat "$work/drain.txt")" 100 || fail "the reply the draining server was writing did not arrive whole; it ends: $(tail -c 300 "$work/drain.txt")"
+wait_until "the gateway shows $drained as draining and idle" shows "$drained" draining 0
+pass "the reply it was writing arrives whole, and /debug/servers then shows it draining with nothing running"
+curl -sf -X PUT "http://127.0.0.1:$drained_port/fake/drain" -d '{"draining":false}'
+wait_until "the gateway shows $drained as serving again" shows "$drained" serving
+listed "$drained" || fail "a server whose drain was called off is not back among those that take requests"
+pass "a drain that is called off puts the server back in service"
+
+# The circuit breaker. One model server sends heartbeats and fails every
+# request. Each request is retried on the other server, so no client
+# notices, and after three failed tries in a row the gateway stops sending
+# requests there.
+fast "$f1"; fast "$f2"
+curl -sf -X PUT "http://127.0.0.1:$f1/fake/behavior" -d '{"fail_status":500}'
+base="$(failed_on fake-1)"
+for i in $(seq 60); do
+  whole "$(ask "question $i")" 20 || fail "with one model server failing every request, a reply is not whole"
+  [ "$(failed_on fake-1)" -ge $((base + 3)) ] && break
+done
+shows fake-1 set_aside || fail "after $(($(failed_on fake-1) - base)) failed tries /debug/servers does not show fake-1 as set aside"
+for i in 1 2 3 4 5; do
+  whole "$(ask "another question $i")" 20 || fail "with one model server set aside, a reply is not whole"
+done
+[ "$(failed_on fake-1)" = $((base + 3)) ] || fail "$(($(failed_on fake-1) - base)) tries failed on the broken server, want it left alone after 3"
+pass "a model server that fails three tries in a row is set aside: no client noticed, and it is sent nothing more"
+fast "$f1"
+back() { whole "$(ask "is it back $RANDOM")" 20 && shows fake-1 serving; }
+wait_until "the mended model server is back in service" back
+pass "once it is well again, one request tries it and it is back in service"
 
 # ---- two gateways and the front door ----
 
@@ -402,10 +486,9 @@ through() { # through <file> <curl options...> -- one streamed chat request thro
     -d '{"model":"fake-model","stream":true,"messages":[{"role":"user","content":"hello"}]}' "$@" > "$file"
 }
 answered_by() { tr -d '\r' < "$1.headers" | sed -n 's/^X-Gateway: //p'; }
-whole() { grep -q '"content":"tok19 "' "$1" && [ "$(grep -v '^$' "$1" | tail -n 1)" = "data: [DONE]" ] && ! grep -q '"error"' "$1"; }
 fast "$f1"; fast "$f2"
 through "$work/door-1.txt"
-whole "$work/door-1.txt" && [ "$(answered_by "$work/door-1.txt")" = "$url" ] \
+whole "$(cat "$work/door-1.txt")" 20 && [ "$(answered_by "$work/door-1.txt")" = "$url" ] \
   || fail "a request through the front door: answered by '$(answered_by "$work/door-1.txt")', ending $(tail -c 200 "$work/door-1.txt")"
 pass "through the front door, a request is answered whole by the first gateway while it is healthy"
 
@@ -421,11 +504,15 @@ wait_until "four replies fill every slot of the first gateway" full
 through "$work/moved.txt" & moved=$!
 waiting() { local snap; snap="$(snapshot)"; grep -q '"waiting":1' <<<"$snap"; }
 wait_until "a fifth request waits in the first gateway's line" waiting
+# A reply that has been given its slot and has sent no text yet would move
+# to the second gateway too, so wait until all four have begun.
+begun() { local i; for i in 1 2 3 4; do grep -q '"content":"tok0 "' "$work/lost-$i.txt" || return 1; done; }
+wait_until "the four replies have begun to stream" begun
 fast "$f1"; fast "$f2"
 first_gateway="$(pgrep -f "$work/gateway -config $work/config.yaml")"
 kill -9 "$first_gateway"; wait "$first_gateway" 2>/dev/null || true
 wait "$moved" || true
-whole "$work/moved.txt" && [ "$(answered_by "$work/moved.txt")" = "$url2" ] \
+whole "$(cat "$work/moved.txt")" 20 && [ "$(answered_by "$work/moved.txt")" = "$url2" ] \
   || fail "the request that was waiting when its gateway was killed: answered by '$(answered_by "$work/moved.txt")', ending $(tail -c 200 "$work/moved.txt")"
 pass "killing the gateway in use moves a waiting request to the other one: its reply arrives whole and its client sees no error"
 wait "${lost[@]}" || true
@@ -444,7 +531,7 @@ gateways=("$url" "$url2")
 wait_until "the front door uses the first gateway again" eval '[ "$(in_use)" = "$url" ]'
 wait_until "the first gateway lists both model servers again" listed_at "$url"
 through "$work/door-2.txt"
-whole "$work/door-2.txt" && [ "$(answered_by "$work/door-2.txt")" = "$url" ] \
+whole "$(cat "$work/door-2.txt")" 20 && [ "$(answered_by "$work/door-2.txt")" = "$url" ] \
   || fail "a request after the first gateway came back: answered by '$(answered_by "$work/door-2.txt")', ending $(tail -c 200 "$work/door-2.txt")"
 pass "the first gateway, started again, is used again once it has passed its health checks"
 
@@ -463,11 +550,10 @@ kill -TERM "$first_gateway"
 wait_until "the front door uses the second gateway" eval '[ "$(in_use)" = "$url2" ]'
 fast "$f1"; fast "$f2"
 through "$work/meanwhile.txt"
-whole "$work/meanwhile.txt" && [ "$(answered_by "$work/meanwhile.txt")" = "$url2" ] \
+whole "$(cat "$work/meanwhile.txt")" 20 && [ "$(answered_by "$work/meanwhile.txt")" = "$url2" ] \
   || fail "a request sent while the first gateway was stopping: answered by '$(answered_by "$work/meanwhile.txt")', ending $(tail -c 200 "$work/meanwhile.txt")"
 wait "$planned" || true
-grep -q '"content":"tok299 "' "$work/planned.txt" && [ "$(grep -v '^$' "$work/planned.txt" | tail -n 1)" = "data: [DONE]" ] \
-  && ! grep -q '"error"' "$work/planned.txt" && [ "$(answered_by "$work/planned.txt")" = "$url" ] \
+whole "$(cat "$work/planned.txt")" 300 && [ "$(answered_by "$work/planned.txt")" = "$url" ] \
   || fail "the reply that was running through the gateway told to stop is not whole: answered by '$(answered_by "$work/planned.txt")', ending $(tail -c 200 "$work/planned.txt")"
 pass "telling the gateway in use to stop (SIGTERM) costs no client an error: its running reply finishes whole and new requests go to the other"
 gone_now() { ! kill -0 "$first_gateway" 2>/dev/null; }
@@ -494,5 +580,10 @@ grep -q '"content":"tok19 "' <<<"$out" && [ "$(tail -n 1 <<<"$out")" = "data: [D
   || fail "a request that waited for the first model server did not get a whole reply; it ends: $(tail -c 300 <<<"$out")"
 wait_until "the slot is free after the reply" idle
 pass "with every model server stopped, a request waits in line and is served whole by the first one to start"
+
+wait_until "no slot is held at the end" idle
+! curl -s "$url/metrics" | grep -q '^gateway_requests_total{outcome="server_failed"' \
+  || fail "/metrics counts a failed request, and no client saw one"
+pass "through all of it no request failed, and no slot is held"
 
 echo "verify: all checks passed"

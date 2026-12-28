@@ -51,8 +51,20 @@ func main() {
 			log.Error("cannot register: set -id", "error", err)
 			os.Exit(2)
 		}
+		// Its heartbeats say what it is doing: still loading, serving,
+		// or draining after PUT /fake/drain.
+		state := func() registry.State {
+			switch {
+			case !fake.Ready():
+				return registry.Starting
+			case fake.Draining():
+				return registry.Draining
+			default:
+				return registry.Serving
+			}
+		}
 		for _, gateway := range strings.Split(*gateways, ",") {
-			go registry.Announce(context.Background(), strings.TrimSpace(gateway), *key, self, fake.Ready, *interval, log)
+			go registry.Announce(context.Background(), strings.TrimSpace(gateway), *key, self, state, *interval, log)
 		}
 	}
 	srv := &http.Server{
