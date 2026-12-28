@@ -1,0 +1,24 @@
+# Working in this repository
+
+AgentGate is a Go gateway in front of GPU model servers. Read `README.md` for what it does and `docs/design.md` for how a request flows, the design choices, and which piece owns which folder.
+
+## Commands
+
+- `make test`: unit and end-to-end tests with the race detector.
+- `make verify`: builds and runs the real programs, then checks them from outside with `curl`.
+- `make lint`: gofmt, `go vet`, golangci-lint.
+- `make check`: all of the above. Run it before opening a pull request.
+- `make redis`, then `make test-redis`: also run the tests that need Redis.
+
+## Rules
+
+- **Prove it by running it.** Passing tests are not proof that a change to the request path works. Run `make verify`, and add a check to `scripts/local.sh` when you add behaviour a client can see. Put the output in the pull request. The `verify` skill has the steps.
+- **Test behaviour, not implementation.** Tests state what a client or operator can observe: HTTP replies, `/metrics`, `/debug/admission`, the fake server's `/fake/stats`. A new test should fail when the behaviour is broken on purpose. Check that it does.
+- **Make the smallest complete change.** Prefer less code. Do not add an interface, option or package until something uses it.
+- **Stay in your piece's folders** (see "Who owns what" in `docs/design.md`). A change to a shared contract (`internal/core`, `internal/admission/admission.go`, `admissiontest`, `internal/openai`, metric names) goes in its own small pull request first.
+- **Every waiting line passes `admissiontest`.** Add new promises, such as priorities, to that suite so every implementation is held to them.
+- **Design decisions belong to Alan.** If the plan leaves something open, add it to `docs/open-questions.md` with options and trade-offs, do the simplest thing that runs, and label it a placeholder. Do not settle it silently.
+- **No real keys in git.** The repository is public. Real keys go in `config.yaml` (ignored) or in environment variables named by `key_env`.
+- **Keep the project name out of code.** Programs, environment variables and metric names say "gateway".
+- **Write for a reader new to the code.** Comments explain why, in plain words.
+- Commit titles follow Conventional Commits (`feat:`, `fix:`, `test:`, `docs:`, `ci:`, `chore:`).

@@ -1,5 +1,64 @@
 # AgentGate
 
-A gateway that lets several coding agents share a small cluster of GPU model servers through one OpenAI-compatible endpoint.
+A gateway that lets several coding agents share a small cluster of GPU model servers through one OpenAI-compatible address. It queues requests, sends each one to a server with room for it, and streams the reply back.
 
-The code arrives by pull request.
+This is phase 1 of the project plan: everything runs on a laptop against fake model servers, with no GPU and no cloud spending.
+
+## What works today
+
+This is the skeleton. One request can travel the whole path, and the seams where the rest plugs in are fixed.
+
+- `POST /v1/chat/completions`, streamed or whole, passed through to a model server.
+- One gateway key per source (laptop, phone, swarm), each mapped to a priority.
+- A waiting line that admits by tokens and by slots, kept in memory for now.
+- A client that disconnects stops generation on the model server and frees its slot.
+- A model server that fails or dies mid-reply produces a clear error, never a hung request.
+- Prometheus metrics from the first request: queue wait, time to first token, tokens, outcomes.
+- A fake model server whose speed, reply length and failures can be changed while it runs.
+
+Not built yet: the Redis waiting line with priorities and fairness, retries with backoff, timeouts, the dead-letter store, load tests and dashboards. [docs/design.md](docs/design.md) says where each one plugs in.
+
+## Try it
+
+You need Go 1.27 or newer and `curl`.
+
+```sh
+make run
+```
+
+That starts the gateway on port 8080 and two fake model servers. In another terminal:
+
+```sh
+curl -N http://localhost:8080/v1/chat/completions \
+  -H "Authorization: Bearer dev-laptop-key" \
+  -d '{"model":"fake-model","stream":true,"messages":[{"role":"user","content":"hello"}]}'
+```
+
+The keys in `config.example.yaml` are for local use only. For real keys, copy the file to `config.yaml`, which git ignores, and point each source's `key_env` at an environment variable.
+
+## Check it
+
+| Command | What it does |
+| --- | --- |
+| `make test` | Unit and end-to-end tests with the race detector |
+| `make verify` | Starts the real programs, then checks them from outside with `curl`, including killing a model server mid-reply |
+| `make lint` | Formatting, `go vet` and golangci-lint |
+| `make check` | All three, as CI runs them |
+| `make redis` then `make test-redis` | Also runs the tests that need a real Redis (needs Docker) |
+
+## Where things are
+
+| Path | What it holds |
+| --- | --- |
+| `cmd/gateway`, `cmd/fakeserver` | The two programs |
+| `internal/gateway` | The HTTP front door and the path of one request |
+| `internal/admission` | The waiting line: its interface, the in-memory version, and the test suite every version must pass |
+| `internal/fakeserver` | The stand-in for a vLLM model server |
+| `internal/openai` | The part of the OpenAI chat API both sides agree on |
+| `internal/core`, `internal/registry`, `internal/auth`, `internal/config`, `internal/tokens`, `internal/metrics` | Shared types, the server list, keys, config, token estimates, metric names |
+| `test/e2e` | Tests of the gateway and fake servers together over real HTTP |
+| `scripts/local.sh` | `make run` and `make verify` |
+| `docs/design.md` | How a request flows, the design choices, and who owns what |
+| `docs/open-questions.md` | Design decisions that are still open |
+
+The project name appears only in the Go module path and the docs. The programs, environment variables and metric names say "gateway", so a rename stays small.

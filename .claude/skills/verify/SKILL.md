@@ -1,0 +1,49 @@
+---
+name: verify
+description: Prove that a change to the gateway, the waiting line or the fake model server works by running the real programs. Use before saying a change works and before opening or merging a pull request.
+---
+
+# Verify a change
+
+A green build is not proof. Match the check to what changed, run it, and put the output in the pull request.
+
+## 1. Run the checks
+
+```sh
+make check          # lint, tests with the race detector, then the real programs
+```
+
+If the change touches Redis, also run:
+
+```sh
+make redis && make test-redis
+```
+
+`make verify` builds both programs, starts a gateway and two fake model servers on ports 18080, 19001 and 19002, and checks from outside with `curl`: a streamed reply, a refused key, a client that disconnects, a model server killed with `kill -9` mid-reply, and the metrics page. It prints one `ok` line per check and stops everything.
+
+## 2. Check the thing you changed, by hand
+
+`make run` leaves the programs running. Then use the same views an operator has:
+
+| To see | Run |
+| --- | --- |
+| A streamed reply | `curl -N localhost:8080/v1/chat/completions -H "Authorization: Bearer dev-laptop-key" -d '{"model":"fake-model","stream":true,"messages":[{"role":"user","content":"hi"}]}'` |
+| Slots and tokens held, requests waiting | `curl -s localhost:8080/debug/admission -H "Authorization: Bearer dev-laptop-key"` |
+| Counters and timings | `curl -s localhost:8080/metrics \| grep ^gateway_` |
+| What a fake server saw | `curl -s localhost:9001/fake/stats` |
+| Make a fake server slow, failing or dying | `curl -X PUT localhost:9001/fake/behavior -d '{"reply_tokens":100000,"tokens_per_second":50,"drop_after_tokens":0,"fail_status":0}'` |
+
+After any failure you cause, `/debug/admission` must go back to zero slots in use, zero tokens reserved and nobody waiting. A slot that stays held is the bug this project exists to prevent.
+
+## 3. Make the check permanent
+
+If you added behaviour a client or operator can see, add it where the next agent gets it for free:
+
+- a test in `test/e2e` that states the behaviour in its name, and
+- one `pass` line in the verify part of `scripts/local.sh` when it matters on the real programs.
+
+Then break your change on purpose and confirm the new test fails. A test that cannot fail proves nothing. A test that hangs on failure is also a bug: it must report and stop.
+
+## 4. Report
+
+In the pull request, paste the output of `make verify` and say what you broke on purpose and which test caught it. If something could not be checked, say so plainly.
