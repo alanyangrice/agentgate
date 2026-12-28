@@ -265,15 +265,22 @@ func Run(t *testing.T, newAdmitter Factory) {
 		{ID: "a", URL: "http://a", Slots: 2, CacheTokens: 100_000},
 		{ID: "b", URL: "http://b", Slots: 2, CacheTokens: 100_000},
 	}
-	// read puts r on the named server and lets that server read its prompt.
-	read := func(t *testing.T, a admission.Admitter, r admission.Request, server string) admission.Lease {
+	// send puts r on the named server.
+	send := func(t *testing.T, a admission.Admitter, r admission.Request, server string) admission.Lease {
 		t.Helper()
 		r.Avoid = []string{map[string]string{"a": "b", "b": "a"}[server]}
 		l := admit(t, a, r)
 		if l.Server().ID != server {
 			t.Fatalf("%s was placed on %q while avoiding the other server, want %q", r.ID, l.Server().ID, server)
 		}
-		l.Grow(1) // the first reply token: the server has read the prompt
+		return l
+	}
+	// read is send, and then the server reads the prompt and starts its
+	// reply.
+	read := func(t *testing.T, a admission.Admitter, r admission.Request, server string) admission.Lease {
+		t.Helper()
+		l := send(t, a, r, server)
+		l.Grow(1)
 		return l
 	}
 	done := func(l admission.Lease) { l.Release(admission.Result{Outcome: admission.Completed}) }
@@ -291,12 +298,32 @@ func Run(t *testing.T, newAdmitter Factory) {
 		for i := range 8 {
 			agent := fmt.Sprintf("agent-%d", i)
 			home := []string{"a", "b"}[i%2]
-			done(read(t, a, turn(agent, 1), home))
+			first := send(t, a, turn(agent, 1), home)
+			if i < 4 {
+				first.Grow(1) // a streamed reply: the gateway reports each piece
+			} // otherwise an unstreamed one: only its end is reported
+			done(first)
 			busy := read(t, a, turn("other-"+agent, 1), home) // the home is now the fuller server
 			next := admit(t, a, turn(agent, 2))
 			on(t, next, home, agent+"'s first turn was read there")
 			done(next)
 			done(busy)
+		}
+	})
+
+	t.Run("a server that is still reading a prompt is not yet taken to hold it", func(t *testing.T) {
+		p := policy
+		p.PromptTokensPerSecond = 1000
+		a := build(t, pair, p)
+		send(t, a, turn("x", 1), "a") // a has the instructions in front of it, and no reply has started
+		got := map[string]int{}
+		for i := range 8 {
+			l := admit(t, a, turn(fmt.Sprintf("new-%d", i), 1))
+			got[l.Server().ID]++
+			l.Release(admission.Result{Outcome: admission.Canceled}) // gone before its own reply started
+		}
+		if got["b"] == 0 {
+			t.Fatalf("8 new agents were placed %v, as if a had already read the instructions they share", got)
 		}
 	})
 
