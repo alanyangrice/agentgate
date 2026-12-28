@@ -8,8 +8,10 @@
 //  2. Read the body and estimate the prompt length.
 //  3. Wait in line for a slot (admission.Admitter).
 //  4. Forward the request to the slot's server and copy the reply back
-//     event by event.
-//  5. Release the slot and record what happened.
+//     event by event (attempt).
+//  5. Release the slot. If the server failed before any reply text reached
+//     the client, wait a moment and go back to step 3, avoiding that server.
+//  6. Record what happened.
 //
 // The request's context ties these together. When the client disconnects,
 // the context ends: a waiting request leaves the line, a running request
@@ -26,9 +28,9 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	mathrand "math/rand/v2"
 	"mime"
 	"net/http"
-	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -57,7 +59,16 @@ type Deps struct {
 	MaxBodyBytes int64
 	// Upstream is the HTTP client used to reach model servers.
 	Upstream *http.Client
-	Log      *slog.Logger
+	// MaxAttempts is how many times one request may be tried on a model
+	// server before the gateway gives up. Below 2 means one try.
+	MaxAttempts int
+	// RetryBackoff is the longest wait before the second try. The wait
+	// doubles for each try after that.
+	RetryBackoff time.Duration
+	// IdleTimeout is how long a model server may send nothing during a
+	// streamed reply before it counts as failed. 0 means no limit.
+	IdleTimeout time.Duration
+	Log         *slog.Logger
 }
 
 // New returns the gateway's HTTP handler.
@@ -150,40 +161,60 @@ func (g *gateway) handleChat(w http.ResponseWriter, r *http.Request, src core.So
 		MaxOutputTokens: req.MaxOutputTokens(),
 		Enqueued:        start,
 	}
-	lease, err := g.Admitter.Admit(r.Context(), areq)
-	if err != nil {
-		finish(g.refuse(w, r, err))
-		return
+	// Each pass of this loop is one try on one model server. A try that
+	// fails before any of the reply has reached the client leaves no trace
+	// the client can see, so the request goes back in line for another
+	// server. Once reply text is out, the failure is the client's to see:
+	// carrying a half-sent reply on to another server is phase 3.
+	var (
+		res   admission.Result
+		cause string // why the last try failed, if it did
+		sent  bool   // whether any of the reply has been written to the client
+	)
+	for {
+		lease, err := g.Admitter.Admit(r.Context(), areq)
+		if err != nil {
+			finish(g.refuse(w, r, err))
+			return
+		}
+		if areq.Attempt == 1 {
+			g.Metrics.QueueWait.WithLabelValues(src.Priority.String()).Observe(time.Since(start).Seconds())
+		}
+		server := lease.Server()
+		res, cause, sent = g.attempt(w, r, lease, body, req.Stream, areq, start)
+		if res.Outcome != admission.ServerFailed {
+			break
+		}
+		g.Metrics.ServerFailures.WithLabelValues(server.ID).Inc()
+		log.Warn("model server failed", "server", server.ID, "attempt", areq.Attempt, "cause", cause)
+		if sent || areq.Attempt >= g.MaxAttempts {
+			break
+		}
+		g.backoff(r.Context(), areq.Attempt)
+		areq.Attempt++
+		areq.Avoid = append(areq.Avoid, server.ID)
 	}
-	g.Metrics.QueueWait.WithLabelValues(src.Priority.String()).Observe(time.Since(start).Seconds())
-	server := lease.Server()
-	log = log.With("server", server.ID)
-	inFlight := g.Metrics.InFlight.WithLabelValues(server.ID)
-	inFlight.Inc()
 
-	// The slot goes back however this function ends. If the code below
-	// panics, the deferred call frees it, and the result still says
-	// ServerFailed because nothing better is known.
-	res := admission.Result{Outcome: admission.ServerFailed, PromptTokens: areq.PromptTokens}
-	release := sync.OnceFunc(func() {
-		lease.Release(res)
-		inFlight.Dec()
-	})
-	defer release()
-
-	// Retries with backoff go here: on ServerFailed before any reply
-	// text has reached the client, release, add the server to
-	// areq.Avoid, raise areq.Attempt and admit again.
-	res, cause := g.forward(w, r, server, body, areq, lease, start)
-
-	release() // now, not at return: recording the outcome must not hold the slot
+	// The slot is already free here: recording the outcome must not hold it.
 	g.Metrics.PromptTokens.WithLabelValues(src.Name).Add(float64(res.PromptTokens))
 	g.Metrics.CachedTokens.WithLabelValues(src.Name).Add(float64(res.CachedTokens))
 	g.Metrics.OutputTokens.WithLabelValues(src.Name).Add(float64(res.OutputTokens))
 	if res.Outcome == admission.ServerFailed {
-		log.Warn("model server failed", "cause", cause)
-		// The slot is already free. Recording the failure must not be
-		// cut short by the client having gone away.
+		message := "the model server failed: " + cause
+		if sent {
+			// The client has already been told 200, so the failure
+			// travels as an error event and the stream ends without
+			// its closing [DONE].
+			fail, _ := json.Marshal(openai.ErrorBody{Error: openai.Error{
+				Message: message, Type: openai.ErrUpstream, Code: http.StatusBadGateway,
+			}})
+			_ = openai.WriteEvent(w, fail)
+			_ = http.NewResponseController(w).Flush()
+		} else {
+			openai.WriteError(w, http.StatusBadGateway, openai.ErrUpstream, message)
+		}
+		// Recording the failure must not be cut short by the client
+		// having gone away.
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
 		defer cancel()
 		if err := g.DeadLetters.Add(ctx, admission.DeadLetter{Request: areq, Reason: cause, FailedAt: time.Now()}); err != nil {
@@ -191,6 +222,22 @@ func (g *gateway) handleChat(w http.ResponseWriter, r *http.Request, src core.So
 		}
 	}
 	finish(res.Outcome.String())
+}
+
+// backoff waits before the next try. The wait doubles with each failed
+// try. A random part of it is cut off, so that requests which failed
+// together do not all return together and knock over the server that is
+// still standing. If the client leaves, the wait ends at once and the next
+// Admit sees that the client is gone.
+func (g *gateway) backoff(ctx context.Context, failedTries int) {
+	wait := g.RetryBackoff << (failedTries - 1)
+	wait -= mathrand.N(wait/2 + 1)
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
+	}
 }
 
 // refuse answers a request that never got a slot and names the outcome.
@@ -213,56 +260,93 @@ func (g *gateway) refuse(w http.ResponseWriter, r *http.Request, err error) stri
 	}
 }
 
-// forward sends the request to server and copies the reply to the client.
-// It returns what happened and, for a server failure, why.
-func (g *gateway) forward(w http.ResponseWriter, r *http.Request, server core.Server, body []byte, areq admission.Request, lease admission.Lease, start time.Time) (admission.Result, string) {
-	res := admission.Result{PromptTokens: areq.PromptTokens}
-	failed := func(cause string) (admission.Result, string) {
-		res.Outcome = admission.ServerFailed
-		openai.WriteError(w, http.StatusBadGateway, openai.ErrUpstream, "the model server failed: "+cause)
-		return res, cause
+// errQuiet is why a try is dropped when the model server stops sending.
+var errQuiet = errors.New("the model server went quiet")
+
+// attempt runs the request once on the leased server and gives the slot
+// back before it returns. It reports what happened, why the server failed
+// if it did, and whether any of the reply was written to the client. Until
+// something is written, the client knows nothing of this try.
+func (g *gateway) attempt(w http.ResponseWriter, r *http.Request, lease admission.Lease, body []byte, streamed bool, areq admission.Request, start time.Time) (res admission.Result, cause string, sent bool) {
+	server := lease.Server()
+	inFlight := g.Metrics.InFlight.WithLabelValues(server.ID)
+	inFlight.Inc()
+	// The slot goes back however this function ends. If the code below
+	// panics, the result still says ServerFailed because nothing better
+	// is known.
+	res = admission.Result{Outcome: admission.ServerFailed, PromptTokens: areq.PromptTokens}
+	defer func() {
+		lease.Release(res)
+		inFlight.Dec()
+	}()
+
+	// ctx ends when the client leaves, when the server goes quiet, and
+	// when this try is over. Ending it drops the call to the model server,
+	// which then stops generating. So a try the gateway has given up on is
+	// never left running beside its retry.
+	ctx, cancel := context.WithCancelCause(r.Context())
+	defer cancel(nil)
+	// listen starts the clock on the server's silence again. It runs
+	// before each read, so time spent writing to a slow client is not
+	// held against the server. An unstreamed reply is silent until it is
+	// complete, so silence says nothing there and no clock runs.
+	listen := func() {}
+	if streamed && g.IdleTimeout > 0 {
+		quiet := time.AfterFunc(g.IdleTimeout, func() { cancel(errQuiet) })
+		defer quiet.Stop()
+		listen = func() { quiet.Reset(g.IdleTimeout) }
+	}
+	// broke names what went wrong when talking to the server failed.
+	broke := func(what string, err error) string {
+		switch {
+		case r.Context().Err() != nil:
+			res.Outcome = admission.Canceled
+			return ""
+		case context.Cause(ctx) == errQuiet:
+			return "it sent nothing for " + g.IdleTimeout.String()
+		default:
+			return what + err.Error()
+		}
 	}
 
-	up, err := http.NewRequestWithContext(r.Context(), http.MethodPost, server.URL+"/v1/chat/completions", bytes.NewReader(body))
+	up, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/v1/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return failed(err.Error())
+		return res, err.Error(), false
 	}
 	up.Header.Set("Content-Type", "application/json")
 	up.Header.Set("X-Request-Id", areq.ID)
 	resp, err := g.Upstream.Do(up)
 	if err != nil {
-		if r.Context().Err() != nil {
-			res.Outcome = admission.Canceled
-			return res, ""
-		}
-		return failed(err.Error())
+		return res, broke("", err), false
 	}
 	defer resp.Body.Close()
 
 	switch {
 	case resp.StatusCode >= 500:
-		return failed("it answered " + resp.Status)
+		return res, "it answered " + resp.Status, false
 	case resp.StatusCode >= 400:
 		// The server says the request itself is wrong. Pass its answer on.
 		res.Outcome = admission.Rejected
 		copyHeader(w, resp, "Content-Type")
 		w.WriteHeader(resp.StatusCode)
 		_, _ = io.Copy(w, resp.Body)
-		return res, ""
+		return res, "", true
 	}
 
 	if mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); mediaType == "text/event-stream" {
-		return g.stream(w, r, resp, areq, lease, start, res)
+		events := openai.NewEventReader(resp.Body)
+		next := func() ([]byte, error) {
+			listen()
+			return events.Next()
+		}
+		cause, sent = g.stream(w, next, broke, lease, &res, areq.Source.Name, start)
+		return res, cause, sent
 	}
 
 	// A whole, unstreamed reply.
 	reply, err := io.ReadAll(resp.Body)
 	if err != nil {
-		if r.Context().Err() != nil {
-			res.Outcome = admission.Canceled
-			return res, ""
-		}
-		return failed("its reply was cut off: " + err.Error())
+		return res, broke("its reply was cut off: ", err), false
 	}
 	var whole openai.Chunk
 	if json.Unmarshal(reply, &whole) == nil {
@@ -272,67 +356,92 @@ func (g *gateway) forward(w http.ResponseWriter, r *http.Request, server core.Se
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(reply)
 	res.Outcome = admission.Completed
-	return res, ""
+	return res, "", true
 }
 
-// stream copies a streamed reply to the client one event at a time.
-func (g *gateway) stream(w http.ResponseWriter, r *http.Request, resp *http.Response, areq admission.Request, lease admission.Lease, start time.Time, res admission.Result) (admission.Result, string) {
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("X-Accel-Buffering", "no")
-	w.WriteHeader(http.StatusOK)
+// stream copies a streamed reply to the client one event at a time. It
+// writes the outcome to res, and reports why the server failed, if it did,
+// and whether anything was written to the client.
+func (g *gateway) stream(w http.ResponseWriter, next func() ([]byte, error), broke func(string, error) string, lease admission.Lease, res *admission.Result, source string, start time.Time) (cause string, sent bool) {
 	flusher := http.NewResponseController(w)
-	_ = flusher.Flush()
+	// send writes one event to the client. The first call also sends the
+	// headers, and from then on the reply cannot be taken back.
+	send := func(data []byte) error {
+		if !sent {
+			sent = true
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("X-Accel-Buffering", "no")
+			w.WriteHeader(http.StatusOK)
+		}
+		if err := openai.WriteEvent(w, data); err != nil {
+			return err
+		}
+		_ = flusher.Flush()
+		return nil
+	}
 
-	events := openai.NewEventReader(resp.Body)
-	sawOutput := false
+	// A reply opens with events that carry no text yet, such as the one
+	// that only names the role. They are held back until the first text
+	// arrives. A server that fails before then has shown the client
+	// nothing, so the request can still be retried elsewhere.
+	var held [][]byte
+	sawOutput, refused := false, false
 	for {
-		data, err := events.Next()
+		data, err := next()
 		if err != nil {
-			if r.Context().Err() != nil {
-				res.Outcome = admission.Canceled
-				return res, ""
-			}
-			// The client has already been told 200, so the failure
-			// travels as an error event and the stream ends without
-			// its closing [DONE].
-			cause := "its reply was cut off: " + err.Error()
-			fail, _ := json.Marshal(openai.ErrorBody{Error: openai.Error{
-				Message: "the model server failed: " + cause, Type: openai.ErrUpstream, Code: http.StatusBadGateway,
-			}})
-			_ = openai.WriteEvent(w, fail)
-			_ = flusher.Flush()
-			res.Outcome = admission.ServerFailed
-			return res, cause
+			return broke("its reply was cut off: ", err), sent
 		}
 
 		done := string(data) == openai.Done
-		var chunk openai.Chunk
-		hasOutput := false
-		if !done && json.Unmarshal(data, &chunk) == nil {
-			hasOutput = len(chunk.Choices) > 0 && chunk.Choices[0].Delta.HasOutput()
-			useServerCount(&res, chunk.Usage)
+		var event struct {
+			openai.Chunk
+			Error *openai.Error `json:"error"`
 		}
+		readable := json.Unmarshal(data, &event) == nil
+		if event.Error != nil {
+			// vLLM reports a failure in mid-reply as an error event,
+			// and then still closes the stream with [DONE]. The
+			// event's code is an HTTP status. In the 400s the server
+			// is refusing the request, which is passed on like any
+			// other event. Anything else is the server failing, and
+			// the client must not be handed that [DONE].
+			if code, _ := event.Error.Code.(float64); code < 400 || code >= 500 {
+				return "it reported: " + event.Error.Message, sent
+			}
+			refused = true
+		}
+		hasOutput := len(event.Choices) > 0 && event.Choices[0].Delta.HasOutput()
+		useServerCount(res, event.Usage)
 
-		if err := openai.WriteEvent(w, data); err != nil {
-			res.Outcome = admission.Canceled
-			return res, ""
+		if !sent && readable && !hasOutput && event.Error == nil {
+			held = append(held, data)
+			continue
 		}
-		_ = flusher.Flush()
+		for _, d := range append(held, data) {
+			if send(d) != nil {
+				res.Outcome = admission.Canceled
+				return "", sent
+			}
+		}
+		held = nil
 
 		if done {
 			res.Outcome = admission.Completed
-			return res, ""
+			if refused {
+				res.Outcome = admission.Rejected
+			}
+			return "", sent
 		}
 		if hasOutput {
-			if chunk.Usage == nil {
+			if event.Usage == nil {
 				// Without the server's own count, one event with text
 				// counts as one token.
 				res.OutputTokens++
 			}
 			if !sawOutput {
 				sawOutput = true
-				g.Metrics.FirstToken.WithLabelValues(areq.Source.Name).Observe(time.Since(start).Seconds())
+				g.Metrics.FirstToken.WithLabelValues(source).Observe(time.Since(start).Seconds())
 			}
 			lease.Grow(res.OutputTokens)
 		}
