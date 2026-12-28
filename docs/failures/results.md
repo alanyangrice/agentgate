@@ -106,7 +106,7 @@ These numbers were measured again after the fake's prompt cache was limited by i
 
 ## 7. Model servers go silent in mid-reply
 
-With the limits on silence set to 500 ms, the client got its whole 12-token reply, 1.6 seconds after it asked: five tokens, a pause, five more, a pause, and the last two with `[DONE]`. Both servers that went silent were told to stop and counted one canceled reply each. Every slot came back.
+With the limit on silence in mid-reply set to 500 ms, and the limit before a reply begins left at a minute, the client got its whole 12-token reply, 1.6 seconds after it asked: five tokens, a pause, five more, a pause, and the last two with `[DONE]`. Both servers that went silent were told to stop and counted one canceled reply each. Every slot came back.
 
 **Only a clock ends a silence.** The connection was healthy the whole time. The network had nothing to report, and neither side would ever have closed it. Without the limit, the client waits forever and the slot is never freed.
 

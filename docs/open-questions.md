@@ -269,7 +269,8 @@ A is taken because it is the only one that works alone, and because the failure 
 | The server that writes on | Any server but the one that failed, chosen by the ordinary routing rule | The partial reply is new to every server, so none has an edge beyond the cached prompt |
 | How many times | Each try counts toward `max_attempts` (3), whether it starts over or writes on | One number to explain. A reply too long for three dying servers ends with the error event |
 | The next server refuses to write on | Error event for the client, no third server, and not counted against that server | Servers run the same vLLM, so the next one would refuse too. If that stops being true, try the others |
-| The token counts at the end | Rewritten for the whole reply | A client that reads the counts must not see part of its reply counted as prompt |
+| The token counts at the end | Rewritten for the whole reply. Everything the client was sent is reply, thoughts that were thrown away included. What the last server was handed is taken off its prompt count | A client that reads the counts must not see part of its reply counted as prompt. What is sent and what is handed over are counted apart, because they differ once a try has died thinking: its thoughts went to the client and to no server (found in review) |
+| The client's cap on the reply | Lowered by what is handed to the next server. Thoughts that were thrown away do not count against it | The client then gets the reply one healthy server would have written. The other choice, counting everything the client was sent, cuts an answer short because a server died, which is the failure showing. The cost: more tokens are generated than the cap, at most one try's thinking for each try that died thinking |
 
 **While the model is thinking: the three options.**
 
@@ -286,7 +287,8 @@ A is taken because B risks a wrong answer silently and C makes every healthy rep
 - *Does the model write on cleanly?* The join is in the middle of a sentence or a line of code. A real tokenizer may split the text differently when it reads it back than when it wrote it, and the first new token may repeat or drop a space. The exit test for phase 2: cut a real reply at many points and compare the joined text with an uncut one.
 - *After thinking.* The request to write on carries the earlier reasoning. Whether Muse Glimmer's template then continues the answer, or starts thinking again, or treats the text as thinking, has to be seen. vLLM decides whether the thinking is over by looking at the prompt for the model's end-of-thinking mark.
 - *Into a tool call.* The model is asked to write on from text and is expected to go on to the tool call it was about to make. With a grammar-constrained tool format it may not be able to start one in mid-message.
-- *Tokens against events.* The gateway lowers the client's cap by one for each event it sent. A real server can put several tokens in one event when it is busy, so the total may pass the cap by a few tokens.
+- *Tokens against events.* The gateway counts one token for each event it sent. vLLM puts several tokens in one event when its reader falls behind, which is when servers are busy. The gateway then counts too few: the total may pass the client's cap by a few tokens, and the counts the client is told move a few tokens from reply to prompt (their sum stays right). Exact counts need the server's running count in every event, which is question 5.
+- *Whitespace at the join.* To continue a final message, the transformers library renders the chat template with a marker at the end of the message and cuts there. If the template trims the message, as many do, it also strips the whitespace before the marker. A reply cut just after a newline or an indent would then be continued from before that whitespace, and the client could get it twice. The fake cannot show this. It does now refuse text that is not an exact start of its reply, so every test checks the text handed over, to the last space. A candidate fix, if the real template does this: hold trailing whitespace back until the next piece, so that what the client holds never ends in whitespace.
 - *OpenCode and the error event.* When resuming fails, the plan relies on OpenCode retrying by itself on the gateway's error event. Still unchecked (design note 7).
 
 **Still open.**
@@ -294,6 +296,10 @@ A is taken because B risks a wrong answer silently and C makes every healthy rep
 - *A different sample.* The second server continues with its own random choices. For a client that is the same as one server writing the whole reply. It does mean a reply cannot be reproduced from a seed across a failover.
 - *An unstreamed reply* that fails is sent again from the start, since the client has seen none of it. That costs time on a long reply and is otherwise invisible.
 - *A cap on resumes of their own.* Not built. `max_attempts` covers it.
+- *One token over the cap.* If a server dies when the cap is exactly used up and before it has said so, the next server is asked for one token, since a server refuses a cap of zero. The client gets one token more than it asked for. The gateway could end the reply itself with `length`. Not built: it is one token, in a rare case.
+- *A client that itself asks for its message to be written on* (`continue_final_message` with an assistant message last). The request to carry on then ends with two assistant messages, the client's and the gateway's. A server continues only the last, and some templates refuse two in a row, which the client would see as the error event. Merging the text into the client's message would be right. OpenCode does not send this.
+- *Finish event sent, token counts lost.* If a server dies between its finish event and its token counts, the gateway closes the reply and a client that asked for counts gets none.
+- *Thoughts that come after text* are handed over as one block of thoughts and one of text, so their order is lost. Rare.
 
 ## 16. When does the gateway stop sending requests to a server that keeps failing?
 
@@ -330,6 +336,8 @@ That is `TestOneRequestThatFailsOnEveryServerGetsNoServerSetAside` run at each l
 
 **Still open.**
 
+- *Several bad requests at once.* The limit of 3 is argued from one request that fails on every server. A swarm that sends the same bad prompt from several agents sends several at once, and together they can set a healthy server aside. Offering every server when all are set aside keeps that from becoming an outage.
+- *No off switch in the config file.* `set_aside_after: 0` means the default, 3. A very large number switches the breaker off, which is how the "never" row above was measured.
 - *The time aside on a real GPU.* 5 and 40 seconds are placeholders, not measured: on the fakes any value works. A vLLM that crashes and restarts takes minutes to load, and should say `starting` for that time (question 17), which the breaker never sees.
 - *Two gateways.* Each counts for itself. Two gateways each pay their own three failures. Sharing the count through Redis would save a few tries and add something that can fail. It belongs to the second gateway piece.
 - *A slow server.* A server that answers, far slower than the others, is never set aside. Nothing here measures speed.

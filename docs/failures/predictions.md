@@ -105,7 +105,7 @@ go test ./test/failure -run TestModelServerFailsMidReplyTheWayVLLMDoes -v
 
 ### 7. Model servers go silent in mid-reply
 
-Two model servers. Each one sends five tokens of whatever it is asked to write, then nothing more, and keeps the connection open. The gateway's limits on silence are set to half a second for the test. The defaults are two minutes before a reply begins and 30 seconds once it has. A client asks for a 12-token reply.
+Two model servers. Each one sends five tokens of whatever it is asked to write, then nothing more, and keeps the connection open. For the test, the gateway's limit on silence in the middle of a reply is set to half a second, and its limit before a reply begins to a minute. The defaults are 30 seconds and two minutes. A client asks for a 12-token reply.
 
 - What does the client see, and how long does it take?
 - What are the silent model servers told?
