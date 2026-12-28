@@ -188,7 +188,7 @@ A check that cannot fail proves nothing. Each line below is one thing taken out 
 | Taken out of the chart | The check that failed |
 | --- | --- |
 | Heartbeats go through the ordinary Service (`-register=http://gateway:8080`) | 6: the gateway that check 4 had just started listed no model server |
-| Gateways that are not ready are left off the heartbeat list (`publishNotReadyAddresses: false`) | 13: the old gateway lost its servers while it still had requests, and they hung |
+| Gateways that are not ready are left off the heartbeat list (`publishNotReadyAddresses: false`) | 11: the new gateway was called ready while it listed 2 of the 3 model servers, which could only find it once it was ready. Before check 11 existed, 13: the old gateway lost its servers while it still had requests, and they hung |
 | No pause before the old gateway is told to stop (`preStopSeconds: 0`) | 12: a request to the idle gateway was refused |
 | The old gateway gives up after one second (`shutdown_timeout: 1s`) | 13: replies were cut in the middle |
 | No wait before a new gateway may be called ready (`initialDelaySeconds`) | 11: the new gateway was called ready while it listed 1 of the 3 model servers (2 of 3 in a second run) |
