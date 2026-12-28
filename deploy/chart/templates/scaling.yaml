@@ -1,0 +1,75 @@
+{{- if .Values.keda.enabled }}
+# KEDA changes the number of fake model servers to fit the load.
+#
+# A ScaledObject says: look at these numbers, and keep that Deployment at
+# the size they call for. KEDA reads the numbers from the gateway's own
+# report of its waiting line (GET /debug/admission) every few seconds.
+#
+# The size it aims for is
+#
+#     servers with a reply running  +  requests waiting / slots per server
+#
+# The second part is the plan's "scale on queue length": a line means too
+# few servers. The first part is there because an empty line does not mean
+# too many. When four servers are busy and nobody waits, four is right, and
+# a rule that only looked at the line would take servers away from under
+# their replies. docs/kubernetes.md has the measurement.
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: fakeserver
+spec:
+  scaleTargetRef:
+    name: fakeserver
+  minReplicaCount: {{ .Values.keda.minReplicas }}
+  maxReplicaCount: {{ .Values.keda.maxReplicas }}
+  pollingInterval: {{ .Values.keda.pollingSeconds }}
+  # From some servers to none, once the numbers have said "none" this long.
+  cooldownPeriod: {{ .Values.keda.scaleDownAfterSeconds }}
+  advanced:
+    # From more servers to fewer, once the numbers have stayed lower this
+    # long. The highest size called for in that time is the one kept.
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown:
+          stabilizationWindowSeconds: {{ .Values.keda.scaleDownAfterSeconds }}
+    scalingModifiers:
+      formula: "busy + waiting / {{ .Values.fakeserver.slots }}"
+      target: "1"
+      activationTarget: "0"
+      metricType: AverageValue
+  triggers:
+    - type: metrics-api
+      name: waiting
+      metadata:
+        # KEDA runs in another namespace, where the short name "gateway"
+        # means nothing. The full name says which namespace to look in.
+        url: http://gateway.{{ .Release.Namespace }}.svc:8080/debug/admission
+        valueLocation: waiting
+        targetValue: "1"
+        authMode: bearer
+      authenticationRef:
+        name: gateway-report
+    - type: metrics-api
+      name: busy
+      metadata:
+        url: http://gateway.{{ .Release.Namespace }}.svc:8080/debug/admission
+        # How many of the listed servers have at least one slot in use.
+        valueLocation: "servers.#(slots_in_use>0)#|#"
+        targetValue: "1"
+        authMode: bearer
+      authenticationRef:
+        name: gateway-report
+---
+# The gateway's report needs a gateway key. This tells KEDA where to find
+# one: in the same Secret the gateway reads its keys from.
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: gateway-report
+spec:
+  secretTargetRef:
+    - parameter: token
+      name: gateway-keys
+      key: GATEWAY_KEY_SCALER
+{{- end }}
