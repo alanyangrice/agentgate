@@ -29,7 +29,7 @@ This was chosen because it is the easiest to change. With one gateway, which is 
 
 What two gateways do today, before that decision: each orders its own waiting requests, and neither can overfill a server, because taking a slot is checked in Redis. The order between a request waiting at one gateway and a request waiting at the other is whoever asks Redis first.
 
-**Since the second gateway (28 Dec 2026): none of A, B or C for the line.** The line stays in the memory of the gateway that holds the connections, and only one gateway takes requests at a time (question 18, design note 23). With one gateway in use there is one line, and it is as fair as it was with one gateway. Chosen on the evidence, and Alan's to overrule.
+**Since the second gateway (28 Dec 2026): none of A, B or C for the line.** The line stays in the memory of the gateway that holds the connections, and only one gateway takes requests at a time (question 18, design note 24). With one gateway in use there is one line, and it is as fair as it was with one gateway. Chosen on the evidence, and Alan's to overrule.
 
 A line in Redis was weighed against that and not built:
 
@@ -138,7 +138,7 @@ Two smaller choices sit inside this one. A gateway renews all of its slots with 
 **Since the second gateway (28 Dec 2026).** Still 15 seconds, and both sides of the table can now be seen.
 
 - *The long side, measured.* When the gateway in use is killed under full load, its list in Redis holds every slot, and the second gateway can start nothing until the lease runs out. With 20 agents and the first gateway killed 14 seconds in, the longest wait in the second gateway's line was between 10 and 20 seconds at a lease of 15, and between 5 and 10 at a lease of 5. No request failed for it. Agents waited.
-- *The short side, shown by the model* (design note 25, `scripts/model.sh limit-gateway-stalls`) *and on the real programs.* A gateway that stalls for longer than its lease, while its replies keep running, loses its claim, and the other gateway fills the server a second time. In the failure test that freezes a gateway, with a lease of 2 seconds and replies of 2 seconds, one model server ran 4 replies with 2 slots. How often a gateway stalls that long cannot be measured on a laptop. It is a question for a real machine.
+- *The short side, shown by the model* (design note 26, `scripts/model.sh limit-gateway-stalls`) *and on the real programs.* A gateway that stalls for longer than its lease, while its replies keep running, loses its claim, and the other gateway fills the server a second time. In the failure test that freezes a gateway, with a lease of 2 seconds and replies of 2 seconds, one model server ran 4 replies with 2 slots. How often a gateway stalls that long cannot be measured on a laptop. It is a question for a real machine.
 
 Both harms are mild: a wait of one lease after a crash, or a server that is overfull and slow for a while. A planned restart pays neither, because a gateway that is told to stop keeps renewing until its replies are done. So nothing here is evidence for a different number, and it stays. The third row of the table is still the way out of the trade: a model server that reports what it is really running, in its heartbeat, would let the second gateway see at once that the dead gateway's requests have stopped. Not built. It changes the heartbeat, which the failover piece owns.
 
@@ -394,7 +394,7 @@ That is `TestOneRequestThatFailsOnEveryServerGetsNoServerSetAside` run at each l
 
 **Why it comes up.** Phase 3 asks for a second gateway so that no single machine can stop the agents. A client such as OpenCode is given one address. Two things have to be decided together: whether both gateways take requests or one waits, and what answers at the one address.
 
-**What the code does, and why.** One gateway takes the requests and the other stands by. A small program beside each client, the front door, sends each request to the first healthy gateway in a fixed order (design note 23). Chosen on the evidence below, and Alan's to overrule.
+**What the code does, and why.** One gateway takes the requests and the other stands by. A small program beside each client, the front door, sends each request to the first healthy gateway in a fixed order (design note 24). Chosen on the evidence below, and Alan's to overrule.
 
 *How many take requests.*
 
@@ -448,7 +448,7 @@ Measured with `make load` against an address where no Redis answers (`REDIS_URL=
 
 | Option | Good | Costs |
 | --- | --- | --- |
-| **A. Own count** (taken) | An outage changes nothing a client can see, as long as one gateway is in use, which the front door arranges | With both in use, a server can be filled once per gateway. The model shows that is the most it can be (`Bounded`, design note 25) |
+| **A. Own count** (taken) | An outage changes nothing a client can see, as long as one gateway is in use, which the front door arranges | With both in use, a server can be filled once per gateway. The model shows that is the most it can be (`Bounded`, design note 26) |
 | **B. A fixed share each** | No server is ever overfilled | Halves the gateway that is doing all the work, to guard against the other one, which is doing none. Needs every gateway to know how many gateways there are |
 | **C. A share only while the other gateway is seen alive**: the gateways ping each other | Full capacity alone, no overfill together | A second link between gateways, with its own way to be wrong: "the other is dead" and "I cannot reach the other" look the same. Not built |
 | **D. Refuse new requests while Redis is down** | Never overfills | Redis becomes the single point of failure that the second gateway was added to remove |
@@ -458,7 +458,7 @@ A is taken because the front door already keeps one gateway in use, and for that
 
 **One lost answer from Redis** used to count as an outage until the next renewal, 3 seconds. A gateway now asks again within 100 ms after a failed call, once, and only then treats it as an outage (`TestOneLostAnswerFromRedisDoesNotLeaveAGatewayOnItsOwnCountUntilItsNextRenewal`). The request whose call failed is still served from the gateway's own count. That one slot can be one too many.
 
-**Redis coming back empty** is a different case, found by the model (design note 25). A Redis that restarts without its data answers again and knows nothing. For up to one renewal, 3 seconds, a gateway can be granted a slot that the other is using. Then the other's next call publishes its list again, and a test holds it to that (`TestSlotsAreBackInRedisWithinOneRenewalAfterRedisLosesItsMemory`). It needs both gateways to hold slots at that moment, so it is rare with one in use.
+**Redis coming back empty** is a different case, found by the model (design note 26). A Redis that restarts without its data answers again and knows nothing. For up to one renewal, 3 seconds, a gateway can be granted a slot that the other is using. Then the other's next call publishes its list again, and a test holds it to that (`TestSlotsAreBackInRedisWithinOneRenewalAfterRedisLosesItsMemory`). It needs both gateways to hold slots at that moment, so it is rare with one in use.
 
 | Option | Good | Costs |
 | --- | --- | --- |

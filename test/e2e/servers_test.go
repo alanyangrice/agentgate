@@ -14,6 +14,7 @@ import (
 	"github.com/alanyangrice/agentgate/internal/admission"
 	"github.com/alanyangrice/agentgate/internal/core"
 	"github.com/alanyangrice/agentgate/internal/fakeserver"
+	"github.com/alanyangrice/agentgate/internal/openai"
 	"github.com/alanyangrice/agentgate/internal/registry"
 )
 
@@ -357,6 +358,67 @@ func TestRequestIsRefusedWhenNoServerComesInTime(t *testing.T) {
 	}
 	if waited := time.Since(start); waited < 300*time.Millisecond {
 		t.Errorf("refused after %v, want the request to have waited 300ms for a server", waited)
+	}
+	if got := c.snapshot(t).Waiting; got != 0 {
+		t.Errorf("%d requests still waiting after the refusal, want 0", got)
+	}
+}
+
+// The first server of the day registers, takes one request and is lost.
+// An agent whose request was behind it in line must be told to try again,
+// not left until its own client gives up.
+func TestRequestWaitingWhenTheOnlyServerIsLostIsRefusedNotLeftHanging(t *testing.T) {
+	c := startCluster(t, setup{
+		behavior: fakeserver.Behavior{ReplyTokens: 100_000, TokensPerSecond: 200},
+		policy:   admission.Policy{ReplyReserveTokens: 100, Headroom: 0.1, WaitForServer: 300 * time.Millisecond},
+	})
+	_, silence := c.join(t, "fake-1")
+
+	// One long reply takes the server's only slot.
+	firstCtx, endFirst := context.WithCancel(context.Background())
+	defer endFirst()
+	first := c.chat(t, firstCtx, laptopKey, hello)
+	defer first.Body.Close()
+	if _, err := openai.NewEventReader(first.Body).Next(); err != nil {
+		t.Fatal(err)
+	}
+
+	type reply struct {
+		status int
+		retry  string
+		err    error
+	}
+	second := make(chan reply, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		resp, err := c.do(ctx, laptopKey, hello)
+		if err != nil {
+			second <- reply{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		second <- reply{status: resp.StatusCode, retry: resp.Header.Get("Retry-After")}
+	}()
+	eventually(t, "the second request is waiting in line", func() bool { return c.snapshot(t).Waiting == 1 })
+
+	// It waits for the slot as long as the server is listed, however
+	// long the wait for a server is set to.
+	select {
+	case got := <-second:
+		t.Fatalf("the waiting request was answered with %+v while its server was still listed", got)
+	case <-time.After(500 * time.Millisecond):
+	}
+
+	silence()
+	eventually(t, "the silent server is dropped", func() bool { return !c.lists(t, "fake-1") })
+	select {
+	case got := <-second:
+		if got.err != nil || got.status != http.StatusServiceUnavailable || got.retry == "" {
+			t.Fatalf("the waiting request got %+v, want 503 and a time to try again", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("3 s after the only server was dropped the waiting request has no answer")
 	}
 	if got := c.snapshot(t).Waiting; got != 0 {
 		t.Errorf("%d requests still waiting after the refusal, want 0", got)

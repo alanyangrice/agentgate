@@ -178,11 +178,13 @@ A plain string becomes one of these in one place, where it enters the program: t
 
 Token counts and slot counts are still plain numbers. They are mixed in arithmetic with speeds and times all through the routing rule, and typing them would cost more conversions than it prevents mistakes. Lint also checks that a switch over a type with a fixed set of values, such as a priority or an outcome, names every value, so that a new value cannot be forgotten somewhere.
 
-**18. A request may wait for the first server.** With `admission.wait_for_server_seconds` set, a request that arrives while no server is listed joins the line like any other. It keeps its place in the line's order, and `/debug/admission` counts it as waiting. When the first server registers, the request is checked as it would have been on arrival: one that no server can ever hold is refused, and the rest are served in the line's order. If no server appears in the time set, it is refused with the same `503` as before. A retry that finds no server gets the whole time again, because the server that just died under it is the likeliest reason the list is empty.
+**18. A request may wait for the first server.** With `admission.wait_for_server_seconds` set, a request that arrives while no server is listed joins the line like any other. It keeps its place in the line's order, and `/debug/admission` counts it as waiting. When the first server registers, the request is checked as it would have been on arrival: one that no server can ever hold is refused, and the rest are served in the line's order. If no server appears in the time set, it is refused with the same `503` as before. A retry that finds no server gets the whole time again, because the server that just died under it is the likeliest reason the list is empty. So a request that is retried can wait nearly twice the setting in all.
 
 This is for scaling to zero. When every server is stopped, the first request is what tells an autoscaler to start one, like a customer who rings the bell at an empty counter. If the bell answered "closed", nobody would come to the counter and nobody would ever be served. The setting is off by default, so a gateway with no autoscaler still refuses at once, and a client is not left waiting for a server that nothing will start.
 
-What is not changed: a request already in line when the last server leaves the list waits as it did before, with no limit of its own.
+The same limit holds for a request that was already in line when the last server left the list: it is refused once the list has been empty for the time set. That is the first server of the day registering, taking one request and dying. Without the limit, the requests behind it would wait until their clients gave up, and an agent with nobody watching would be stuck. Each empty spell is counted on its own, so a server that drops off the list for a moment and comes back refuses nobody.
+
+What is not changed: with the setting off, a request already in line when the last server leaves waits as it did before, with no limit of its own. And while a server is listed, no request is refused for waiting, however long.
 
 **19. A server that dies in mid-reply is not the client's problem.** A client such as OpenCode takes a cut-off reply as final, and an agent working alone then stops until a person types "continue". So the gateway finishes the reply on another server, and the client holds one whole reply that arrived a little late. All of it is in `internal/gateway/failover.go`.
 
@@ -244,7 +246,13 @@ Draining is how a server is taken out of service without a client noticing, whic
 
 The state travels in the heartbeat, and not in a call to the gateway, because the heartbeat already reaches every gateway there is, and it repeats: a gateway that restarts learns the state within a second, and nothing has to be told twice. Open question 17 has the alternative.
 
-**23. With two gateways, one takes the requests and the other stands by.** The goal is that no single machine can stop the agents: kill either gateway and they keep working. The obvious way is to send half the requests to each. That is right for a program that keeps nothing in memory between requests. A gateway is not one. It is a scheduler, and what it knows is in its memory: the waiting line (each waiting request is a connection held open to that gateway), whose turn it is, and what it believes each model server has cached. Split the requests over two gateways and there are two lines, each fair only inside itself, and two half-accounts of the caches.
+**23. The gateway reports what an autoscaler decides from.** `/debug/admission` gains two things. `longest_wait_seconds` is how long the request that has been in line longest has waited. `conversations` lists every conversation that sent a request in the last half hour, with the size of its latest prompt and how long ago it was seen. The scaling rule adds up those sizes to see how much memory the agents need (`docs/autoscaling.md`), and it has to count an agent that is quiet for minutes while it runs a tool, which is why the list goes back further than the requests now running.
+
+A conversation is noted when its request joins the line, so one that is waiting counts, and so does one that was refused because no server is listed: with every server stopped, that note is the only sign that someone is asking. A request too large for any server is not noted, because no number of servers would help it.
+
+The autoscaler reads this view over HTTP from each gateway and adds the answers up. The other ways considered: the gateway writing each request to a Redis stream for the autoscaler to read (it would survive an autoscaler restart without a gap, and it makes scaling depend on Redis being up and adds a write to every request), and metrics (they cannot carry one line per conversation). A gateway that has just started has an empty list, so after a restart the autoscaler sees fewer agents than there are until each sends its next request. Servers are only removed after a whole quiet period, which covers the agents that are working. An agent that is in a long tool call across a gateway restart is not counted until it comes back.
+
+**24. With two gateways, one takes the requests and the other stands by.** The goal is that no single machine can stop the agents: kill either gateway and they keep working. The obvious way is to send half the requests to each. That is right for a program that keeps nothing in memory between requests. A gateway is not one. It is a scheduler, and what it knows is in its memory: the waiting line (each waiting request is a connection held open to that gateway), whose turn it is, and what it believes each model server has cached. Split the requests over two gateways and there are two lines, each fair only inside itself, and two half-accounts of the caches.
 
 So one gateway is in use and the other is ready. It is how schedulers are usually run: Slurm has a primary and a backup controller, and Kubernetes runs several copies of its scheduler and lets one of them act. Both gateways run all the time, both hear every model server's heartbeat, both are attached to Redis, and the standby takes over without loading anything.
 
@@ -288,7 +296,7 @@ The cost of going back is that the gateway that returns has forgotten what the m
 
 To look: `make run` starts two gateways and the front door, on ports 8080, 8081 and 8082. `curl localhost:8082/frontdoor/status` says which gateway is in use and which are up, every reply carries the header `X-Gateway`, and the front door logs each time a gateway goes out of use or comes back.
 
-**24. Two gateways share the count of slots, and nothing else.** The count is the ledger in Redis (note 9). The standby holds no slots, so the ledger only has work to do in the moments when both gateways hold some: during a takeover, when the first gateway comes back while replies still run through the second, when two front doors disagree for a moment about which gateway is up, and when somebody addresses the second gateway directly.
+**25. Two gateways share the count of slots, and nothing else.** The count is the ledger in Redis (note 9). The standby holds no slots, so the ledger only has work to do in the moments when both gateways hold some: during a takeover, when the first gateway comes back while replies still run through the second, when two front doors disagree for a moment about which gateway is up, and when somebody addresses the second gateway directly.
 
 In those moments each gateway orders its own line, and between the two it is whoever asks Redis first. A line that both gateways read from Redis was not built (open question 1). It would cost a Redis round trip to decide each turn, it would make the order of the line depend on Redis being up, which note 12 avoids, and it would not help the larger loss in the table above, which is the cache.
 
@@ -302,7 +310,7 @@ When Redis returns, each gateway's next call publishes its whole list, and the c
 
 *One lost answer is not an outage.* A single call to Redis that fails puts a gateway on its own count, the same as an outage does. It used to stay there until its next renewal, up to 3 seconds of not seeing the other gateway's slots, though Redis was fine. Now it asks again within 100 ms, once. If that fails too it is an outage, and the gateway asks at each renewal as before, so a real outage does not turn into ten failed calls a second. Found by the audit of the locks in this piece.
 
-**25. The rules for sharing slots are checked by a model, in every order of events.** A test tries the orders that happen to occur on the day. Two gateways, Redis and a lease that runs out make more orders than tests can reach, and the bug in such a design is usually one particular order. `formal/Slots.tla` is the same rules written in about 300 lines of TLA+, a language for describing a system as a set of small steps, and TLC, its checker, tries every order those steps can happen in. `make model` runs it in about half a minute. Each step in the model names the function it stands for (`Line.dispatch`, the Lua script, `lease.Release`, `Line.probe`).
+**26. The rules for sharing slots are checked by a model, in every order of events.** A test tries the orders that happen to occur on the day. Two gateways, Redis and a lease that runs out make more orders than tests can reach, and the bug in such a design is usually one particular order. `formal/Slots.tla` is the same rules written in about 300 lines of TLA+, a language for describing a system as a set of small steps, and TLC, its checker, tries every order those steps can happen in. `make model` runs it in about half a minute. Each step in the model names the function it stands for (`Line.dispatch`, the Lua script, `lease.Release`, `Line.probe`).
 
 What is promised, and held in every order TLC found:
 
@@ -316,7 +324,7 @@ What is promised, and held in every order TLC found:
 
 Three cases where `NoOverfill` breaks are part of the check, because they are real and a model that hid them would be wrong:
 
-- *Redis is down.* By design (note 24).
+- *Redis is down.* By design (note 25).
 - *Redis forgets.* A Redis that restarts empty is back and knows nothing. The other gateway reads an empty ledger and takes a slot that is in use. This was found by the model and was not known before. It lasts until the first gateway's next call, which publishes its whole list again: one renewal at most, and a test now holds it to that. It is not fixed (open question 19).
 - *A gateway stalls for longer than its lease* while its replies keep running, and the other gateway takes its slots. This is the lease trade-off of open question 7. It can be seen on the real programs: `go test ./test/failure -run TestGatewayFreezesUnderLoad -v` freezes a gateway and prints how many replies a model server ran at once.
 
@@ -330,8 +338,8 @@ These are deliberate gaps, each owned by one of the next pieces.
 
 | Gap | Today | Owner |
 | --- | --- | --- |
-| One fair line when both gateways take requests at once | One gateway is in use at a time (note 23). In the moments when both are, each orders its own line, and between them it is whoever asks Redis first | Not planned (open question 1) |
-| Two gateways while Redis is down | Each serves from its own count. With one in use nothing changes. With both in use they can fill a server twice over between them (note 24) | Chosen, open question 19 |
+| One fair line when both gateways take requests at once | One gateway is in use at a time (note 24). In the moments when both are, each orders its own line, and between them it is whoever asks Redis first | Not planned (open question 1) |
+| Two gateways while Redis is down | Each serves from its own count. With one in use nothing changes. With both in use they can fill a server twice over between them (note 25) | Chosen, open question 19 |
 | The reply-length guess learns from recent replies | A fixed number from the config. The plan's "about the 90th percentile of recent replies" is not built | Not assigned yet |
 | Reading dead letters without `redis-cli` | A Redis Stream and the log | Not assigned yet |
 | A limit on an unstreamed reply, and on connecting to a server | No limit on an unstreamed reply. Connecting uses Go's default of 30 seconds | Open question 9 |
@@ -342,20 +350,20 @@ These are deliberate gaps, each owned by one of the next pieces.
 | Stopping a drained server | The gateway shows when a draining server is idle. Nothing stops it yet | Phase 4 autoscaling |
 | Exact token counts when the client does not ask for usage | Estimates: bytes divided by 4 for the prompt, one per event for the reply, no cache count | Open question 5 |
 | "Small" judged by the part of the prompt that is not cached | The line now knows what is cached where (note 16), and the order of the line still judges "small" by the whole prompt | Open question 6 |
-| One list of servers for two gateways | Every server sends heartbeats to every gateway (note 23). A server that can reach only one gateway is listed only there | Open question 10 |
-| What two gateways believe about the caches | Each knows only what it sent, and the one that takes over starts with nothing. The hash sends a conversation it does not know to the server it was most likely on. Measured for short conversations only (note 23) | Open question 11 |
+| One list of servers for two gateways | Every server sends heartbeats to every gateway (note 24). A server that can reach only one gateway is listed only there | Open question 10 |
+| What two gateways believe about the caches | Each knows only what it sent, and the one that takes over starts with nothing. The hash sends a conversation it does not know to the server it was most likely on. Measured for short conversations only (note 24) | Open question 11 |
 | A real vLLM server on the list | vLLM sends no heartbeats. Something beside it has to: watch its `/health` and send them | Phase 2 |
 | A request that arrives while no server is listed | Refused with `503` and `Retry-After`, at once by default, or after `wait_for_server_seconds` when that is set (note 18). A gateway that has just started has an empty list until the first heartbeats, up to a second | Open question 10 |
 | The reading speed of a server | One number in the config for all servers | Phase 2 benchmarks (open question 11) |
 | Idempotency keys | No key is read. The gateway's own retries never run twice (note 13) | Open question 4 |
 | A model server whose machine vanishes without closing its connections | Cannot be staged on one laptop. `kill -9` still lets the kernel close them | Phase 2 |
-| A gateway told to stop, with no front door | The replies it has begun finish. A stopping gateway takes no heartbeats, so `drop_after` (3 seconds) later it lists no model server. A request still waiting in its line by then is held until the 30 seconds are over and answered `500`. With the front door the waiting requests move to the other gateway at once (note 23) | Not assigned yet |
+| A gateway told to stop, with no front door | The replies it has begun finish. A stopping gateway takes no heartbeats, so `drop_after` (3 seconds) later it lists no model server. A request still waiting in its line by then is held until the 30 seconds are over and answered `500`. With the front door the waiting requests move to the other gateway at once (note 24) | Not assigned yet |
 | A client that cannot run the front door | A phone has nowhere to run it, so it is given one gateway's address and has no second one. One name for several machines on the private network (Tailscale Services) could do it and cannot be tried on one laptop | Phase 2 (open question 18) |
 | The front door with real OpenCode | Checked with `curl` and the load test only. That OpenCode sends a request again after the error event is still unchecked (note 7) | Phase 2 |
 | A reply cut off because its gateway died | Ended with the error event, and the client must ask again. Only a model server's death is hidden by carrying the reply on (note 19) | Open question 18 |
 | A gateway that is up and cannot serve | The front door checks `/healthz`, which says only that the process answers. A gateway that hears from no model server, or cannot reach them, stays in use | Open question 18 |
-| Redis restarting empty with both gateways in use | A server can be overfilled for up to one renewal (note 25) | Open question 19 |
-| A gateway that stalls for longer than its lease | The other gateway may take its slots while its replies still run (note 25) | Open question 7 |
+| Redis restarting empty with both gateways in use | A server can be overfilled for up to one renewal (note 26) | Open question 19 |
+| A gateway that stalls for longer than its lease | The other gateway may take its slots while its replies still run (note 26) | Open question 7 |
 | Prometheus and Grafana containers, dashboards | `/metrics` only | Not assigned yet |
 
 ## Who owns what

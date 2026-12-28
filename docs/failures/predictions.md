@@ -6,7 +6,7 @@ Do not open these until you have written your prediction, because they give the 
 
 - [results.md](results.md), the observed results
 - `test/failure/failure_test.go` and `test/failure/two_gateways_test.go`, the tests themselves
-- notes 23 to 25 of [the design notes](../design.md), for scenarios 14 to 20
+- notes 24 to 26 of [the design notes](../design.md), for scenarios 14 to 20
 
 Every command prints what it does and what each client saw. The first run takes about a minute, because it builds the programs with the race detector.
 

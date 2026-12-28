@@ -343,6 +343,10 @@ out="$(turn "$first,{\"role\":\"assistant\",\"content\":\"I will run the tests.\
 cached="$(grep -o '"cached_tokens":[0-9]*' <<<"$out" | cut -d: -f2)"
 [ "${cached:-0}" -gt 0 ] || fail "the model server found none of the second turn in its cache: $(tail -c 300 <<<"$out")"
 pass "an agent's next turn goes to the server that read the last one, though the other is emptier ($cached tokens found in its cache)"
+snap="$(snapshot)"
+grep -q '"longest_wait_seconds":' <<<"$snap" && grep -q '"conversations":\[{"id":"[0-9]*","prompt_tokens":[1-9][0-9]*,"seconds_since_seen":' <<<"$snap" \
+  || fail "/debug/admission does not report the conversations seen and the longest wait: $snap"
+pass "/debug/admission reports each conversation seen and its size, and the longest wait, for an autoscaler to read"
 wait "$long" || true
 wait_until "the slot of the long reply is free" idle
 slow "$f1"; slow "$f2"

@@ -299,7 +299,7 @@ Both gateways dropped the dead server from their lists within the drop time of o
 
 All 24 replies arrived whole, and no model server ran more than two at once.
 
-**The hard limit holds across gateways, the order does not.** Taking a slot is one step inside Redis, so two gateways can never both take the last one. But there are two lines here, and each is fair only inside itself. Between a request waiting at one gateway and a request waiting at the other, it is whoever asks Redis first. That is why the front door uses one gateway at a time (design note 23).
+**The hard limit holds across gateways, the order does not.** Taking a slot is one step inside Redis, so two gateways can never both take the last one. But there are two lines here, and each is fair only inside itself. Between a request waiting at one gateway and a request waiting at the other, it is whoever asks Redis first. That is why the front door uses one gateway at a time (design note 24).
 
 ## 20. The gateway in use is told to stop, as for a planned restart
 
