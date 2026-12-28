@@ -353,7 +353,7 @@ So once every heartbeat interval the model server looks the name up, and keeps o
 
 The other ways considered. *Ask Kubernetes for the list of gateway pods*: exact and immediate, and it would put a Kubernetes client and its permissions into the model server, which a vLLM sidecar on a plain machine does not have. *Keep the list of servers in Redis for every gateway to read*: rejected in note 24, because a Redis outage would take the list with it. *Have the gateways pass heartbeats on to each other*: a new link between gateways with its own ways to fail. A name lookup works the same on a laptop, on Kubernetes and on plain machines with a DNS name.
 
-Its limit: the list is as fresh as the name service. Kubernetes' own DNS answers for its Services without caching, so a new gateway is found within a second there. A DNS that caches for 30 seconds would delay it by that long (open question 20).
+Its limit: the list is as fresh as the name service. Kubernetes' own DNS answers for its Services without caching, so a new gateway is found within a second there. A DNS that caches for 30 seconds would delay it by that long (open question 21).
 
 **28. A program told to stop finishes what it has.** `SIGTERM` is the polite request to stop. Ctrl-C sends its cousin, and a process manager or Kubernetes sends it before every upgrade, so it happens far more often than a crash. A program that treats it as a crash turns every upgrade into a small outage.
 
@@ -380,7 +380,7 @@ Both are checked on the real programs in `make verify`, and each check was seen 
 | Starts a replacement for a model server that died | Finishes the reply that server was writing (note 19) |
 | Changes the number of model servers, through KEDA | Reports the numbers that is decided from (note 23), and holds a request in line while the first server starts (note 18) |
 
-One gateway pod runs, and a rolling update starts the new one before the old one is told to stop. With 20 agents sending requests through that swap, no request fails (`make k8s-verify`). The first measurement, before notes 27 and 28, lost 456 of 583 requests. Why one pod and not the standby and front door of note 24 is open question 20, and the scaling rule is open question 21.
+One gateway pod runs, and a rolling update starts the new one before the old one is told to stop. With 20 agents sending requests through that swap, no request fails (`make k8s-verify`). The first measurement, before notes 27 and 28, lost 456 of 583 requests. Why one pod and not the standby and front door of note 24 is open question 21, and the scaling rule is open question 22.
 
 ## What the skeleton does not do
 
@@ -408,8 +408,8 @@ These are deliberate gaps, each owned by one of the next pieces.
 | Idempotency keys | No key is read. The gateway's own retries never run twice (note 13) | Open question 4 |
 | A model server whose machine vanishes without closing its connections | Cannot be staged on one laptop. `kill -9` still lets the kernel close them | Phase 2 |
 | A reply that outlasts `shutdown_timeout` when its gateway is told to stop | Cut when the time is up: 30 seconds by default, a little under 15 minutes in the Kubernetes chart (note 28) | Not assigned yet |
-| A gateway that crashes on Kubernetes | Started again in about six seconds. Requests sent in between are refused, and the replies that were running are cut. The standby gateway and the front door are not in the chart | Open question 20 |
-| How many model servers run on Kubernetes | KEDA, from two numbers of the gateway's report, or our autoscaler. Not both, and not yet compared on the same load | Open question 21 |
+| A gateway that crashes on Kubernetes | Started again in about six seconds. Requests sent in between are refused, and the replies that were running are cut. The standby gateway and the front door are not in the chart | Open question 21 |
+| How many model servers run on Kubernetes | KEDA, from two numbers of the gateway's report, or our autoscaler. Not both, and not yet compared on the same load | Open question 22 |
 | A client that cannot run the front door | A phone has nowhere to run it, so it is given one gateway's address and has no second one. One name for several machines on the private network (Tailscale Services) could do it and cannot be tried on one laptop | Phase 2 (open question 18) |
 | The front door with real OpenCode | Checked with `curl` and the load test only. That OpenCode sends a request again after the error event is still unchecked (note 7) | Phase 2 |
 | A reply cut off because its gateway died | Ended with the error event, and the client must ask again. Only a model server's death is hidden by carrying the reply on (note 19) | Open question 18 |
@@ -429,7 +429,7 @@ Three pieces are built next, in parallel. Each has its own folders, so they shou
 | Fake servers and failure tests | `internal/fakeserver`, `test/`, `scripts/` | `fakeserver.Behavior` and the `/fake/` endpoints |
 | The list of servers and routing (phase 3) | `internal/registry`, `internal/admission/route.go`, `internal/gateway/fingerprint.go` | `registry.Registry` for who is alive, `Request.Prefixes` and `Request.Conversation` for what a prompt is, `place` in `route.go` for where it goes |
 | Failover, the circuit breaker and draining (phase 3) | `internal/gateway/failover.go`, `internal/registry/health.go` | `stream` and `carryOn` for a reply that is cut off, `registry.Live.Tried` for how a try went, the heartbeat's `state` and `GET /debug/servers` for taking a server out of service |
-| Autoscaling (phase 4) | `internal/autoscale`, `cmd/scalesim` | `autoscale.Decide` and `autoscale.Reconcile` for the decision, `sim.Run` to try a rule on simulated load. `docs/autoscaling.md` has the design and the measurements |
+| Autoscaling (phase 4) | `internal/autoscale`, `cmd/scalesim`, `cmd/autoscaler` | `autoscale.Decide` and `autoscale.Reconcile` for the decision, `sim.Run` to try a rule on simulated load, `control.Controller.Step` for one look at the real programs, `pool.Local` for the servers and `leader.Lease` for which autoscaler acts. `docs/autoscaling.md` has the design and the measurements |
 | The second gateway (phase 3) | `internal/frontdoor`, `cmd/frontdoor`, `formal/`, `scripts/model.sh` | `frontdoor.New` and its `-gateways` list for what stands in front, `formal/Slots.tla` and `make model` for the rules two gateways share slots by |
 | Kubernetes (phase 5) | `deploy/`, `scripts/k8s.sh`, `.github/workflows/k8s.yml`, `internal/gateway/stop.go`, `docs/kubernetes.md` | The chart's `values.yaml` for every setting, `gateway.Stoppable` for what a gateway does when told to stop, `registry.Announce` for where heartbeats go, `make k8s-verify` for the checks |
 

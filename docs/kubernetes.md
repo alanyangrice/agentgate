@@ -96,7 +96,7 @@ The usual Kubernetes answer for a program that must not go down is "run three co
 
 So the Deployment keeps one gateway, and a rolling update starts the new one before it removes the old one. For the length of one hand-over two gateways are alive, and that is exactly the case the shared count in Redis was built for.
 
-What one pod costs is in [What this does not do](#what-this-does-not-do), and the alternative that was weighed, the standby and front door of note 24 run as pods, is in open question 20.
+What one pod costs is in [What this does not do](#what-this-does-not-do), and the alternative that was weighed, the standby and front door of note 24 run as pods, is in open question 21.
 
 ## What happens when the gateway is replaced
 
@@ -207,8 +207,8 @@ Two things came out of this that are worth knowing.
 
 ## What this does not do
 
-- **A crash of the gateway still hurts.** Kubernetes has the gateway back in about six seconds. Requests sent in those seconds are refused, replies that were running are cut and not carried on (open question 18), and the first requests afterwards wait up to 15 seconds more, until the dead gateway's slots run out in Redis (open question 7). The standby and front door of note 24 would take the new requests in that gap. They are not in the chart, and open question 20 says why and what it would take.
-- **Two replacements within seconds make some requests slow.** While an old gateway empties its line, requests at the new one wait for it. One replacement costs nothing visible. With two replacements ten seconds apart, 1 to 10 of about 135 requests waited more than 20 seconds (open question 20).
+- **A crash of the gateway still hurts.** Kubernetes has the gateway back in about six seconds. Requests sent in those seconds are refused, replies that were running are cut and not carried on (open question 18), and the first requests afterwards wait up to 15 seconds more, until the dead gateway's slots run out in Redis (open question 7). The standby and front door of note 24 would take the new requests in that gap. They are not in the chart, and open question 21 says why and what it would take.
+- **Two replacements within seconds make some requests slow.** While an old gateway empties its line, requests at the new one wait for it. One replacement costs nothing visible. With two replacements ten seconds apart, 1 to 10 of about 135 requests waited more than 20 seconds (open question 21).
 - **One machine.** kind is a single node, so nothing here shows what happens when a machine is lost. On a real cluster, Kubernetes by default waits five minutes before it moves the pods of a machine that went silent. That is the case a standby gateway on a second machine is for.
 - **No real model.** The fake servers stand in for vLLM. A real server needs a GPU node, an image of several gigabytes, minutes to load, and a preStop step that drains it.
 - **On a cloud cluster (part B) some things differ.** Images come from a registry and are not copied in. Clients reach the gateway through a load balancer and not a port on the node. Real keys come from the cloud's secret store. And the cluster's name lookups may be cached for up to 30 seconds, which would delay step 2 of the hand-over. kind does not cache them. That needs checking there before this is trusted.
