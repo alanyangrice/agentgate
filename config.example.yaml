@@ -22,9 +22,10 @@ sources:
     # key_env: GATEWAY_KEY_SWARM
 
 # Model servers add themselves to the gateway's list. Each one sends a
-# heartbeat to PUT /servers/{id} with this key, saying its address and size,
-# and repeats it for as long as it is up. The fake servers do this when
-# started with -register (make run does that).
+# heartbeat to PUT /servers/{id} with this key, saying its address, its size
+# and its state (starting, serving or draining), and repeats it for as long
+# as it is up. Only a serving server is sent requests. The fake servers do
+# this when started with -register (make run does that).
 #   key:        what a model server must send to be listed. Whoever is
 #               listed is sent prompts, so this is not a source's key
 #   drop_after: a server that has sent no heartbeat for this long is given
@@ -106,14 +107,28 @@ routing:
 #   url: redis://localhost:6379/0
 #   lease_ttl_seconds: 15
 
-# What the gateway does when a model server fails. A request that fails
-# before any of its reply has reached the client is tried again, on another
-# server when there is one. These numbers are placeholders, not decisions.
-#   max_attempts:  tries per request, the first one included
-#   retry_backoff: longest wait before the second try; doubles after that
-#   idle_timeout:  a server that sends nothing for this long during a
-#                  streamed reply counts as failed
+# What the gateway does when a model server fails. A try that fails is
+# followed by another, on another server when there is one, and the client
+# is not told. A reply that was cut off in the middle is carried on from
+# where it stopped (docs/design.md, "Failover"). The numbers were chosen on
+# the fake servers and are to be measured again on a real GPU
+# (docs/open-questions.md, questions 9, 15 and 16).
+#   max_attempts:    tries per request, the first one included
+#   retry_backoff:   longest wait before the second try; doubles after that
+#   idle_timeout:    a server that sends nothing for this long before its
+#                    reply begins counts as failed. It is long because a
+#                    server reads a long prompt in silence
+#   stall_timeout:   the same limit once the reply has begun, when silence
+#                    is no longer the reading of a prompt
+#   set_aside_after: a server on which this many tries in a row have failed
+#                    is given no requests for a while
+#   set_aside_for:   how long that while is the first time. Each time the
+#                    request that tries the server afterwards fails too, it
+#                    doubles, up to eight times this
 upstream:
   max_attempts: 3
   retry_backoff: 250ms
   idle_timeout: 2m
+  stall_timeout: 30s
+  set_aside_after: 3
+  set_aside_for: 5s

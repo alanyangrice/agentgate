@@ -11,16 +11,19 @@ Every command prints what it does and what each client saw. The first run takes 
 
 Scenarios 9, 10 and 12 need Redis. Start one with `make redis`. Without `REDIS_URL` those three are skipped.
 
+Scenarios 1, 6, 7 and 8 changed on 28 Dec 2026, when the gateway learned to hide a failing model server (phase 3). Scenario 13 is new. If you had already written a prediction for one of the four, keep it: the results say what happened before the change as well.
+
 ## Scenarios
 
 ### 1. A model server is killed while replies stream from it
 
 Two model servers with two slots each. Six clients ask at once, so four replies are streaming and two requests wait in line. Each reply takes three seconds. One model server is then killed with `kill -9`.
 
-- What do the two clients whose replies came from the killed server see?
+- What do the two clients whose replies came from the killed server see? They already hold the first tokens of their replies.
 - What do the two clients on the other server see?
 - What happens to the two requests that were waiting in line?
-- What does the gateway hold afterwards?
+- In what order do the six finish, and how long does each take?
+- What does the gateway do about the dead server afterwards?
 
 Your prediction:
 
@@ -86,13 +89,13 @@ make load
 FAKE_CACHE_TOKENS=4000 make load
 ```
 
-### 6. A model server fails the way vLLM does
+### 6. Model servers fail the way vLLM does
 
-One model server. A client asks for a 50-token reply. After 5 tokens the server sends an error event and then still ends the stream with `[DONE]`, on a healthy connection. This is what vLLM does when a request fails inside it.
+Two model servers. Each one fails five tokens into whatever it is asked to write: it sends an error event and then still ends the stream with `[DONE]`, on a healthy connection. This is what vLLM does when a request fails inside it. A request gets three tries. A client asks for a 12-token reply, and then for a 50-token reply.
 
-- What should the client see, and how does it tell this from a complete reply?
-- What does the gateway count the request as?
-- What can the gateway do about it by itself?
+- What does the client see for the 12-token reply? How many tries work on it, and what is each one asked?
+- What does the client see for the 50-token reply, and how does it tell this from a complete reply?
+- What does the gateway count each request as?
 
 Your prediction:
 
@@ -100,13 +103,13 @@ Your prediction:
 go test ./test/failure -run TestModelServerFailsMidReplyTheWayVLLMDoes -v
 ```
 
-### 7. A model server goes silent in mid-reply
+### 7. Model servers go silent in mid-reply
 
-One model server. After 5 tokens it sends nothing more and keeps the connection open. The gateway's limit on silence is set to half a second for the test. The default is two minutes.
+Two model servers. Each one sends five tokens of whatever it is asked to write, then nothing more, and keeps the connection open. For the test, the gateway's limit on silence in the middle of a reply is set to half a second, and its limit before a reply begins to a minute. The defaults are 30 seconds and two minutes. A client asks for a 12-token reply.
 
-- How long does the client wait, and what ends the wait?
-- What is the model server told?
-- What happens to the slot?
+- What does the client see, and how long does it take?
+- What are the silent model servers told?
+- How long would it take with the default limits?
 
 Your prediction:
 
@@ -116,10 +119,10 @@ go test ./test/failure -run TestModelServerGoesSilentMidReply -v
 
 ### 8. One of two model servers is broken
 
-Two model servers, and twelve requests at once. One server is healthy. The other is broken in one of three ways: it answers `500` to everything, it accepts requests and never answers, or it is dead.
+Two model servers with two slots each, and twelve requests at once. One server is healthy. The other is broken in one of three ways: it answers `500` to everything, it accepts requests and never answers, or it is dead.
 
 - What do the twelve clients see in each case?
-- How many tries land on the broken server?
+- How many tries land on the broken server in each case, and what stops more from landing there?
 - Which of the three would cost clients the most time with the default settings?
 
 Your prediction:
@@ -187,4 +190,19 @@ Your prediction:
 
 ```
 REDIS_URL=redis://localhost:6379/0 go test ./test/failure -run TestGatewayKilledWhileItsSlotsAreInRedis -v
+```
+
+### 13. A model server is killed at three points of a reply
+
+Two model servers and one client. The reply is 10 tokens of text followed by a tool call, which the model server sends in 20 pieces: first the call's name, then its arguments a few characters at a time. The server that is writing the reply is killed with `kill -9`. The test does this three times: while the server is still reading the prompt, in the middle of the text, and in the middle of the tool call.
+
+- What does the client hold at the moment of each kill?
+- What does the client see in the end, each time?
+- What is the other server asked to do, each time?
+- In the third case some pieces of the tool call had already left the model server. Where are they?
+
+Your prediction:
+
+```
+go test ./test/failure -run TestModelServerKilledAtThreePointsOfAReply -v
 ```

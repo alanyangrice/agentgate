@@ -16,9 +16,9 @@ import (
 // Scenario 1. A model server dies while replies are streaming from it and
 // more requests are waiting in line.
 //
-// What must hold: no client is left hanging. Each one either gets its
-// whole reply or is plainly told the request failed, and never a cut-off
-// reply that looks complete. Afterwards the gateway holds nothing.
+// What must hold: no client can tell. Every one of them gets its whole
+// reply, each token once: the two replies that were cut are carried on by
+// the server that lived. Afterwards the gateway holds nothing.
 func TestModelServerKilledUnderLoad(t *testing.T) {
 	const replyTokens = 300
 	c := start(t, setup{servers: 2, slots: 2})
@@ -33,24 +33,32 @@ func TestModelServerKilledUnderLoad(t *testing.T) {
 
 	c.kill(c.fakes[0])
 
-	whole, failed := 0, 0
-	for _, r := range c.collect(replies, 6, 15*time.Second) {
-		t.Logf("a client saw: %v", r)
+	whole := 0
+	for _, r := range c.collect(replies, 6, 40*time.Second) {
+		// The client cannot tell what happened to its request. The
+		// gateway's log can.
+		behind := "its server lived"
 		switch {
-		case r.whole(replyTokens):
+		case len(c.logged("carrying the reply on", r.id)) > 0:
+			behind = "its reply was cut and carried on by the other server"
+		case len(c.logged("model server failed", r.id)) > 0:
+			behind = "it was sent to the dead server first, before any reply, and tried again"
+		}
+		t.Logf("a client saw: %v (%s)", r, behind)
+		if r.whole(replyTokens) {
 			whole++
-		case r.failedCleanly():
-			failed++
-		default:
-			t.Errorf("a client got neither a whole reply nor a clear failure: %v", r)
+		} else {
+			t.Errorf("a client did not get its whole reply: %v", r)
 		}
 	}
-	t.Logf("%d whole replies, %d clear failures", whole, failed)
-	if whole < 2 {
-		t.Errorf("%d whole replies, want at least the 2 that were streaming from the server that lived", whole)
+	survivor := c.stats(c.fakes[1])
+	t.Logf("%d whole replies; the gateway carried %d replies on and counted %d failed tries on the dead server; the server that lived was asked to write on %d times",
+		whole, c.counted("gateway_reply_resumes_total"), c.counted("gateway_server_failures_total", `server="fake-1"`), survivor.Continued)
+	if survivor.Continued != 2 {
+		t.Errorf("the server that lived was asked to write on %d times, want 2: once for each reply the dead server was streaming", survivor.Continued)
 	}
-	if failed < 2 {
-		t.Errorf("%d clear failures, want at least the 2 replies that were cut after their text had begun", failed)
+	if n := c.counted("gateway_requests_total", `outcome="completed"`); n != 6 {
+		t.Errorf("the gateway counted %d completed requests, want 6", n)
 	}
 	c.wantNothingHeld()
 }
@@ -423,55 +431,77 @@ func TestGatewayKilledWhileItsSlotsAreInRedis(t *testing.T) {
 	c.wantNothingHeld()
 }
 
-// Scenario 6. A model server fails in mid-reply the way vLLM does: an
-// error event, and then the stream still ends with [DONE] on a healthy
-// connection.
+// Scenario 6. Model servers fail in mid-reply the way vLLM does: an error
+// event, and then the stream still ends with [DONE] on a healthy
+// connection. Both servers do it, five tokens into whatever they are asked
+// to write.
 //
-// What must hold: the client is not told the reply is complete, and the
-// gateway does not count it as completed.
+// What must hold: a reply that three tries can finish reaches the client
+// whole, and the client cannot tell it took three. A reply too long for
+// three tries ends with an error event and no [DONE], with each token the
+// client did get sent once, and it is not counted as completed.
 func TestModelServerFailsMidReplyTheWayVLLMDoes(t *testing.T) {
-	c := start(t, setup{servers: 1, slots: 2})
-	c.behaveAll(fakeserver.Behavior{ReplyTokens: 50, ErrorAfterTokens: 5})
+	c := start(t, setup{servers: 2, slots: 2})
 
+	c.behaveAll(fakeserver.Behavior{ReplyTokens: 12, ErrorAfterTokens: 5})
 	r := c.chat(context.Background(), laptopKey, "hello")
-	t.Logf("the client saw: %v", r)
-	if r.text != fakeserver.Reply(5) {
-		t.Errorf("the client got the text %q, want the 5 tokens sent before the failure", r.text)
+	t.Logf("a 12-token reply: the client saw: %v", r)
+	if !r.whole(12) {
+		t.Errorf("the client saw %v, want the whole 12-token reply", r)
+	}
+	tries := c.stats(c.fakes[0]).Started + c.stats(c.fakes[1]).Started
+	continued := c.stats(c.fakes[0]).Continued + c.stats(c.fakes[1]).Continued
+	t.Logf("the model servers ran %d tries, %d of them asked to write on from the text so far", tries, continued)
+	if tries != 3 || continued != 2 {
+		t.Errorf("the model servers ran %d tries, %d asked to write on; want 3 and 2", tries, continued)
+	}
+
+	c.behaveAll(fakeserver.Behavior{ReplyTokens: 50, ErrorAfterTokens: 5})
+	r = c.chat(context.Background(), laptopKey, "hello again")
+	t.Logf("a 50-token reply: the client saw: %v", r)
+	if r.text != fakeserver.Reply(15) {
+		t.Errorf("the client got %d bytes of text, want the 15 tokens that three tries produced, each once", len(r.text))
 	}
 	if !r.failedCleanly() {
 		t.Errorf("the client saw %v, want an error event and no [DONE]", r)
 	}
 	completed, failed := c.counted("gateway_requests_total", `outcome="completed"`), c.counted("gateway_requests_total", `outcome="server_failed"`)
 	t.Logf("the gateway counted %d completed and %d server_failed", completed, failed)
-	if completed != 0 || failed != 1 {
-		t.Errorf("the gateway counted %d completed and %d server_failed, want 0 and 1", completed, failed)
+	if completed != 1 || failed != 1 {
+		t.Errorf("the gateway counted %d completed and %d server_failed, want 1 and 1", completed, failed)
 	}
 	c.wantNothingHeld()
 }
 
-// Scenario 7. A model server goes silent in mid-reply. The connection
-// stays open and nothing more arrives.
+// Scenario 7. Model servers go silent in mid-reply. The connection stays
+// open and nothing more arrives. Both servers do it, five tokens into
+// whatever they are asked to write.
 //
-// What must hold: the client is not left waiting. Soon after the silence
-// limit it is plainly told the reply failed, the model server is told to
-// stop, and the slot comes back.
+// What must hold: the client is not left waiting. Each silence is noticed
+// after the limit, the silent server is told to stop, and the reply is
+// carried on. The client gets the whole reply, late by about two limits.
+//
+// The limit that must catch it is the short one for silence in mid-reply.
+// The limit for a server that has not begun to answer is set far longer
+// than the test waits, as it is in real use, where it has to allow for the
+// reading of a long prompt.
 func TestModelServerGoesSilentMidReply(t *testing.T) {
 	const silenceLimit = 500 * time.Millisecond
-	c := start(t, setup{servers: 1, slots: 2, silenceLimit: silenceLimit})
-	c.behaveAll(fakeserver.Behavior{ReplyTokens: 50, StallAfterTokens: 5})
+	c := start(t, setup{servers: 2, slots: 2, silenceLimit: silenceLimit, readingLimit: time.Minute})
+	c.behaveAll(fakeserver.Behavior{ReplyTokens: 12, StallAfterTokens: 5})
 
 	replies := c.chatAll(context.Background(), 1, laptopKey, "hello")
-	r := c.collect(replies, 1, 10*time.Second)[0]
+	r := c.collect(replies, 1, 20*time.Second)[0]
 	t.Logf("with a silence limit of %v the client saw: %v", silenceLimit, r)
-	if len(r.text) == 0 || !r.failedCleanly() {
-		t.Errorf("the client saw %v, want the first tokens, then an error event and no [DONE]", r)
+	if !r.whole(12) {
+		t.Errorf("the client saw %v, want the whole 12-token reply", r)
 	}
-	if r.took < silenceLimit || r.took > silenceLimit+2*time.Second {
-		t.Errorf("the client was told after %v, want soon after the %v silence limit", r.took, silenceLimit)
+	if r.took < 2*silenceLimit || r.took > 2*silenceLimit+4*time.Second {
+		t.Errorf("the reply took %v, want a little over two silences of %v", r.took, silenceLimit)
 	}
-	c.eventually("the model server is told to stop", func() bool {
-		s := c.stats(c.fakes[0])
-		return s.InFlight == 0 && s.Canceled == 1
+	c.eventually("the two servers that went silent are told to stop", func() bool {
+		a, b := c.stats(c.fakes[0]), c.stats(c.fakes[1])
+		return a.InFlight == 0 && b.InFlight == 0 && a.Canceled+b.Canceled == 2
 	})
 	c.wantNothingHeld()
 }
@@ -506,10 +536,124 @@ func TestOneOfTwoModelServersIsBroken(t *testing.T) {
 					t.Errorf("a client saw: %v, want a whole reply", r)
 				}
 			}
+			failures := c.counted("gateway_server_failures_total", `server="fake-1"`)
 			t.Logf("%d of %d clients got a whole reply; the gateway counted %d failed tries on the broken server",
-				whole, requests, c.counted("gateway_server_failures_total", `server="fake-1"`))
+				whole, requests, failures)
 			if n := c.stats(c.fakes[1]).Completed; n != requests {
 				t.Errorf("the healthy server completed %d replies, want all %d", n, requests)
+			}
+			// Three failures in a row set the server aside. With two
+			// slots, one more try can be running there when the third
+			// fails.
+			if failures > 4 {
+				t.Errorf("%d tries failed on the broken server, want it left alone after 4 at most", failures)
+			}
+			var page struct {
+				Servers []struct {
+					ID    string `json:"id"`
+					State string `json:"state"`
+				} `json:"servers"`
+			}
+			if err := get(c.url+"/debug/servers", laptopKey, &page); err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("GET /debug/servers shows: %+v", page.Servers)
+			// A server that never answers holds its two tries until the
+			// silence limit, and by then the other server may have
+			// answered everyone: two failures do not set it aside.
+			want := "serving"
+			if failures >= 3 {
+				want = "set_aside"
+			}
+			if len(page.Servers) != 2 || page.Servers[0].State != want || page.Servers[1].State != "serving" {
+				t.Errorf("GET /debug/servers shows %+v, want the broken server %s after %d failed tries and the other serving", page.Servers, want, failures)
+			}
+			c.wantNothingHeld()
+		})
+	}
+}
+
+// Scenario 13. A model server is killed at three points of a reply: while
+// it reads the prompt, in the middle of the text, and in the middle of a
+// tool call. One client, two servers.
+//
+// What must hold, each time: the client gets one complete reply and no
+// error. It never holds text twice, and never half a tool call.
+func TestModelServerKilledAtThreePointsOfAReply(t *testing.T) {
+	// The reply is 10 tokens of text and then a tool call in 20 pieces.
+	// At 20 tokens a second the text takes half a second and the call one
+	// second more.
+	reply := fakeserver.Behavior{ReplyTokens: 10, ToolCallPieces: 20, TokensPerSecond: 20}
+	for point, s := range map[string]struct {
+		behavior fakeserver.Behavior
+		// wait returns at the moment to kill the server.
+		wait func(c *cluster)
+		// writeOn is whether the other server must be asked to write on
+		// from text the client already holds.
+		writeOn int
+	}{
+		"before the first token": {
+			// The prompt is about 10 tokens, so reading it takes over a second.
+			behavior: fakeserver.Behavior{ReplyTokens: 10, ToolCallPieces: 20, TokensPerSecond: 20, PromptTokensPerSecond: 6},
+			wait:     func(*cluster) { time.Sleep(300 * time.Millisecond) },
+		},
+		"in the middle of the text": {
+			behavior: reply,
+			writeOn:  1,
+			wait: func(c *cluster) {
+				c.eventually("the first text has reached the client", func() bool { return c.counted("gateway_time_to_first_token_seconds_count") == 1 })
+				time.Sleep(200 * time.Millisecond)
+			},
+		},
+		"in the middle of the tool call": {
+			behavior: reply,
+			writeOn:  1,
+			wait: func(c *cluster) {
+				c.eventually("the first text has reached the client", func() bool { return c.counted("gateway_time_to_first_token_seconds_count") == 1 })
+				time.Sleep(900 * time.Millisecond)
+			},
+		},
+	} {
+		t.Run(point, func(t *testing.T) {
+			c := start(t, setup{servers: 2, slots: 2})
+			c.behaveAll(s.behavior)
+
+			replies := c.chatAll(context.Background(), 1, laptopKey, "hello")
+			var busy *process
+			c.eventually("one model server is working on the request", func() bool {
+				for _, fake := range c.fakes {
+					if c.stats(fake).InFlight == 1 {
+						busy = fake
+					}
+				}
+				return busy != nil
+			})
+			s.wait(c)
+			c.kill(busy)
+
+			r := c.collect(replies, 1, 30*time.Second)[0]
+			t.Logf("the client saw: %v", r)
+			if !r.whole(10) {
+				t.Errorf("the client saw %v, want the 10 tokens of text once, [DONE] and no error", r)
+			}
+			if !r.wholeCall() {
+				t.Errorf("the client's tool call has IDs %v and arguments %q, want the one whole call", r.callIDs, r.arguments)
+			}
+			survivor := c.fakes[0]
+			if survivor == busy {
+				survivor = c.fakes[1]
+			}
+			lived := c.stats(survivor)
+			t.Logf("the server that lived ran %d tries, %d of them asked to write on; the gateway carried %d replies on",
+				lived.Started, lived.Continued, c.counted("gateway_reply_resumes_total"))
+			if lived.Started != 1 || lived.Continued != s.writeOn {
+				t.Errorf("the server that lived ran %d tries, %d asked to write on; want 1 and %d", lived.Started, lived.Continued, s.writeOn)
+			}
+			for _, line := range append(c.logged("model server failed"), c.logged("carrying the reply on")...) {
+				t.Logf("gateway log: %s", line)
+			}
+			if n := c.counted("gateway_requests_total", `outcome="completed"`); n != 1 {
+				t.Errorf("the gateway counted %d completed requests, want 1", n)
 			}
 			c.wantNothingHeld()
 		})

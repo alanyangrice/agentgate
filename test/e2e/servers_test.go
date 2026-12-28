@@ -52,7 +52,17 @@ func (c *cluster) announce(t *testing.T, id core.ServerID, loading time.Duration
 	ctx, silence := context.WithCancel(context.Background())
 	t.Cleanup(silence)
 	self := core.Server{ID: id, URL: ts.URL, Slots: serverSlots, CacheTokens: serverCacheTokens}
-	go registry.Announce(ctx, c.gateway.URL, serverKey, self, fake.Ready, heartbeat, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	state := func() registry.State {
+		switch {
+		case !fake.Ready():
+			return registry.Starting
+		case fake.Draining():
+			return registry.Draining
+		default:
+			return registry.Serving
+		}
+	}
+	go registry.Announce(ctx, c.gateway.URL, serverKey, self, state, heartbeat, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	return fake, silence
 }
 
