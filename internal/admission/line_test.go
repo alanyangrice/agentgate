@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -72,4 +74,71 @@ func TestALineThatCannotReachItsLedgerPassesTheSharedSuite(t *testing.T) {
 	admissiontest.Run(t, func(_ *testing.T, servers []core.Server, p admission.Policy) admission.Admitter {
 		return admission.NewShared(registry.Static(servers), p, downLedger{}, 5*time.Millisecond, slog.New(slog.DiscardHandler))
 	})
+}
+
+// listing is a registry whose list a test can change.
+type listing struct {
+	mu      sync.Mutex
+	servers []core.Server
+}
+
+func (l *listing) Servers(context.Context) ([]core.Server, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.servers), nil
+}
+
+func (l *listing) set(servers ...core.Server) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.servers = servers
+}
+
+// A server that drops off the list and comes back is a new process with an
+// empty cache. If the line still believed it held the conversations it had
+// read, it would keep sending them there to be read again from the start.
+func TestAServerThatLeftTheListIsNoLongerTakenToHoldConversations(t *testing.T) {
+	a := core.Server{ID: "a", URL: "http://a", Slots: 2, CacheTokens: 100_000}
+	b := core.Server{ID: "b", URL: "http://b", Slots: 2, CacheTokens: 100_000}
+	reg := &listing{}
+	reg.set(a)
+	line := admission.NewMemory(reg, admission.Policy{ReplyReserveTokens: 100, Headroom: 0.1})
+	defer func() { _ = line.Close() }()
+
+	// turn is one turn of an agent's conversation, of that many messages.
+	turn := func(agent uint64, messages int) admission.Request {
+		r := admission.Request{ID: "r", Attempt: 1, PromptTokens: 100 * messages, Conversation: agent}
+		for i := range messages {
+			r.Prefixes = append(r.Prefixes, admission.Prefix{Hash: agent + uint64(i), Tokens: 100 * (i + 1)})
+		}
+		return r
+	}
+	admit := func(r admission.Request) string {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		l, err := line.Admit(ctx, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.Release(admission.Result{Outcome: admission.Completed})
+		return l.Server().ID
+	}
+	const agents = 8
+	for i := range agents {
+		admit(turn(uint64(1000*(i+1)), 1)) // a is the only server, so it reads them all
+	}
+
+	reg.set(b)
+	admit(turn(1, 1)) // the line looks at the list, and a is not on it
+	reg.set(a, b)
+	onA := 0
+	for i := range agents {
+		if admit(turn(uint64(1000*(i+1)), 2)) == "a" {
+			onA++
+		}
+	}
+	if onA == agents {
+		t.Fatalf("all %d conversations went back to the server that had left the list, as if it still held them", agents)
+	}
 }

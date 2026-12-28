@@ -22,9 +22,10 @@ admission: {reply_reserve_tokens: 1024, headroom: 0.1}
 upstream: {max_attempts: 5, idle_timeout: 90s}
 `
 
-func TestParseOrderingAndRedisSettings(t *testing.T) {
+func TestParseOrderingRoutingAndRedisSettings(t *testing.T) {
 	text := strings.Replace(valid, "headroom: 0.1}", `headroom: 0.1, interactive_slots: 1,
   promote_after_seconds: 60, small_prompt_tokens: 2000, small_head_start_seconds: 10}
+routing: {prompt_tokens_per_second: 5000, move_margin: 2s}
 redis: {url: "redis://localhost:6379/0", lease_ttl_seconds: 5}`, 1)
 	cfg, err := Parse([]byte(text), env(map[string]string{"SWARM_KEY": "k-swarm"}))
 	if err != nil {
@@ -33,6 +34,7 @@ redis: {url: "redis://localhost:6379/0", lease_ttl_seconds: 5}`, 1)
 	want := admission.Policy{
 		ReplyReserveTokens: 1024, Headroom: 0.1, InteractiveSlots: 1,
 		PromoteAfter: time.Minute, SmallTokens: 2000, SmallHeadStart: 10 * time.Second,
+		PromptTokensPerSecond: 5000, MoveMargin: 2 * time.Second,
 	}
 	if cfg.Admission != want {
 		t.Errorf("admission: %+v, want %+v", cfg.Admission, want)
@@ -113,6 +115,7 @@ func TestParseRejects(t *testing.T) {
   - {id: s1, url: "http://localhost:9001", slots: 4, cache_tokens: 100000}`, "", swarmKey, "registration.key"},
 		{"a server key that is also a source's key", "models:", "registration: {key: k-laptop}\nmodels:", swarmKey, "already used by a source"},
 		{"a server key_env that is not set", "models:", "registration: {key_env: SERVER_KEY}\nmodels:", swarmKey, "SERVER_KEY"},
+		{"a negative reading speed", "models:", "routing: {prompt_tokens_per_second: -1}\nmodels:", swarmKey, "prompt_tokens_per_second"},
 		{"a negative number of kept slots", "headroom: 0.1", "headroom: 0.1, interactive_slots: -1", swarmKey, "interactive_slots"},
 	}
 	for _, tt := range tests {

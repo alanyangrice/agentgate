@@ -42,8 +42,9 @@ if [ "$mode" = verify ] && [ -n "${REDIS_URL:-}" ]; then
 fi
 
 # Each model server tells the gateway its own address and size: 2 requests
-# at once and 200,000 tokens of memory.
-fake=(-reply-tokens 20 -tokens-per-second 100 -cache-tokens 200000 -slots 2 -register "$url" -server-key dev-server-key)
+# at once and 200,000 tokens of memory. It reads prompt at the speed the
+# gateway's routing rule is told to expect.
+fake=(-reply-tokens 20 -tokens-per-second 100 -prompt-tokens-per-second 5000 -cache-tokens 200000 -slots 2 -register "$url" -server-key dev-server-key)
 if [ "$mode" = verify ]; then
   # Quick heartbeats and a short limit, so that waiting for a killed server
   # to be dropped does not slow the checks down.

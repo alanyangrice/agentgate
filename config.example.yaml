@@ -72,6 +72,21 @@ admission:
   small_prompt_tokens: 2000
   small_head_start_seconds: 10
 
+# Which model server a request goes to. For each server the gateway
+# estimates the time to the first token: the wait for a free slot, plus the
+# time to read the part of the prompt that server has not already read. It
+# picks the lowest. Both numbers are estimates to be replaced by measured
+# ones on a real GPU (docs/open-questions.md, question 11).
+#   prompt_tokens_per_second: how fast a server reads prompt it has not
+#                             cached. The fake servers that "make run"
+#                             starts read at this speed
+#   move_margin:              a conversation leaves the server that holds it
+#                             only when another is expected to answer at
+#                             least this much sooner
+routing:
+  prompt_tokens_per_second: 5000
+  move_margin: 2s
+
 # Redis records which slots are in use, so that they free themselves if the
 # gateway crashes and so that a second gateway would see them. It also keeps
 # the dead letters. Leave this out to run with no Redis: the gateway then

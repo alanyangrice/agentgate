@@ -39,6 +39,16 @@ type Policy struct {
 	// SmallHeadStart is how much earlier a small request is treated as
 	// having arrived.
 	SmallHeadStart time.Duration
+	// PromptTokensPerSecond is how fast a server is taken to read the
+	// part of a prompt that is not in its cache. The routing rule uses
+	// it to turn "tokens not cached" into "seconds until the first
+	// token" (route.go). At 0, reading counts as instant, and a
+	// conversation goes back to the server that holds it only when that
+	// server has room.
+	PromptTokensPerSecond float64
+	// MoveMargin is how much sooner another server must be expected to
+	// answer before a conversation leaves the server that holds it.
+	MoveMargin time.Duration
 }
 
 // Held is one slot a gateway holds on a server.
@@ -128,6 +138,10 @@ type Line struct {
 	others   map[string]Usage  // what other gateways hold, as last seen in the ledger
 	turns    map[string]uint64 // by source name: the value of turn when it last got a slot
 	turn     uint64
+	caches   map[string]*cache // by server ID: what that server is believed to have cached
+	// hold is a running average of how many seconds a request holds its
+	// slot, from grant to release. 0 until the first reply has finished.
+	hold float64
 	// unpublished is true when held has changed in a way the ledger has
 	// not been told about.
 	unpublished bool
@@ -144,6 +158,10 @@ type waiter struct {
 	need    int
 	arrival uint64
 	grant   chan *lease // buffered, so handing over a lease never blocks
+	// declined is when the waiter first passed up a server with room to
+	// wait for a busy one that holds its conversation. Zero if it never
+	// has.
+	declined time.Time
 	// gone is set, under Line.mu, when the caller stopped waiting.
 	gone bool
 }
@@ -181,6 +199,7 @@ func newLine(reg registry.Registry, policy Policy, ledger Ledger, every time.Dur
 		stopped: make(chan struct{}),
 		held:    make(map[string]*lease),
 		turns:   make(map[string]uint64),
+		caches:  make(map[string]*cache),
 	}
 	go m.run()
 	return m
@@ -364,6 +383,7 @@ func (m *Line) dispatch(renew bool) {
 				id:       fmt.Sprintf("%s-%d", m.id, m.leases),
 				server:   server,
 				prompt:   w.req.PromptTokens,
+				prefixes: w.req.Prefixes,
 				reserved: w.need,
 			}
 		}
@@ -431,6 +451,7 @@ func (m *Line) dispatch(renew bool) {
 			default:
 				m.turn++
 				m.turns[w.req.Source.Name] = m.turn
+				l.granted = time.Now()
 				w.grant <- l
 			}
 		}
@@ -495,14 +516,17 @@ func (m *Line) Close() error {
 }
 
 type lease struct {
-	line   *Line
-	id     string
-	server core.Server
-	prompt int
+	line     *Line
+	id       string
+	server   core.Server
+	prompt   int
+	prefixes []Prefix
 
 	// Guarded by line.mu.
 	reserved int
 	released bool
+	granted  time.Time // when the caller was given the lease
+	read     bool      // the server is known to have read the prompt
 }
 
 func (l *lease) ID() string          { return l.id }
@@ -517,19 +541,50 @@ func (l *lease) Grow(outputTokens int) {
 	if l.released {
 		return
 	}
+	l.remember()
 	if extra := l.prompt + outputTokens - l.reserved; extra > 0 {
 		l.reserved += extra
 		l.line.unpublished = true
 	}
 }
 
-func (l *lease) Release(Result) {
+// remember notes that the server has read this request's prompt, which it
+// has once any of the reply exists. Only then, and not when the slot is
+// granted: a server that is still reading a prompt cannot yet save another
+// request the reading. The caller holds line.mu.
+func (l *lease) remember() {
+	if l.read {
+		return
+	}
+	l.read = true
+	held := l.line.caches[l.server.ID]
+	if held == nil {
+		held = newCache()
+		l.line.caches[l.server.ID] = held
+	}
+	held.add(l.prefixes, l.server.CacheTokens)
+}
+
+func (l *lease) Release(result Result) {
 	l.line.mu.Lock()
 	if l.released {
 		l.line.mu.Unlock()
 		return
 	}
 	l.released = true
+	if result.Outcome == Completed {
+		// An unstreamed reply never calls Grow, so this is where its
+		// prompt is noted. Only whole replies count towards how long
+		// a slot is held: one that was cut short says little about
+		// when the next slot comes free.
+		l.remember()
+		took := time.Since(l.granted).Seconds()
+		if m := l.line; m.hold == 0 {
+			m.hold = took
+		} else {
+			m.hold += holdWeight * (took - m.hold)
+		}
+	}
 	delete(l.line.held, l.id)
 	l.line.unpublished = true
 	l.line.mu.Unlock()
