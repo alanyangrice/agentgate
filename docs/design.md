@@ -170,6 +170,12 @@ The worst case of the margin is not in these tables. When a conversation's serve
 
 Two limits of the measurement. With two servers of four slots the margin made no difference (80% with 0 and with 3), so it matters more the more servers there are. And when the servers' memory cannot hold the agents' conversations at all, which is the default shape of `make load`, about 1% is found cached under every rule: routing cannot save a cache that is too small, and that is a signal for adding servers (phase 4). All of it is on fake servers. The reading speed and the margin are to be measured again on a real GPU (open question 11).
 
+**17. A name has the type of the thing it names.** A server's ID, a source's name, a gateway's ID, a request's ID and a lease's ID are all short strings, and the gateway passes them around side by side: a lease names its server, the ledger maps a gateway to the slots it holds on each server, a retry carries the servers to avoid. As plain strings, any one of them could be handed over where another was meant and the program would still compile. Each is now a type of its own, so the compiler refuses that. It is the difference between five unlabelled keys on one ring and five keys that each fit one lock.
+
+A plain string becomes one of these in one place, where it enters the program: the config file, the address of a heartbeat, the fake server's `-id` flag, or the code that makes up a new ID. `core.ParseServerID` and `core.ParseSourceName` are those doors. Going out again, to a metric label, a header or Redis, is a visible `string(...)`.
+
+Token counts and slot counts are still plain numbers. They are mixed in arithmetic with speeds and times all through the routing rule, and typing them would cost more conversions than it prevents mistakes. Lint also checks that a switch over a type with a fixed set of values, such as a priority or an outcome, names every value, so that a new value cannot be forgotten somewhere.
+
 ## What the skeleton does not do
 
 These are deliberate gaps, each owned by one of the next pieces.
@@ -207,8 +213,8 @@ Three pieces are built next, in parallel. Each has its own folders, so they shou
 
 Shared contracts. A change to any of these changes what the other pieces rely on, so it goes in its own small pull request first:
 
-- `internal/core` (Source, Priority, Server)
-- `internal/admission/admission.go` (the interface) and `admissiontest` (what it promises)
+- `internal/core` (Source, Priority, Server, and the types of their names: `ServerID`, `SourceName`)
+- `internal/admission/admission.go` (the interface, and `RequestID`, `LeaseID`, `GatewayID`) and `admissiontest` (what it promises)
 - `internal/openai` (the wire format, which is also the contract between the gateway and any model server)
 - `internal/metrics` (metric names)
 
