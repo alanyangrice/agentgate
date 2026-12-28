@@ -24,7 +24,7 @@ func TestMemoryConformance(t *testing.T) {
 // downLedger is a ledger that can never be reached, like a stopped Redis.
 type downLedger struct{}
 
-func (downLedger) Sync(context.Context, string, []admission.Held, *admission.Take) (map[string]admission.Usage, bool, error) {
+func (downLedger) Sync(context.Context, admission.GatewayID, []admission.Held, *admission.Take) (map[core.ServerID]admission.Usage, bool, error) {
 	return nil, false, errors.New("the ledger is down")
 }
 
@@ -33,7 +33,7 @@ func (downLedger) Sync(context.Context, string, []admission.Held, *admission.Tak
 // own time limit is the only thing that ends a call.
 type hungLedger struct{}
 
-func (hungLedger) Sync(ctx context.Context, _ string, _ []admission.Held, _ *admission.Take) (map[string]admission.Usage, bool, error) {
+func (hungLedger) Sync(ctx context.Context, _ admission.GatewayID, _ []admission.Held, _ *admission.Take) (map[core.ServerID]admission.Usage, bool, error) {
 	<-ctx.Done()
 	return nil, false, ctx.Err()
 }
@@ -122,7 +122,7 @@ func leaveAndComeBack(t *testing.T, a, b core.Server, meanwhile []core.Server) {
 		}
 		return r
 	}
-	admit := func(r admission.Request) string {
+	admit := func(r admission.Request) core.ServerID {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

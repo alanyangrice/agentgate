@@ -375,7 +375,7 @@ func startCluster(t *testing.T, s setup) *cluster {
 	for i := range s.servers {
 		fake, url := c.fake()
 		c.fakes = append(c.fakes, fake)
-		servers = append(servers, core.Server{ID: fmt.Sprintf("fake-%d", i+1), URL: url, Slots: s.slots, CacheTokens: serverCacheTokens})
+		servers = append(servers, core.Server{ID: core.ServerID(fmt.Sprintf("fake-%d", i+1)), URL: url, Slots: s.slots, CacheTokens: serverCacheTokens})
 	}
 	keys, err := auth.NewKeyring(map[string]core.Source{laptopKey: {Name: "laptop", Priority: core.Interactive}})
 	if err != nil {

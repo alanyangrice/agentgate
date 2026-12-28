@@ -143,7 +143,7 @@ func TestTwoGatewaysUnderLoadNeverOverfillAServer(t *testing.T) {
 	lines := []*admission.Line{gateway(t, rdb, servers, 5*time.Second), gateway(t, rdb, servers, 5*time.Second)}
 	// The watcher reads Redis as a third gateway that holds nothing, so
 	// what it is told the others hold is everything.
-	total := func() map[string]admission.Usage {
+	total := func() map[core.ServerID]admission.Usage {
 		others, _, err := redisstore.NewSlots(rdb, 5*time.Second).Sync(context.Background(), "watcher", nil, nil)
 		if err != nil {
 			t.Errorf("watcher: %v", err)
@@ -274,7 +274,7 @@ func TestDeadLettersAreKeptInARedisStream(t *testing.T) {
 	ctx := context.Background()
 	store := redisstore.DeadLetters{Redis: rdb, Log: quiet}
 	failedAt := time.Date(2026, 12, 28, 4, 0, 0, 0, time.UTC)
-	for _, id := range []string{"req_1", "req_2"} {
+	for _, id := range []admission.RequestID{"req_1", "req_2"} {
 		err := store.Add(ctx, admission.DeadLetter{
 			Request: admission.Request{
 				ID: id, Attempt: 3, Model: "m", PromptTokens: 42,
@@ -321,14 +321,14 @@ func TestADeadLetterIsStillLoggedWhenRedisIsDown(t *testing.T) {
 
 // ---- helpers ----
 
-func request(id string, promptTokens int) admission.Request {
+func request(id admission.RequestID, promptTokens int) admission.Request {
 	return admission.Request{
 		ID: id, Attempt: 1, Model: "m", PromptTokens: promptTokens,
 		Source: core.Source{Name: "test", Priority: core.Interactive},
 	}
 }
 
-func admit(t *testing.T, a admission.Admitter, id string) admission.Lease {
+func admit(t *testing.T, a admission.Admitter, id admission.RequestID) admission.Lease {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -344,7 +344,7 @@ type admitted struct {
 	err   error
 }
 
-func admitAsync(a admission.Admitter, id string) <-chan admitted {
+func admitAsync(a admission.Admitter, id admission.RequestID) <-chan admitted {
 	ch := make(chan admitted, 1)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

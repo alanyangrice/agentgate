@@ -58,9 +58,9 @@ type Policy struct {
 // Held is one slot a gateway holds on a server.
 type Held struct {
 	// ID is the lease's ID.
-	ID string `json:"id"`
+	ID LeaseID `json:"id"`
 	// Server is the ID of the server the slot is on.
-	Server string `json:"server"`
+	Server core.ServerID `json:"server"`
 	// Tokens is how many tokens the lease reserves there.
 	Tokens int `json:"tokens"`
 }
@@ -95,7 +95,7 @@ type Ledger interface {
 	// after a while. If take is not nil, it adds that slot when the
 	// server still has room, counting every gateway, and reports whether
 	// it did. It returns what the other gateways hold, by server ID.
-	Sync(ctx context.Context, gateway string, held []Held, take *Take) (others map[string]Usage, granted bool, err error)
+	Sync(ctx context.Context, gateway GatewayID, held []Held, take *Take) (others map[core.ServerID]Usage, granted bool, err error)
 }
 
 // errClosed is what a waiting Admit returns when the line is closed.
@@ -122,7 +122,7 @@ const ledgerTimeout = time.Second
 // gives a line that knows only its own slots, which is correct for a single
 // gateway. NewShared also records them in a Ledger.
 type Line struct {
-	id     string // names this gateway in the ledger and in lease IDs
+	id     GatewayID // names this gateway in the ledger and in lease IDs
 	reg    registry.Registry
 	policy Policy
 	ledger Ledger // nil for a line that is alone
@@ -136,13 +136,13 @@ type Line struct {
 
 	mu       sync.Mutex
 	waiters  []*waiter
-	arrivals uint64            // counts waiters, to break ties in arrival order
-	held     map[string]*lease // this gateway's leases, by ID
-	leases   uint64            // counts leases, to number them
-	others   map[string]Usage  // what other gateways hold, as last seen in the ledger
-	turns    map[string]uint64 // by source name: the value of turn when it last got a slot
+	arrivals uint64                     // counts waiters, to break ties in arrival order
+	held     map[LeaseID]*lease         // this gateway's leases, by ID
+	leases   uint64                     // counts leases, to number them
+	others   map[core.ServerID]Usage    // what other gateways hold, as last seen in the ledger
+	turns    map[core.SourceName]uint64 // by source name: the value of turn when it last got a slot
 	turn     uint64
-	caches   map[string]*cache // by server ID: what that server is believed to have cached
+	caches   map[core.ServerID]*cache // by server ID: what that server is believed to have cached
 	// hold is a running average of how many seconds a request holds its
 	// slot, from grant to release. 0 until the first reply has finished.
 	hold float64
@@ -192,7 +192,7 @@ func newLine(reg registry.Registry, policy Policy, ledger Ledger, every time.Dur
 	var id [6]byte
 	_, _ = rand.Read(id[:])
 	m := &Line{
-		id:      "gw-" + hex.EncodeToString(id[:]),
+		id:      GatewayID("gw-" + hex.EncodeToString(id[:])),
 		reg:     reg,
 		policy:  policy,
 		ledger:  ledger,
@@ -201,9 +201,9 @@ func newLine(reg registry.Registry, policy Policy, ledger Ledger, every time.Dur
 		kick:    make(chan struct{}, 1),
 		done:    make(chan struct{}),
 		stopped: make(chan struct{}),
-		held:    make(map[string]*lease),
-		turns:   make(map[string]uint64),
-		caches:  make(map[string]*cache),
+		held:    make(map[LeaseID]*lease),
+		turns:   make(map[core.SourceName]uint64),
+		caches:  make(map[core.ServerID]*cache),
 	}
 	go m.run()
 	return m
@@ -391,7 +391,7 @@ func (m *Line) dispatch(renew bool) {
 			m.leases++
 			l = &lease{
 				line:     m,
-				id:       fmt.Sprintf("%s-%d", m.id, m.leases),
+				id:       LeaseID(fmt.Sprintf("%s-%d", m.id, m.leases)),
 				server:   server,
 				prompt:   w.req.PromptTokens,
 				prefixes: w.req.Prefixes,
@@ -425,7 +425,7 @@ func (m *Line) dispatch(renew bool) {
 		m.mu.Unlock()
 
 		granted := true
-		var others map[string]Usage
+		var others map[core.ServerID]Usage
 		if ask {
 			ctx, cancel := context.WithTimeout(context.Background(), ledgerTimeout)
 			others, granted, err = m.ledger.Sync(ctx, m.id, held, take)
@@ -478,8 +478,8 @@ func (m *Line) dispatch(renew bool) {
 
 // usage is how full each server is: this gateway's own slots plus what the
 // other gateways were last seen to hold. The caller holds m.mu.
-func (m *Line) usage() map[string]Usage {
-	use := make(map[string]Usage, len(m.others))
+func (m *Line) usage() map[core.ServerID]Usage {
+	use := make(map[core.ServerID]Usage, len(m.others))
 	for id, u := range m.others {
 		use[id] = u
 	}
@@ -528,7 +528,7 @@ func (m *Line) Close() error {
 
 type lease struct {
 	line     *Line
-	id       string
+	id       LeaseID
 	server   core.Server
 	prompt   int
 	prefixes []Prefix
@@ -540,7 +540,7 @@ type lease struct {
 	read     bool      // the server is known to have read the prompt
 }
 
-func (l *lease) ID() string          { return l.id }
+func (l *lease) ID() LeaseID         { return l.id }
 func (l *lease) Server() core.Server { return l.server }
 
 // Grow only changes this gateway's own count, so it stays cheap enough to

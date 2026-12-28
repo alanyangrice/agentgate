@@ -40,7 +40,7 @@ type Live struct {
 	log       *slog.Logger
 
 	mu      sync.Mutex
-	members map[string]*member
+	members map[core.ServerID]*member
 }
 
 type member struct {
@@ -54,7 +54,7 @@ type member struct {
 // NewLive returns a registry that starts with the fixed servers and drops
 // any other server that has sent no heartbeat for dropAfter.
 func NewLive(fixed []core.Server, dropAfter time.Duration, log *slog.Logger) *Live {
-	r := &Live{dropAfter: dropAfter, log: log, members: make(map[string]*member)}
+	r := &Live{dropAfter: dropAfter, log: log, members: make(map[core.ServerID]*member)}
 	for _, s := range fixed {
 		r.members[s.ID] = &member{server: s, fixed: true}
 	}
@@ -126,7 +126,11 @@ func (r *Live) Handler(key string) http.Handler {
 			http.Error(w, "the body must be JSON with url, slots and cache_tokens", http.StatusBadRequest)
 			return
 		}
-		if err := r.Heartbeat(core.Server{ID: req.PathValue("id"), URL: hb.URL, Slots: hb.Slots, CacheTokens: hb.CacheTokens}); err != nil {
+		id, err := core.ParseServerID(req.PathValue("id"))
+		if err == nil {
+			err = r.Heartbeat(core.Server{ID: id, URL: hb.URL, Slots: hb.Slots, CacheTokens: hb.CacheTokens})
+		}
+		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -149,7 +153,7 @@ func Announce(ctx context.Context, gatewayURL, key string, self core.Server, rea
 	client := &http.Client{Timeout: interval}
 	body, _ := json.Marshal(heartbeat{URL: self.URL, Slots: self.Slots, CacheTokens: self.CacheTokens})
 	beat := func() error {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPut, gatewayURL+"/servers/"+url.PathEscape(self.ID), bytes.NewReader(body))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, gatewayURL+"/servers/"+url.PathEscape(string(self.ID)), bytes.NewReader(body))
 		if err != nil {
 			return err
 		}
