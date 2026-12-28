@@ -549,6 +549,14 @@ func Run(t *testing.T, newAdmitter Factory) {
 		if len(s.Conversations) != 1 || s.Conversations[0].SecondsSinceSeen < 0.3 {
 			t.Fatalf("conversations are %+v, want conversation 7 seen at least 0.3 s ago", s.Conversations)
 		}
+
+		// It sends again, and the time starts over. An autoscaler counts
+		// an agent as active by this number.
+		r.ID = "r2"
+		admit(t, a, r).Release(admission.Result{Outcome: admission.Completed})
+		if s := snapshot(t, a); len(s.Conversations) != 1 || s.Conversations[0].SecondsSinceSeen >= 0.3 {
+			t.Fatalf("conversations are %+v, want conversation 7 seen just now, after its second request", s.Conversations)
+		}
 	})
 
 	t.Run("a request refused for want of a server is still listed as a conversation", func(t *testing.T) {

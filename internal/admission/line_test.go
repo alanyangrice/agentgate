@@ -480,6 +480,26 @@ func TestARequestThatSawAServerComeAndGoIsRefusedAfterTheWait(t *testing.T) {
 	first.Release(admission.Result{Outcome: admission.ServerFailed})
 }
 
+// The morning of scaling to zero: no server has been listed for hours, far
+// longer than the wait. A request that arrives then still gets the whole
+// wait, because a server is only started once it has asked.
+func TestARequestThatArrivesLongAfterTheListEmptiedStillGetsTheWholeWait(t *testing.T) {
+	reg := &listing{}
+	line := admission.NewMemory(reg, admission.Policy{ReplyReserveTokens: 100, Headroom: 0.1, WaitForServer: 400 * time.Millisecond})
+	defer func() { _ = line.Close() }()
+
+	// An earlier request makes sure the line has looked and found no
+	// server. It waits its time out, and then nothing happens for a while.
+	early := time.Now()
+	refused(t, "the earlier request", queue(t, line, "early", 1), early, 400*time.Millisecond)
+	time.Sleep(300 * time.Millisecond)
+
+	arrived := time.Now()
+	next := queue(t, line, "next", 1)
+	unanswered(t, "the request that arrived long after the list emptied", next, 250*time.Millisecond)
+	refused(t, "the same request, once its own wait is over", next, arrived, 400*time.Millisecond)
+}
+
 func TestTheWaitForAServerStartsAgainEachTimeTheListEmpties(t *testing.T) {
 	reg := &listing{}
 	reg.set(onlyServer)
