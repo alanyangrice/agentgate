@@ -8,7 +8,9 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/alanyangrice/agentgate/internal/core"
@@ -72,9 +74,29 @@ func main() {
 		Handler:           fake.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	served := make(chan error, 1)
+	go func() { served <- srv.ListenAndServe() }()
 	log.Info("fake model server listening", "addr", *addr, "model", cfg.Model)
-	if err := srv.ListenAndServe(); err != nil {
+	select {
+	case err := <-served:
 		log.Error("fake model server stopped", "error", err)
 		os.Exit(1)
+	case <-ctx.Done():
 	}
+	stop() // a second Ctrl-C ends it at once
+
+	// Told to stop, which is how Kubernetes removes a server it no longer
+	// wants. A server that just exited would cut the replies it is writing.
+	// So it drains itself first: its heartbeats say "draining", the gateway
+	// stops sending it requests, and it leaves when its last reply is done.
+	// Whoever told it to stop decides how long that may take.
+	log.Info("told to stop: draining")
+	fake.Drain()
+	if *gateways != "" {
+		// Two heartbeats, so that every gateway has heard before the door
+		// is closed to new requests.
+		time.Sleep(2 * *interval)
+	}
+	_ = srv.Shutdown(context.Background())
 }
