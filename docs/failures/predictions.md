@@ -9,7 +9,9 @@ Do not open these until you have written your prediction, because they give the 
 
 Every command prints what it does and what each client saw. The first run takes about a minute, because it builds the programs with the race detector.
 
-## Ready to run
+Scenarios 9, 10 and 12 need Redis. Start one with `make redis`. Without `REDIS_URL` those three are skipped.
+
+## Scenarios
 
 ### 1. A model server is killed while replies stream from it
 
@@ -84,59 +86,101 @@ make load
 FAKE_CACHE_TOKENS=4000 make load
 ```
 
-## Waiting for other pieces
-
-These can be predicted now. They can be run once the gateway's retries and timeouts, and the Redis waiting line, are merged. The results file will be filled in then.
-
 ### 6. A model server fails the way vLLM does
 
-In mid-reply the server sends an error event and then still ends the stream with `[DONE]`, on a healthy connection.
+One model server. A client asks for a 50-token reply. After 5 tokens the server sends an error event and then still ends the stream with `[DONE]`, on a healthy connection. This is what vLLM does when a request fails inside it.
 
 - What should the client see, and how does it tell this from a complete reply?
 - What does the gateway count the request as?
+- Why can the gateway not try the request again on its own?
 
 Your prediction:
 
+```
+go test ./test/failure -run TestModelServerFailsMidReplyTheWayVLLMDoes -v
+```
+
 ### 7. A model server goes silent in mid-reply
 
-The connection stays open and nothing more arrives.
+One model server. After 5 tokens it sends nothing more and keeps the connection open. The gateway's limit on silence is set to half a second for the test. The default is two minutes.
 
 - How long does the client wait, and what ends the wait?
+- What is the model server told?
 - What happens to the slot?
 
 Your prediction:
 
-### 8. One of two model servers fails every request
+```
+go test ./test/failure -run TestModelServerGoesSilentMidReply -v
+```
 
-- What do clients see?
-- How many requests reach the broken server?
+### 8. One of two model servers is broken
+
+Two model servers, and twelve requests at once. One server is healthy. The other is broken in one of three ways: it answers `500` to everything, it accepts requests and never answers, or it is dead.
+
+- What do the twelve clients see in each case?
+- How many tries land on the broken server?
+- Which of the three would cost clients the most time with the default settings?
 
 Your prediction:
+
+```
+go test ./test/failure -run TestOneOfTwoModelServersIsBroken -v
+```
 
 ### 9. Every model server fails every request
 
-- How many times is one request tried, and how long does that take?
-- Where can the request be found afterwards?
+Two model servers that both answer `500` to everything. One request from the laptop.
+
+- How many times is the request tried, and what does the client get in the end?
+- Where can the request be found afterwards, and what does the record say?
 
 Your prediction:
+
+```
+REDIS_URL=redis://localhost:6379/0 go test ./test/failure -run TestRequestThatAlwaysFailsIsKeptAsADeadLetter -v
+```
 
 ### 10. Redis is stopped under load
 
-- Do requests in flight finish? Are new ones served?
-- What is lost while Redis is down, and what happens when it comes back?
+Two model servers with two slots each, and the slots are recorded in Redis. Eight clients ask at once, so four replies stream and four requests wait. Each reply takes a second. Then the gateway loses Redis. Eight more clients ask while it is gone. Later Redis comes back.
+
+- Do the replies in flight finish? Are the new requests served?
+- What does the gateway use to decide who runs while Redis is gone?
+- What could go wrong during that time if there were two gateways?
 
 Your prediction:
 
-### 11. A person asks a quick question while a 20-agent swarm fills every slot
+```
+REDIS_URL=redis://localhost:6379/0 go test ./test/failure -run TestRedisStoppedUnderLoad -v
+```
 
-- How long does the person wait for the first token?
-- Does the swarm still finish?
+The test cuts the connection between the gateway and Redis and leaves Redis running, so that other tests can share it. The gateway cannot tell the difference.
+
+### 11. A person asks a quick question while a 20-agent swarm fills the servers
+
+Two model servers with two slots each. One slot is kept for people. Twenty swarm requests arrive at once, each a one-second reply. Once the swarm holds every slot it may take, a person asks a question with a five-token answer.
+
+- How long does the person wait?
+- How many swarm requests are still waiting when the person is answered?
+- Does the swarm still finish, and what did the person's slot cost it?
 
 Your prediction:
+
+```
+go test ./test/failure -run TestPersonAsksWhileSwarmFillsTheServers -v
+```
 
 ### 12. The gateway is killed while it holds slots in Redis
 
-- When do those slots become free?
-- What does a second request see in the meantime?
+Four clients fill every slot with very long replies. Each slot is recorded in Redis with a lease of two seconds, which the gateway keeps renewing. The default lease is fifteen seconds. The gateway is killed with `kill -9` and started again at once. Then one more client asks.
+
+- What does the restarted gateway think is running?
+- When do the dead gateway's slots become free, and who frees them?
+- What does the new client see in the meantime?
 
 Your prediction:
+
+```
+REDIS_URL=redis://localhost:6379/0 go test ./test/failure -run TestGatewayKilledWhileItsSlotsAreInRedis -v
+```
