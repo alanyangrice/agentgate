@@ -52,7 +52,13 @@ func run(configPath string, log *slog.Logger) error {
 	// The list of model servers: those in the config file, which never
 	// leave it, and, when the config has a server key, those that register
 	// themselves and stay only while they keep sending heartbeats.
-	servers := registry.NewLive(cfg.Servers, cfg.DropAfter, log)
+	// A server whose requests keep failing is set aside for a while, also
+	// when it is named in the config file or still sends heartbeats.
+	servers := registry.NewLive(cfg.Servers, registry.Limits{
+		DropAfter:     cfg.DropAfter,
+		SetAsideAfter: cfg.Upstream.SetAsideAfter,
+		SetAsideFor:   cfg.Upstream.SetAsideFor,
+	}, log)
 	var heartbeats http.Handler
 	if cfg.ServerKey != "" {
 		heartbeats = servers.Handler(cfg.ServerKey)

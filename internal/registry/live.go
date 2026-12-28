@@ -35,9 +35,14 @@ import (
 // Dropping a server only stops new requests going to it. Requests already
 // running there are left alone. They finish if the server is in fact
 // alive, and fail by themselves if it is not.
+//
+// Being heard from is not enough to be given requests. A server also says
+// what state it is in, and only one that is serving gets work (State). And
+// a server whose requests keep failing is set aside for a while, whatever
+// it says about itself (health.go).
 type Live struct {
-	dropAfter time.Duration
-	log       *slog.Logger
+	limits Limits
+	log    *slog.Logger
 
 	mu      sync.Mutex
 	members map[core.ServerID]*member
@@ -49,22 +54,49 @@ type member struct {
 	// fixed is true for a server listed in the config file. It sends no
 	// heartbeats and is never dropped.
 	fixed bool
+	// state is the server's own word, from its last heartbeat: Starting,
+	// Serving or Draining. A fixed server is always Serving.
+	state State
+	// The rest is what the gateway has seen for itself (health.go).
+	// failed is how many tries in a row have failed on the server.
+	failed int
+	// asideUntil is when the server, set aside for failing, may be tried
+	// again. Zero if it is not set aside.
+	asideUntil time.Time
+	// rests is how many times in a row it has been set aside without a
+	// request working in between.
+	rests int
+}
+
+// Limits are the numbers the list works from.
+type Limits struct {
+	// DropAfter is how long a server may send no heartbeat before it is
+	// dropped.
+	DropAfter time.Duration
+	// SetAsideAfter is how many tries in a row must fail on a server
+	// before it is set aside. 0 means never.
+	SetAsideAfter int
+	// SetAsideFor is how long a server is set aside the first time. Each
+	// time the request that tries it afterwards fails too, it is set
+	// aside for twice as long, up to eight times this.
+	SetAsideFor time.Duration
 }
 
 // NewLive returns a registry that starts with the fixed servers and drops
-// any other server that has sent no heartbeat for dropAfter.
-func NewLive(fixed []core.Server, dropAfter time.Duration, log *slog.Logger) *Live {
-	r := &Live{dropAfter: dropAfter, log: log, members: make(map[core.ServerID]*member)}
+// any other server that has sent no heartbeat for limits.DropAfter.
+func NewLive(fixed []core.Server, limits Limits, log *slog.Logger) *Live {
+	r := &Live{limits: limits, log: log, members: make(map[core.ServerID]*member)}
 	for _, s := range fixed {
-		r.members[s.ID] = &member{server: s, fixed: true}
+		r.members[s.ID] = &member{server: s, fixed: true, state: Serving}
 	}
 	return r
 }
 
-// Heartbeat records that the server is alive now. It adds a server that is
-// not known yet, and takes over the address and size of one that is, so a
-// server that comes back changed is seen as it is now.
-func (r *Live) Heartbeat(s core.Server) error {
+// Heartbeat records that the server is alive now, and what state it says
+// it is in. It adds a server that is not known yet, and takes over the
+// address and size of one that is, so a server that comes back changed is
+// seen as it is now.
+func (r *Live) Heartbeat(s core.Server, state State) error {
 	if u, err := url.Parse(s.URL); s.ID == "" || err != nil || u.Scheme == "" || u.Host == "" || s.Slots <= 0 || s.CacheTokens <= 0 {
 		return errors.New("a model server needs an id, a full url such as http://host:port, and slots and cache_tokens above 0")
 	}
@@ -73,33 +105,66 @@ func (r *Live) Heartbeat(s core.Server) error {
 	m := r.members[s.ID]
 	switch {
 	case m == nil:
-		r.members[s.ID] = &member{server: s, heard: time.Now()}
-		r.log.Info("model server registered", "server", s.ID, "url", s.URL, "slots", s.Slots, "cache_tokens", s.CacheTokens)
+		r.members[s.ID] = &member{server: s, heard: time.Now(), state: state}
+		r.log.Info("model server registered", "server", s.ID, "url", s.URL, "slots", s.Slots, "cache_tokens", s.CacheTokens, "state", state)
 	case m.fixed:
 		return fmt.Errorf("the id %q belongs to a model server listed in the gateway's config file", s.ID)
 	default:
-		m.server, m.heard = s, time.Now()
+		if m.state != state {
+			r.log.Info("model server changed state", "server", s.ID, "was", m.state, "now", state)
+		}
+		m.server, m.heard, m.state = s, time.Now(), state
 	}
 	return nil
 }
 
-// Servers implements Registry. It is also where silent servers are dropped:
-// the list is asked for every time a request is placed, so there is no
-// need for a clock of its own.
+// Servers implements Registry: the servers that may be given a request
+// now. A server that is starting or draining is left out, and so is one
+// set aside for failing (health.go).
 func (r *Live) Servers(context.Context) ([]core.Server, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out := make([]core.Server, 0, len(r.members))
-	for id, m := range r.members {
-		if silent := time.Since(m.heard); !m.fixed && silent > r.dropAfter {
-			delete(r.members, id)
-			r.log.Warn("model server dropped: no heartbeat", "server", id, "silent_seconds", silent.Seconds())
+	now := time.Now()
+	r.dropSilent(now)
+	var out, aside []core.Server
+	for _, m := range r.members {
+		if m.state != Serving {
 			continue
 		}
-		out = append(out, m.server)
+		switch {
+		case m.asideUntil.IsZero():
+			out = append(out, m.server)
+		case now.Before(m.asideUntil):
+			aside = append(aside, m.server)
+		default:
+			// Its time aside is over. Whether it works again is not
+			// known, so it is offered with a single slot: one request
+			// finds out, and not as many as the server has slots.
+			trial := m.server
+			trial.Slots = 1
+			out = append(out, trial)
+		}
+	}
+	if len(out) == 0 {
+		// Every server is failing. Setting them all aside would refuse
+		// every request for certain, and trying one may still work.
+		out = aside
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
+}
+
+// dropSilent takes servers that have stopped sending heartbeats off the
+// list. It runs whenever the list is read, which happens every time a
+// request is placed, so it needs no clock of its own. The caller holds
+// r.mu.
+func (r *Live) dropSilent(now time.Time) {
+	for id, m := range r.members {
+		if silent := now.Sub(m.heard); !m.fixed && silent > r.limits.DropAfter {
+			delete(r.members, id)
+			r.log.Warn("model server dropped: no heartbeat", "server", id, "silent_seconds", silent.Seconds())
+		}
+	}
 }
 
 // heartbeat is the body of a heartbeat. The server's ID is in the address:
@@ -108,6 +173,9 @@ type heartbeat struct {
 	URL         string `json:"url"`
 	Slots       int    `json:"slots"`
 	CacheTokens int    `json:"cache_tokens"`
+	// State is "starting", "serving" or "draining". Left out, it means
+	// serving.
+	State string `json:"state,omitempty"`
 }
 
 // Handler serves PUT /servers/{id}, the address model servers send their
@@ -127,8 +195,12 @@ func (r *Live) Handler(key string) http.Handler {
 			return
 		}
 		id, err := core.ParseServerID(req.PathValue("id"))
+		var state State
 		if err == nil {
-			err = r.Heartbeat(core.Server{ID: id, URL: hb.URL, Slots: hb.Slots, CacheTokens: hb.CacheTokens})
+			state, err = ParseState(hb.State)
+		}
+		if err == nil {
+			err = r.Heartbeat(core.Server{ID: id, URL: hb.URL, Slots: hb.Slots, CacheTokens: hb.CacheTokens}, state)
 		}
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -143,16 +215,18 @@ func (r *Live) Handler(key string) http.Handler {
 // is simply tried again, so the two can start in either order and either
 // can restart.
 //
-// A heartbeat means "send me requests", not "my process is running". So
-// none is sent while ready reports false, such as while the model is still
-// loading, and the gateway then leaves the server off its list.
+// A heartbeat means "I am running", not "send me requests". Each one
+// carries what state reports at that moment, and the gateway sends requests
+// only to a server that says Serving. So a server that is still loading its
+// model says Starting, and one that has been told to wind down says
+// Draining.
 //
 // vLLM does not do this by itself. On a real GPU machine a small program
 // beside vLLM would call Announce. The fake model server calls it directly.
-func Announce(ctx context.Context, gatewayURL, key string, self core.Server, ready func() bool, interval time.Duration, log *slog.Logger) {
+func Announce(ctx context.Context, gatewayURL, key string, self core.Server, state func() State, interval time.Duration, log *slog.Logger) {
 	client := &http.Client{Timeout: interval}
-	body, _ := json.Marshal(heartbeat{URL: self.URL, Slots: self.Slots, CacheTokens: self.CacheTokens})
 	beat := func() error {
+		body, _ := json.Marshal(heartbeat{URL: self.URL, Slots: self.Slots, CacheTokens: self.CacheTokens, State: string(state())})
 		req, err := http.NewRequestWithContext(ctx, http.MethodPut, gatewayURL+"/servers/"+url.PathEscape(string(self.ID)), bytes.NewReader(body))
 		if err != nil {
 			return err
@@ -175,9 +249,7 @@ func Announce(ctx context.Context, gatewayURL, key string, self core.Server, rea
 	for {
 		// Only a change is logged, or a gateway that is down for an hour
 		// would fill the log with one line a second.
-		if !ready() {
-			// Nothing to say yet.
-		} else if err := beat(); (err != nil) != refused && ctx.Err() == nil {
+		if err := beat(); (err != nil) != refused && ctx.Err() == nil {
 			refused = err != nil
 			if refused {
 				log.Warn("heartbeat to the gateway failed; trying again", "error", err)

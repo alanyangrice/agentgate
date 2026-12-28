@@ -333,6 +333,7 @@ type setup struct {
 	behavior fakeserver.Behavior // how they behave
 	policy   admission.Policy    // the waiting line's numbers; the zero value means the usual ones
 	upstream *http.Client        // between the gateway and the model servers; nil means a plain one
+	setAside registry.Limits     // when a failing server is set aside; the zero value means never
 }
 
 // start runs n fake model servers and a gateway in front of them.
@@ -385,7 +386,8 @@ func startCluster(t *testing.T, s setup) *cluster {
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
 	// The servers above are on the list for good, as servers in the config
 	// file are. A test adds others with join.
-	live := registry.NewLive(servers, dropAfter, quiet)
+	s.setAside.DropAfter = dropAfter
+	live := registry.NewLive(servers, s.setAside, quiet)
 	c.admitter = admission.NewMemory(live, s.policy)
 	c.gateway = httptest.NewUnstartedServer(gateway.New(gateway.Deps{
 		Keys:         keys,
