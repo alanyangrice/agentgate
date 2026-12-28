@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/alanyangrice/agentgate/internal/core"
@@ -27,7 +28,10 @@ func main() {
 	// With -register the server adds itself to a gateway's list and keeps
 	// itself there with heartbeats, in place of being listed in the
 	// gateway's config file.
-	gateway := flag.String("register", "", "gateway address to register with, such as http://localhost:8080; empty for none")
+	// With two gateways it registers with both, so that each has the list
+	// in its own memory and neither depends on the other, or on Redis, to
+	// know which model servers exist.
+	gateways := flag.String("register", "", "gateway addresses to register with, separated by commas, such as http://localhost:8080; empty for none")
 	key := flag.String("server-key", "", "the gateway's registration key")
 	self := core.Server{}
 	id := flag.String("id", "", "name to register under, such as fake-1")
@@ -38,7 +42,7 @@ func main() {
 
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	fake := fakeserver.New(cfg)
-	if *gateway != "" {
+	if *gateways != "" {
 		// The size it reports is its real memory limit, so -cache-tokens
 		// must be set for a server that registers.
 		self.CacheTokens = cfg.CacheTokens
@@ -59,7 +63,9 @@ func main() {
 				return registry.Serving
 			}
 		}
-		go registry.Announce(context.Background(), *gateway, *key, self, state, *interval, log)
+		for _, gateway := range strings.Split(*gateways, ",") {
+			go registry.Announce(context.Background(), strings.TrimSpace(gateway), *key, self, state, *interval, log)
+		}
 	}
 	srv := &http.Server{
 		Addr:              *addr,

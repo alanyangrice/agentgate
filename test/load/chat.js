@@ -16,7 +16,11 @@
 import http from 'k6/http';
 import { check } from 'k6';
 
-const url = __ENV.GATEWAY_URL || 'http://localhost:8080';
+// One address, or several separated by commas. With several, requests
+// alternate between them, which is how the load is sent to two gateways at
+// once to measure that against using one at a time.
+const urls = (__ENV.GATEWAY_URL || 'http://localhost:8080').split(',');
+let sent = 0;
 const duration = __ENV.DURATION || '20s';
 
 export const options = {
@@ -38,7 +42,7 @@ export const options = {
 // every token up to the cap, then [DONE], and no error event.
 function ask(key, messages, replyTokens) {
   const res = http.post(
-    `${url}/v1/chat/completions`,
+    `${urls[(__VU + sent++) % urls.length]}/v1/chat/completions`,
     JSON.stringify({
       model: 'fake-model',
       stream: true,

@@ -18,6 +18,8 @@ This is the skeleton. One request can travel the whole path, and the seams where
 - A model server that keeps failing is set aside for a while, and tried again with one request (a circuit breaker).
 - Model servers register themselves with the gateway and send a heartbeat every second that says whether they are starting, serving or draining. One that goes silent is dropped from the list, and one that comes back is listed again. A draining server gets no new requests and finishes the replies it is writing.
 - Each request goes to the server expected to start its reply soonest: the wait for a slot, plus the time to read what that server has not already cached. An agent's next turn goes back to the server that read the earlier ones.
+- Two gateways, so that no single machine can stop the agents. One takes the requests and the other stands by. A small program beside each client, the front door, sends each request to the first healthy gateway. When a gateway dies, the requests it had not begun to answer move to the other with no error, and a planned restart costs no client anything.
+- A model of how two gateways share slots through Redis, checked in every order of events (TLA+).
 - Prometheus metrics from the first request: queue wait, time to first token, tokens, outcomes.
 - A fake model server whose speed, reply length, memory and failures can be changed while it runs.
 - A k6 load test, and tests that kill the real programs in mid-request.
@@ -32,13 +34,15 @@ You need Go 1.27 or newer and `curl`.
 make run
 ```
 
-That starts the gateway on port 8080 and two fake model servers. In another terminal:
+That starts two gateways on ports 8080 and 8081, the front door for both on port 8082, and two fake model servers. In another terminal:
 
 ```sh
-curl -N http://localhost:8080/v1/chat/completions \
+curl -N http://localhost:8082/v1/chat/completions \
   -H "Authorization: Bearer dev-laptop-key" \
   -d '{"model":"fake-model","stream":true,"messages":[{"role":"user","content":"hello"}]}'
 ```
+
+`curl -s localhost:8082/frontdoor/status` says which gateway is in use. Kill that gateway and ask again. A gateway can also be used directly, on its own port.
 
 The keys in `config.example.yaml` are for local use only. For real keys, copy the file to `config.yaml`, which git ignores, and point each source's `key_env` at an environment variable.
 
@@ -47,11 +51,12 @@ The keys in `config.example.yaml` are for local use only. For real keys, copy th
 | Command | What it does |
 | --- | --- |
 | `make test` | Unit and end-to-end tests with the race detector |
-| `make verify` | Starts the real programs, then checks them from outside with `curl`, including killing a model server mid-reply |
+| `make verify` | Starts the real programs, then checks them from outside with `curl`, including killing a model server mid-reply and killing the gateway in use |
 | `make load` | Starts the real programs and runs a k6 load test against them: 20 agents and one person. The first run builds k6, which takes a minute or two. `scripts/local.sh` lists the settings that give it another shape, for comparing routing settings |
 | `make scale` | Plays ten simulated loads against each scaling rule and prints what each cost and how long requests took. Starts nothing |
 | `make lint` | Formatting, `go vet` and golangci-lint |
 | `make check` | All of the above, as CI runs them |
+| `make model` | Checks the model of two gateways sharing slots, in every order of events. Needs Java, and downloads the TLA+ checker once. About half a minute |
 | `make redis` then `make test-redis` | Also runs the tests that need a real Redis (needs Docker) |
 | `make redis` then `make verify-redis` | `make verify` through the Redis-backed waiting line, plus a gateway killed with `kill -9` |
 
@@ -59,18 +64,22 @@ The keys in `config.example.yaml` are for local use only. For real keys, copy th
 
 | Path | What it holds |
 | --- | --- |
-| `cmd/gateway`, `cmd/fakeserver` | The two programs |
+| `cmd/gateway`, `cmd/fakeserver` | The gateway and the fake model server |
+| `cmd/frontdoor` | The program a client runs when there are two gateways |
 | `cmd/scalesim` | Compares scaling rules on simulated load (`make scale`) |
-| `internal/gateway` | The HTTP front door and the path of one request |
+| `internal/gateway` | The gateway's HTTP handlers and the path of one request |
+| `internal/frontdoor` | Which gateway a request goes to, and what a client sees when a gateway dies |
 | `internal/admission` | The waiting line: its interface, the line and its ordering rule, the Redis store, and the test suite every version must pass |
 | `internal/fakeserver` | The stand-in for a vLLM model server |
 | `internal/autoscale` | How many model servers should run: the decision as plain functions, and a simulator to try rules on |
 | `internal/openai` | The part of the OpenAI chat API both sides agree on |
 | `internal/core`, `internal/registry`, `internal/auth`, `internal/config`, `internal/tokens`, `internal/metrics` | Shared types, the server list, keys, config, token estimates, metric names |
 | `test/e2e` | Tests of the gateway and fake servers together over real HTTP |
-| `test/failure` | Tests that kill the real programs in mid-request |
+| `test/failure` | Tests that kill, freeze and stop the real programs in mid-request |
+| `formal` | The TLA+ model of two gateways sharing slots (`make model`) |
 | `test/load` | The k6 load test |
 | `scripts/local.sh` | `make run`, `make verify` and `make load` |
+| `scripts/model.sh` | `make model` |
 | `docs/design.md` | How a request flows, the design choices, and who owns what |
 | `docs/autoscaling.md` | The scaling decision, the rules that were compared and what was measured |
 | `docs/open-questions.md` | Design decisions that are still open |
