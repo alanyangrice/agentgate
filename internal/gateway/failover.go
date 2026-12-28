@@ -86,10 +86,19 @@ type delivered struct {
 	// text and reasoning are the reply so far. reasoning holds only the
 	// latest try's, because a try that starts over thinks afresh.
 	text, reasoning strings.Builder
-	// tokens estimates how many tokens of output the client has: one for
-	// each event with output.
+	// tokens estimates how many tokens of output the client has been
+	// sent: one for each event with output.
 	tokens int
+	// words and thoughts are how many of those were reply text, and
+	// reasoning of the latest try. They are what a server that is asked to
+	// write on is handed. The thoughts of a try that died thinking were
+	// sent to the client too, and are handed to nobody.
+	words, thoughts int
 }
+
+// handed estimates how many tokens of the reply so far a server that is
+// asked to write on is given as the start of its answer.
+func (d *delivered) handed() int { return d.words + d.thoughts }
 
 // event is what the gateway needs to know about one event of a reply.
 type event struct {
@@ -170,13 +179,17 @@ func (g *gateway) stream(w http.ResponseWriter, next func() ([]byte, error), bro
 	flusher := http.NewResponseController(w)
 	// later is true when the client already has part of the reply from an
 	// earlier try. before is how many tokens of it, and carried is how
-	// many of those this try was sent as the start of its answer.
+	// many this try was sent as the start of its answer. The two differ
+	// when a try died thinking: the client was sent its thoughts, and no
+	// server is handed them.
 	later, before, carried := out.stage != unsent, out.tokens, 0
 	if out.stage == writing {
-		carried = before
+		carried = out.handed()
 	}
 	if out.stage == thinking {
-		out.reasoning.Reset() // this try thinks again from the start
+		// This try thinks again from the start.
+		out.reasoning.Reset()
+		out.thoughts = 0
 	}
 	// Until the server reports its own counts, res holds estimates of the
 	// whole reply as the client sees it.
@@ -263,7 +276,7 @@ func (g *gateway) stream(w http.ResponseWriter, next func() ([]byte, error), bro
 			// on counts the text it was given as prompt. For the
 			// client that text is part of the reply.
 			made = u.CompletionTokens
-			res.PromptTokens, res.CachedTokens, res.OutputTokens = u.PromptTokens-carried, u.Cached(), before+u.CompletionTokens
+			res.PromptTokens, res.CachedTokens, res.OutputTokens = max(0, u.PromptTokens-carried), u.Cached(), before+u.CompletionTokens
 		}
 		if e.output() {
 			if u := e.usage; u == nil {
@@ -322,6 +335,12 @@ func (d *delivered) sent(e event) {
 		d.tokens++
 	}
 	switch {
+	case e.text != "":
+		d.words++
+	case e.thought != "":
+		d.thoughts++
+	}
+	switch {
 	case e.finish:
 		d.stage = finished
 	case d.stage == finished, d.stage == opaque:
@@ -340,9 +359,11 @@ func (d *delivered) sent(e event) {
 
 // joined makes an event of a later try read as part of the reply the
 // client already has. It gives the event the first try's reply ID, and it
-// moves the tokens the client already had from "prompt" to "reply" in the
-// server's counts: before is how many the client had, and carried is how
-// many of them the server was sent as the start of its answer.
+// makes the server's token counts describe the whole reply: before is how
+// many tokens the client already had, which are added to the reply's count,
+// and carried is how many the server was sent as the start of its answer,
+// which it counted as prompt. A count never goes below zero, whatever the
+// server reports.
 func (d *delivered) joined(data []byte, before, carried int) []byte {
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(data, &fields) != nil {
@@ -357,7 +378,7 @@ func (d *delivered) joined(data []byte, before, carried int) []byte {
 		add := func(name string, n int) {
 			var count int
 			if json.Unmarshal(usage[name], &count) == nil {
-				usage[name] = json.RawMessage(strconv.Itoa(count + n))
+				usage[name] = json.RawMessage(strconv.Itoa(max(0, count+n)))
 			}
 		}
 		add("prompt_tokens", -carried)
@@ -379,7 +400,9 @@ func (d *delivered) joined(data []byte, before, carried int) []byte {
 // things change. The reply so far is added to the messages as an assistant
 // message. continue_final_message and add_generation_prompt tell vLLM to
 // write on from that message and not to start a new one. And the client's
-// cap on the reply, if it set one, is lowered by what it already has.
+// cap on the reply, if it set one, is lowered by what is handed over. The
+// thoughts of a try that died thinking do not count against the cap: the
+// client then gets the reply one healthy server would have written.
 func carryOn(body []byte, out *delivered) ([]byte, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(body, &fields); err != nil {
@@ -406,7 +429,7 @@ func carryOn(body []byte, out *delivered) ([]byte, error) {
 	for _, name := range []string{"max_tokens", "max_completion_tokens"} {
 		var limit int
 		if json.Unmarshal(fields[name], &limit) == nil && limit > 0 {
-			fields[name] = json.RawMessage(strconv.Itoa(max(1, limit-out.tokens)))
+			fields[name] = json.RawMessage(strconv.Itoa(max(1, limit-out.handed())))
 		}
 	}
 	return object(fields), nil

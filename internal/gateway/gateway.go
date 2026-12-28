@@ -280,11 +280,11 @@ func (g *gateway) handleChat(w http.ResponseWriter, r *http.Request, src core.So
 				cause += "; and the reply cannot be carried on: " + err.Error()
 				break
 			}
-			// The next server reads the prompt and the text so far,
+			// The next server reads the prompt and the reply so far,
 			// and what is left of the client's cap is what it may add.
-			areq.PromptTokens = asked + out.tokens
+			areq.PromptTokens = asked + out.handed()
 			if limit > 0 {
-				areq.MaxOutputTokens = max(1, limit-out.tokens)
+				areq.MaxOutputTokens = max(1, limit-out.handed())
 			}
 		}
 		g.backoff(r.Context(), areq.Attempt)
