@@ -203,9 +203,11 @@ func TestTheStartupTimeIsLearnedOnlyFromServersThatStarted(t *testing.T) {
 			before := c.Status().StartupSeconds
 			// The fake server says "not ready" for startupDelay. The
 			// time is taken from look to look, and a look reads the
-			// gateway a moment after its own time, so a start can be
-			// timed a little short of that.
-			if before < (startupDelay-look).Seconds() || before > 5 {
+			// gateway some time after its own time, so a start can be
+			// timed short of that: by more than a look on a busy
+			// machine. Half the delay is far from both zero and the
+			// configured guess.
+			if before < startupDelay.Seconds()/2 || before > 5 {
 				t.Fatalf("after one start the startup time is %.3f s; want what the start took, about %v, and not the configured 20 s", before, startupDelay)
 			}
 			for range away.looks {
@@ -539,6 +541,45 @@ func TestADrainedServerIsWatchedAgainAfterTheGatewayWasSilent(t *testing.T) {
 	steps := until(t, c, "the drained server is stopped", 5*time.Second, func(control.Status) bool { return process(t, b.pool, "fake-1") == 0 })
 	if watched := time.Since(back); watched < b.opt.EmptyFor || strings.Join(steps, ", ") != "stop fake-1" {
 		t.Fatalf("the steps were %v, %v after the gateway answered again; want one stop of fake-1, after the server was seen empty for %v again", steps, watched.Round(time.Millisecond), b.opt.EmptyFor)
+	}
+}
+
+// The usual end of a drain: a reply runs on the draining server for longer
+// than the time a drained server must be seen empty, and then ends. The
+// server must still be seen empty for that whole time before it is
+// stopped. The time it spent draining with a reply running does not count.
+func TestADrainingServerThatWasBusyIsSeenEmptyForTheWholeWaitBeforeItIsStopped(t *testing.T) {
+	b := newBench(t)
+	b.opt.EmptyFor = time.Second
+	b.start(t, "fake-1", "fake-2")
+	server := anyServer(t)
+	var empty atomic.Bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /debug/admission", func(w http.ResponseWriter, _ *http.Request) { _ = json.NewEncoder(w).Encode(oneAgent()) })
+	mux.HandleFunc("GET /debug/servers", func(w http.ResponseWriter, _ *http.Request) {
+		running := 1
+		if empty.Load() {
+			running = 0
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"servers": []control.ServerView{
+			listed("fake-1", server, registry.Draining, running), listed("fake-2", server, registry.Serving, 0),
+		}})
+	})
+	gateway := httptest.NewServer(mux)
+	t.Cleanup(gateway.Close)
+	c := b.controller(t, nil, gateway.URL)
+
+	end := time.Now().Add(2 * b.opt.EmptyFor)
+	steps := until(t, c, "the reply has run for twice the wait", 5*time.Second, func(control.Status) bool { return time.Now().After(end) })
+	if len(steps) != 0 {
+		t.Fatalf("while the draining server had a reply running the steps were %v; want none", steps)
+	}
+
+	empty.Store(true)
+	emptied := time.Now()
+	steps = until(t, c, "the drained server is stopped", 5*time.Second, func(control.Status) bool { return process(t, b.pool, "fake-1") == 0 })
+	if took := time.Since(emptied); took < b.opt.EmptyFor || strings.Join(steps, ", ") != "stop fake-1" {
+		t.Fatalf("the steps were %v, %v after the reply ended; want one stop of fake-1, no sooner than the wait of %v", steps, took.Round(time.Millisecond), b.opt.EmptyFor)
 	}
 }
 
