@@ -11,9 +11,9 @@ One step has three parts, and each is a function with no clock, network or rando
 1. **A rule says how many servers the load needs.** It sees only what a gateway can count: requests running and waiting, the longest wait, and every active conversation with its size and how fast it grows.
 2. **`Decide` holds the rule to the limits.** These are the same for every rule:
    - Never more than `max_servers`, and never more than three whatever the config says. Never fewer than `min_servers`.
-   - Counts that are missing or old change nothing. A rule fed zeros would ask for no servers, so "I cannot see" must not look like "nothing is happening". After a gap, a full quiet period of good counts has to pass again before anything is removed.
+   - At the spending cap the answer is zero servers, which beats `min_servers`. The cap is checked first, because the money spent is known even when the gateway's counts are not.
+   - Counts that are missing or old change nothing else. A rule fed zeros would ask for no servers, so "I cannot see" must not look like "nothing is happening". After a gap, a full quiet period of good counts has to pass again before anything is removed.
    - Growing is immediate. Shrinking waits until the rule has asked for fewer at every look for a whole quiet period, removes one server at a time, and waits for that server to finish draining before the next. This is the rule Kubernetes uses to stop a deployment being scaled down and up in turns.
-   - At the spending cap the answer is zero servers, which beats `min_servers`.
 3. **`Reconcile` names the steps.** It compares the number wanted with the servers as they are now and never remembers what it did before, so a step that was lost is simply asked for again, and two autoscalers that both act do the same thing. A draining server is resumed before a stopped one is started. A server still starting is stopped before a ready one is drained. The ready server that holds the fewest conversations is the one drained. A drained server is stopped when its last reply ends, or after the drain deadline.
 
 A server is one of `Stopped`, `Starting`, `Ready` or `Draining`, and `State.CanBecome` lists the seven moves between them that exist. Servers are stopped and started, never created or deleted, which is the idea behind EC2 warm pools: a stopped machine costs its disk only.
@@ -23,14 +23,18 @@ A server is one of `Stopped`, `Starting`, `Ready` or `Draining`, and `State.CanB
 | Rule | What it does |
 | --- | --- |
 | always 1, always 3 | Never scale. The cheap end and the fast end of the scale |
-| react to waiting | Starts a server when a request has waited 30 seconds. Removes one when what is running would half fill one fewer |
-| react, with the setting | The same, with the wait limit set by the dial: 120, 60, 30, 10 or 3 seconds |
+| react, 30 s limit | Starts a server when a request has waited 30 seconds. Removes one when what is running would half fill one fewer |
+| react, 3 s limit | The same with the shortest wait limit the dial has. This is the reacting rule at its best |
+| react, 3 s, short quiet | The same, letting a server go after 5 quiet minutes and not 15. See "a fair comparison" below |
 | **forecast** (the default) | Adds up every active agent's conversation at the size it will have reached by the time a new server could be ready, and asks for enough servers to hold them at 90% full. An agent that is quiet because it is running a tool still counts for ten minutes. Starts a server anyway if a request has waited too long |
 | forecast with a spare | The forecast plus one. This is "always have one warmed up" in its plain form |
 | forecast, never below 1 | The forecast with `min_servers: 1` |
 | what-if | Redshift's rule. For one, two and three servers it estimates the time a request would take (reply, wait when overloaded, rereading when the conversations do not fit) and picks the lowest `time × cost^weight`, with the weight from the dial: 2.25 at cheapest, 1.25 in the middle, 0.25 at fastest |
+| what-if, fastest | The same with the dial at fastest, where it does best |
 
 The forecast and the what-if rule both look further ahead before they let a server go: by the startup time plus the quiet period. A server that will be needed again that soon costs more to stop and start than to keep.
+
+**A fair comparison.** The forecast keeps a server for 15 minutes after the last request: an agent counts as active for 10 minutes, and then the quiet period of 5 runs. The what-if rule counts agents the same way. A reacting rule sees only requests, so with a quiet period of 5 minutes it lets a server go after 5. That is a difference in patience and not in the rule, so the reacting rules above are given a quiet period of 15 minutes, and one row shows the short one. Each rival is also shown at the dial position where it does best.
 
 ## What was measured
 
@@ -38,39 +42,63 @@ The forecast and the what-if rule both look further ahead before they let a serv
 
 The ten loads: a steady swarm of twenty agents with a person asking questions; a slow ramp; a burst with nothing running; a burst on a busy server; work that stops for five minutes and comes back; every agent quiet for 13 minutes while a long tool runs, twice; four agents that one server holds easily; one question every half hour; an eight-hour day with questions, a swarm and more questions; and a swarm that ends all at once.
 
-All ten together, averaged over five seeds, at the balanced setting, three minutes to start a server:
+All ten together, averaged over five seeds, three minutes to start a server, the dial at balanced unless the row says otherwise:
 
 | Rule | Cost | A swarm request takes | Tokens read again | A person's first token | Starts |
 | --- | --- | --- | --- | --- | --- |
-| always 1 | $100.80 | 36.3 s | 1,087M | 0.3 s | 0 |
-| always 3 | $302.40 | 18.9 s | 54M | 0.2 s | 0 |
-| react to waiting | $69.28 | 28.3 s | 525M | 34.2 s | 41 |
-| **forecast** | **$93.51** | **20.3 s** | **50M** | **15.6 s** | **28** |
-| forecast with a spare | $152.32 | 20.1 s | 35M | 15.6 s | 46 |
-| forecast, never below 1 | $133.91 | 20.0 s | 54M | 0.8 s | 19 |
-| what-if | $79.51 | 25.7 s | 423M | 15.6 s | 39 |
+| always 1 | $100.80 | 38.0 s | 1,174M | 1.2 s | 0 |
+| always 3 | $302.40 | 18.3 s | 0M | 0.9 s | 0 |
+| react, 30 s limit | $82.85 | 28.4 s | 560M | 16.1 s | 24 |
+| react, 3 s limit | $90.60 | 20.6 s | 69M | 16.1 s | 27 |
+| react, 3 s, short quiet | $73.16 | 21.1 s | 81M | 34.7 s | 44 |
+| **forecast** | **$92.92** | **19.8 s** | **7M** | **16.1 s** | **28** |
+| forecast with a spare | $151.71 | 19.7 s | 1M | 16.1 s | 46 |
+| forecast, never below 1 | $133.54 | 19.5 s | 8M | 1.4 s | 19 |
+| what-if | $79.87 | 25.4 s | 399M | 16.2 s | 40 |
+| what-if, fastest | $87.60 | 20.7 s | 78M | 16.2 s | 35 |
 
 No rule cut a reply, left a request unfinished, or left a server on after the work was over.
 
 What the numbers say:
 
-- **The forecast is the default.** It costs 7% less than one server left on all day and its requests take 44% less time. It is within 7% of three servers' speed for 31% of their cost. It reads the fewest tokens twice of any rule that scales.
-- **Counting conversations beats watching the line.** A server whose memory is full does not make anyone wait. It lets go of the conversation used longest ago, and that agent's next request is read again from the start. So requests get slower long before a line forms. On the slow ramp, reacting never started a second server (26.4 s a request against 19.2 s), and when all agents paused for a tool it stopped servers that were needed again minutes later (5 starts against 2, 29.4 s against 21.1 s).
-- **A permanent warm spare is not worth it.** It costs 63% more than the forecast and requests are 1% faster. The forecast already starts the next server before it is needed. What a spare cannot fix is a burst that arrives all at once, because three minutes later the burst is over.
-- **Redshift's formula, taken literally, measured worse here.** At every setting it is cheaper than the forecast and slower, and it depends heavily on the quiet period (35.0 s a request at one minute, 21.5 s at twenty). At its fastest setting it nearly matches the forecast: $88.48 and 20.9 s. What is kept from Redshift is the shape: forecast the load, look ahead by the time new capacity takes, one dial between cost and speed, and choose between rules by replaying load.
-- **Reacting with a 3-second limit is close on average**, at $74.79 and 21.4 s, and worse where it matters to a person: a first token takes 34.2 s on average against 15.6 s. It stays in the code as the baseline.
-- **Starting from zero is the one cost no rule removes.** The first request after a quiet spell waits a whole startup: 182 seconds. Keeping one server on always costs 43% more over these loads and takes a person's first token from 15.6 s to 0.8 s. That is open question 13.
+- **The forecast is the default, by a small margin.** Against the best reacting rule it is 4% faster for 3% more money, and it reads a tenth of the tokens twice. Against Redshift's rule at its fastest it is 4% faster for 6% more. None of the three is better than another on both cost and time, so this is a choice of where to sit, and a reacting rule with a 3-second limit would be a defensible default too. The forecast was taken for the three reasons that follow.
+- **It is never slower on any load, and ahead where the load changes slowly.** The table by load is below. On the slow ramp it starts the second server before memory fills (18.6 s against 20.5 s, for 2% more). When every agent pauses for a tool it is 6% faster for 8% more. On five loads the two are level. On the burst on a busy server it starts a third server, which costs 22% more and makes requests 9% faster.
+- **It does not need anyone to slow down first.** A server whose memory is full does not make anyone wait. It lets go of the conversation used longest ago, and that agent's next request is read again from the start. So requests get slower before a line forms, and a rule that watches the line acts after the rereading has begun: 69M tokens read twice against 7M.
+- **It is right when memory is not what runs out.** With servers that hold twice as much (4 million tokens), one server holds all twenty agents and a second is never needed. The forecast sees that and costs $65.13. The reacting rule still starts a second server whenever someone waits 3 seconds for a slot, and costs $78.60 for the same 19.8 s.
+- **A permanent warm spare is not worth it.** It costs 63% more than the forecast and requests are under 1% faster. The forecast already starts the next server before it is needed. What a spare cannot fix is a burst that arrives all at once, because three minutes later the burst is over.
+- **Redshift's formula does about as well as reacting, and its dial is the only one that works.** From cheapest to fastest it goes from $74.16 and 35.2 s to $87.60 and 20.7 s, a real trade at every step. The forecast's dial moves the cost from $92.05 to $112.48 and the time not at all. What is kept from Redshift is the shape: forecast the load, look ahead by the time new capacity takes, one dial between cost and speed, and choose between rules by replaying load. If the dial matters to Alan more than the last 4% of speed, the what-if rule is the one to take.
+- **Starting from zero is the one cost no rule removes.** The first request after a quiet spell waits a whole startup: 182 seconds. Keeping one server on always costs 44% more over these loads and takes a person's first token from 16.1 s to 1.4 s. That is open question 13.
 
-The numbers that were swept:
+**Against one server left on.** While a swarm is working, scaling is faster and not cheaper. On the seven loads that are a swarm from start to finish, the forecast costs 13% more than one server left on ($57.10 against $50.40), and a request takes between 21% and 60% less time on each. Over all ten loads it costs 8% less ($92.92 against $100.80), and that saving comes from the three loads with idle time in them (four agents, sparse questions, the mixed day), where a server left on is paid for doing nothing.
+
+The forecast against the two best rivals, load by load (cost, and the time a swarm request takes):
+
+| Load | react, 3 s limit | forecast | what-if, fastest |
+| --- | --- | --- | --- |
+| 1 steady swarm | $8.19, 20.3 s | $8.25, 20.3 s | $7.87, 20.8 s |
+| 2 ramp | $7.05, 20.5 s | $7.16, 18.6 s | $6.55, 19.8 s |
+| 3 burst from zero | $5.46, 22.6 s | $5.55, 22.4 s | $5.19, 23.4 s |
+| 4 burst on a busy server | $6.74, 21.5 s | $8.24, 19.5 s | $7.13, 19.9 s |
+| 5 on and off | $12.20, 19.7 s | $12.25, 19.7 s | $11.84, 20.1 s |
+| 6 long tool pauses | $9.02, 22.0 s | $9.72, 20.6 s | $7.93, 25.1 s |
+| 7 few agents, growing | $4.18, 20.3 s | $4.17, 20.3 s | $4.17, 20.3 s |
+| 8 sparse questions | $8.52, no swarm | $8.03, no swarm | $8.03, no swarm |
+| 9 mixed day | $23.38, 19.4 s | $23.61, 18.6 s | $23.34, 18.8 s |
+| 10 the swarm ends at once | $5.87, 21.7 s | $5.93, 21.7 s | $5.54, 22.4 s |
+
+The numbers that were swept, each for every rule:
 
 | Number | Tried | Result | Taken |
 | --- | --- | --- | --- |
-| Quiet period before a server goes (forecast) | 1, 3, 5, 10, 20 min | $86, $90, $94, $101, $116. Requests take 20.8, 20.6, 20.3, 20.3, 20.3 s | 5 min: the shortest that costs no time |
-| How full the forecast lets memory get | 70% to 120% | No change in time from 85% to 110%. Below 80% the cost rises and nothing gets faster | 90% at balanced, the same room the gateway keeps when it admits a request |
-| The dial, for the forecast | all five | $92.66 to $113.67, and 20.3 s at every position | Kept, but on these loads it buys nothing. See below |
-| Startup time | 30 s, 1, 3, 5, 10 min | The forecast stays ahead of reacting at every one: 19.0 against 30.9 s at 30 seconds, 24.8 against 29.6 s at 10 minutes | 3 min, an estimate |
+| How long a quiet agent counts as active | 1, 5, 10, 20 min | This is the dial that matters most. Forecast: $77.11, $84.85, $92.92, $108.57, and a person's first token takes 30.9, 19.9, 16.1, 15.3 s, because a server that stays longer is still there for the next question. Requests take 20.3, 20.3, 19.8, 19.8 s. The reacting rule, given the same patience, follows at every step: $75.06, $83.01, $90.60, $105.58 and 21.1, 21.1, 20.6, 20.6 s | 10 min: the shortest that keeps servers through the 13-minute tool pause, with the quiet period on top |
+| Quiet period before a server goes | 1, 3, 5, 10, 20 min | Forecast: $85.54, $89.13, $92.92, $100.74, $115.15 and 20.3, 20.0, 19.8, 19.8, 19.8 s. React, 3 s: $84.74 to $111.54 and 21.1, 20.6, 20.6, 20.6, 20.6 s. What-if, fastest: $79.26 to $111.58 and 21.5, 21.0, 20.7, 20.2, 20.1 s | 5 min: the shortest that costs the forecast no time |
+| The dial | all five | Forecast: $92.05, $92.56, $92.92, $96.84, $112.48 and 19.9 or 19.8 s at every one. What-if: $74.16, $77.23, $79.87, $82.26, $87.60 and 35.2, 31.6, 25.4, 23.9, 20.7 s | Kept. For the forecast it buys nothing on these loads. See below |
+| Startup time | 30 s, 1, 3, 5, 10 min | The forecast stays 3% to 4% faster than reacting at every one (18.5 against 19.3 s at 30 seconds, 24.4 against 25.2 s at 10 minutes), and its extra cost grows from 3% to 8% | 3 min, an estimate |
+| Memory of one server | 1, 2, 4, 15 million tokens | At 1 million, one server cannot finish the work and the forecast is $134.32 and 26.1 s against $134.12 and 27.9 s for reacting. At 4 million and more, one server holds everything: one server left on gives 18.6 s and a first token in 0.9 s for $100.80, and the forecast gives 19.8 s for $65.13 with the wait from zero | 2 million, an estimate. See the last section |
+| How long the what-if rule assumes an overload lasts | 1, 5, 10, 30 min | At balanced: 37.8, 32.6, 25.4, 24.2 s a request. At fastest it changes nothing | 10 min. It is a made-up constant, and at the middle of the dial the rule leans on it |
+| The forecast without growth | growth counted, growth ignored | $92.92 and 19.8 s with it, $91.34 and 20.0 s without. Forecasting how conversations grow adds about 1% on these loads. Nearly all of the forecast's result comes from adding up the conversations as they are | Kept, because it is cheap. No load here shows that it is needed |
 
-To repeat any of it: `go run ./cmd/scalesim -setting fastest`, `-quiet 10m`, `-startup 5m`, `-load 6 -events` for each server's changes on one load, `-seeds 20` for more seeds.
+To repeat any of it: `go run ./cmd/scalesim -setting fastest`, `-quiet 10m`, `-active 5m`, `-startup 5m`, `-cache 4000000`, `-load 6 -events` for each server's changes on one load, `-seeds 20` for more seeds.
 
 ## What is tested
 
@@ -79,7 +107,7 @@ Every case is a test in `internal/autoscale` or `internal/autoscale/sim`, and ea
 | Group | Scenario | Expected |
 | --- | --- | --- |
 | Scaling up | Twenty agents arrive with no server on | Servers start at once, the first request waits one startup and no longer, all work finishes |
-| Scaling up | Conversations grow slowly past one server | The second server is started before anyone waits |
+| Scaling up | Conversations grow slowly past one server | The second server is started before anyone waits, and under a fifth of the tokens are read again that one server would reread |
 | Scaling up | The rule asks for more | Asked for at the first look, with no waiting period |
 | Scaling up | A request waits longer than the limit | One more server. Not a second while one is starting. The limit follows the dial |
 | Scaling up | Forecast with a spare | One more than the forecast, and none when no agent is active |
@@ -87,7 +115,7 @@ Every case is a test in `internal/autoscale` or `internal/autoscale/sim`, and ea
 | Scaling down | Any rule removes a server | No reply is cut, on all ten loads |
 | Scaling down | The load drops | No server goes until a whole quiet period has passed |
 | Scaling down | Three servers and nothing to do | One goes at a time, and the next waits for the drain to end |
-| Scaling down | Every agent is quiet, running a tool | Their servers stay |
+| Scaling down | Every agent is quiet, running a tool | Their servers stay. If a quiet agent stops counting after a minute, the servers go in each pause, more are started and requests take longer |
 | Scaling down | Load returns during a drain | The draining server is resumed before a stopped one is started |
 | Scaling down | Which server is drained | The one that holds the fewest conversations, then the least busy |
 | Scaling down | A reply that never ends on a draining server | Stopped at the drain deadline, not before |
@@ -103,19 +131,30 @@ Every case is a test in `internal/autoscale` or `internal/autoscale/sim`, and ea
 | Lost counts | Counts are missing for an hour, then return | Nothing is removed, and then nothing for one more quiet period |
 | Forecast | Growth of a conversation | Measured over its last eight prompts. A new one grows like the others. One that starts again loses its history |
 | Types | Types | An unknown state is refused. Only seven of the sixteen moves are allowed. A count of servers cannot be outside the limits |
+| Scaling down | A server will be worth having again within the quiet period (what-if) | It is kept. It is not started for a need that far away |
+| Limits | The spending cap is reached while counts are missing | Zero servers wanted all the same |
 | Comparison | The comparison | Every rule finishes every load, and the same seed gives the same run |
+| The model | More conversations than one server holds | On one server over 100 million tokens are read again and a request takes at least 30% longer than on two. Four conversations that fit are never read twice |
+| The model | A server is stopped while its agents are away, and started again | The agents' conversations are read again from the start. A server that stayed on rereads nothing |
+| The model | Twelve large requests at once on a server with sixteen slots | Twelve of 100,000 tokens all run. Of twelve of 150,000, one waits for memory though slots are free |
+| The model | A person asks while the swarm fills a server | One slot is kept for them and they go ahead of the swarm |
 | Always true | Every run | Never more than three servers billed. Every move is one a server's life allows. Asking for the steps twice gives the same steps |
 
 Not in this part, because they need the real programs: servers that fail to start or die, two autoscalers and the lease, orphaned servers, requests during a change, the operator's view, and AWS.
 
 ## What the model is and is not
 
-The simulator keeps what decides the answer: a server runs sixteen requests at once and holds two million tokens of conversation; it skips the part of a prompt it still holds and lets go of the conversation used longest ago when full; a request goes where its reply would start soonest and waits a while for its own server first; a person goes ahead of the swarm; a server takes three minutes to start and is billed from the moment it is asked for.
+The simulator keeps what decides the answer: a server runs sixteen requests at once and holds two million tokens of conversation; it skips the part of a prompt it still holds and lets go of the conversation used longest ago when full; a request goes to the server with room that holds the most of its conversation; a request is admitted only when its prompt and reply fit in the memory not already reserved; a stopped server forgets what it held; a person goes ahead of the swarm; a server takes three minutes to start and is billed from the moment it is asked for.
 
-It leaves out fair turns between sources, a server pausing a request when replies outgrow its memory, retries, and requests slowing each other down on one GPU.
+The comparison hangs on the second of those. If a full server never let go of a conversation, one server would be as fast as three and no rule would beat leaving one on. That part of the model has its own tests, listed above under "The model".
 
-None of its numbers has been measured on a GPU: the reading speed (7,000 tokens a second), the writing speed (50), the startup time, the size of the memory. The agents are made up too. So the table above ranks the rules. It does not predict a bill. Three things would change the ranking and should be checked when there is a GPU:
+Two parts of the gateway's routing were modelled at first and taken out: a request waiting a while for its own server, and the instructions every agent shares being read once per server. Taking both out moved the forecast's cost by under 1% and its time by 2%. A part that moves the result that little and has no test of its own is better left out.
 
-- If a server holds far more or far fewer conversations than assumed, the point where a second server pays for itself moves, and with it the gap between the forecast and one server left on.
-- The dial did nothing for the forecast because these loads do not sit near a threshold: twenty agents need two servers at any level from 75% to 150%. Loads recorded from real use will.
+It also leaves out fair turns between sources, a server pausing a request when replies outgrow its memory, retries, and requests slowing each other down on one GPU.
+
+None of its numbers has been measured on a GPU: the reading speed (7,000 tokens a second), the writing speed (50), the startup time, the size of the memory. The agents are made up too. So the tables above rank the rules. They do not predict a bill. These would change the ranking and should be checked when there is a GPU:
+
+- **How many conversations a server holds decides whether scaling up is needed at all.** Everything above about a second server comes from twenty conversations of up to 150,000 tokens not fitting in two million. With four million tokens of memory (measured above), one server holds them all, and by the same arithmetic so it does with half as many agents or conversations half the size. Then the only question left is whether to scale to zero, and one server left on is the fastest choice.
+- The dial did nothing for the forecast's speed because these loads do not sit near a threshold: two servers already hold twenty agents with nothing read twice, so the third server the fast end starts buys nothing. Loads recorded from real use will sit nearer one.
+- Growth forecasting has not earned its place yet. See the swept table.
 - The next part runs the same rule against the real gateway and fake servers. If the real programs and the simulator disagree about a load, the simulator is wrong and gets fixed first.

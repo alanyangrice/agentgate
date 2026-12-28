@@ -202,22 +202,25 @@ A is taken because it is the only one that works alone, and because the failure 
 
 **Why it comes up.** The plan asks for three versions of the autoscaler: one that reacts to the wait, one with a setting between cost and speed, and one that predicts from the active agents and how their conversations grow. It says to model it on Redshift. Alan's own idea was to have a server warmed up already, and to use new agents starting as the early signal. He called removing a server the hard part.
 
-**What the code does, and why.** `docs/autoscaling.md` has the rules, the ten loads and the tables. The rules were compared on a simulator, not on GPUs, so the ranking is what to trust and the dollar amounts are not.
+**What the code does, and why.** `docs/autoscaling.md` has the rules, the ten loads and the tables. The rules were compared on a simulator, not on GPUs, so the ranking is what to trust and the dollar amounts are not. Every rival was given the same patience as the forecast and is quoted at the setting where it does best.
 
 | Choice | Taken | Evidence |
 | --- | --- | --- |
-| What to size by | The active agents' conversations, forecast one startup time ahead | 20.3 s a request against 28.3 s for reacting to the wait, and a tenth of the tokens read twice. A full server slows requests before it makes them wait |
-| A warm spare at all times | No | 63% more cost for requests 1% faster |
-| Redshift's `time × cost^weight` as the rule | No, kept as a candidate | Cheaper and slower than the forecast at every setting, and it swings with the quiet period |
-| When to remove a server | When the others could hold every active agent, quiet ones included, for a quiet period of 5 minutes, looking ahead by that long as well | 5 minutes is the shortest quiet period that cost no time. Agents on a 13-minute tool call keep their servers |
+| What to size by | The active agents' conversations, forecast one startup time ahead | A small lead, not a large one. Against reacting to a 3-second wait: 19.8 s a request against 20.6 s, for $92.92 against $90.60, and a tenth of the tokens read twice. Never slower on any of the ten loads, ahead on the slow ramp and on agents paused for a tool. When memory is not what runs out, it is the cheaper of the two ($65 against $79), because it does not start a server that will not help |
+| A warm spare at all times | No | 63% more cost for requests under 1% faster |
+| Redshift's `time × cost^weight` as the rule | No, kept as a candidate | At its fastest setting it is level with reacting: $87.60 and 20.7 s. Its dial is the only one that trades cost for speed at every step. At the middle of the dial it leans on a made-up constant (how long an overload lasts) |
+| When to remove a server | When the others could hold every active agent for a quiet period of 5 minutes, looking ahead by that long as well. A quiet agent counts as active for 10 minutes | 5 minutes is the shortest quiet period that cost the forecast no time. Ten minutes is the shortest that keeps servers through a 13-minute tool call |
 | How to remove it | Drain the server that holds the fewest conversations, one at a time, stop it when its last reply ends or after 5 minutes | No reply was cut on any load |
-| Missing counts | Change nothing, then wait a full quiet period | Not measured. A rule fed zeros would stop every server |
+| Missing counts | Change nothing, then wait a full quiet period. The spending cap still holds | Not measured. A rule fed zeros would stop every server |
+
+**The alternatives, plainly.** A reacting rule with a 3-second limit is 3% cheaper and 4% slower, needs only the longest wait from the gateway, and would be a defensible default. The what-if rule at fastest is 6% cheaper and 4% slower. The forecast needs the size of every active conversation, which is more to carry from the gateway. It was taken because it acts before anyone slows down and because it is right in both worlds: where memory runs out first and where it does not.
 
 **Still open.**
 
-- *The numbers on a real GPU.* See the last section of `docs/autoscaling.md`.
+- *The numbers on a real GPU.* See the last section of `docs/autoscaling.md`. If one server's memory holds every conversation, no second server is ever needed and this whole question shrinks to question 13.
+- *How long a quiet agent counts.* This moves the result more than the choice of rule does. From 1 to 20 minutes the forecast goes from $77 to $109, and a person's first token from 30.9 s to 15.3 s. Ten minutes is a placeholder.
 - *The dial.* For the forecast it moves the cost and not the speed on these loads. It needs loads recorded from real use to be set properly, or it should go.
-- *How long a quiet agent counts.* Ten minutes, which covers the 13-minute pause in load 6 only with the quiet period on top. Not swept yet.
+- *Forecasting growth.* Ignoring how conversations grow changes the result by about 1% on these loads. It is kept because it is cheap, and no load here shows it is needed.
 - *A drain deadline of 5 minutes* is a placeholder. A reply longer than that is cut and retried.
 
 ## 13. From no servers, does the first request wait or is one kept on?
@@ -228,8 +231,8 @@ A is taken because it is the only one that works alone, and because the failure 
 
 | Option | Good | Costs |
 | --- | --- | --- |
-| **A. Scale to zero** (taken) | Nothing is paid while nothing runs. A question every half hour cost $8 over four hours | Each of those questions waited 182 seconds for its first token |
-| **B. Keep one on always** | A person's first token took 0.8 s on average against 15.6 s | 43% more over the ten loads, and $15 for the same four hours of questions |
+| **A. Scale to zero** (taken) | Nothing is paid while nothing runs. A question every half hour cost $8 over four hours | The first question after each quiet spell waited 182 seconds for its first token |
+| **B. Keep one on always** | A person's first token took 1.4 s on average against 16.1 s | 44% more over the ten loads, and $15 for the same four hours of questions |
 | **C. Keep one on in working hours** | Most of B's benefit when it matters | A schedule to configure. Not built or measured |
 
 **Still open.** Which of these Alan wants day to day. A three-minute wait also runs into question 2: OpenCode gives up on a request that has not answered in five minutes, and today a request that arrives with no server listed is refused at once rather than left to wait. Letting it wait changes a promise the waiting line makes, so that goes in its own pull request.
