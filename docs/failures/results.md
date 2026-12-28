@@ -69,18 +69,18 @@ With the true number, the gateway let two requests through at a time and neither
 
 | Model servers really hold | Requests finished in 20 s | Swarm, 95th percentile | Swarm, slowest | Person, average | Waited inside a server | Preempted |
 | --- | --- | --- | --- | --- | --- | --- |
-| 8,000 tokens (what the gateway is told) | 1,007 | 0.53 s | 0.63 s | 0.25 s | 0 | 0 |
-| 4,000 tokens | 575 | 0.93 s | 1.04 s | 0.58 s | 286 of 290 on one server | 1 |
+| 8,000 tokens (what the gateway is told) | 970 | 0.54 s | 0.62 s | 0.03 s | 0 | 0 |
+| 4,000 tokens | 575 | 0.94 s | 1.06 s | 0.15 s | 283 of 287 on one server | 0 on that server |
 
-No request failed in either run. With half the memory, a little over half as many requests finished and every request took about twice as long.
+No request failed in either run. With half the memory, a little over half as many requests finished and a swarm request took almost twice as long.
 
-**Almost every request waited twice.** The gateway believed there was room, so it gave out slots freely, and the requests then queued again inside the model servers. 286 of the 290 requests on one server could not start when they arrived.
+**Almost every request waited twice.** The gateway believed there was room, so it gave out slots freely, and the requests then queued again inside the model servers. 283 of the 287 requests on one server could not start when they arrived.
 
-**The person waited as long as the swarm.** Their average went from a quarter of a second to over half a second. The gateway's line can put a person first. The line inside a model server is first come, first served, and by then the gateway has no say. An overfilled server quietly switches the fairness rule off.
+**The person waited five times as long, though the gateway put them first.** In the first run the person's question goes to the front of the gateway's line and is answered in 0.03 seconds, which is what it takes on an idle server. In the second run it still goes to the front of the gateway's line, and then waits inside the model server behind swarm requests that got there first: 0.15 seconds on average and 0.32 at worst. The line inside a model server is first come, first served, and by then the gateway has no say. An overfilled server quietly weakens the fairness rule.
 
 **It reports no errors.** Every reply arrived whole and every status was `200`. A dashboard of error rates would show a healthy cluster. The signs are requests waiting inside the model servers, the preemption count, and request times.
 
-**Few preemptions, because replies here are short.** A preemption needs running replies to outgrow memory. In this load a reply is 30 tokens on a prompt of over a thousand, so requests mostly failed to start, and only one was preempted. Long replies on a full server would shift the balance toward preemptions, as in scenario 4.
+**No preemptions, because replies here are short.** A preemption needs running replies to outgrow memory. In this load a reply is 30 tokens on a prompt of over a thousand, so requests failed to start and none had to be preempted. Long replies on a full server would shift the balance toward preemptions, as in scenario 4.
 
 ## 6. A model server fails the way vLLM does
 
