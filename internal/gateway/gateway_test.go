@@ -7,6 +7,7 @@
 package gateway_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -45,6 +46,8 @@ const (
 	badRequest = `{"error":{"message":"bad tool schema","type":"BadRequestError","param":null,"code":400}}`
 	// The event that opens every reply. It names the role and has no text.
 	opening = `{"choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}`
+	// Output of a kind the gateway does not know.
+	unknownOutput = `{"choices":[{"index":0,"delta":{"audio":{"data":"AAAA"}},"finish_reason":null}]}`
 )
 
 // The first server fails before the client has been sent any reply text.
@@ -147,43 +150,6 @@ func TestRetryGoesBackToTheOnlyServer(t *testing.T) {
 	h.wantIdle(t)
 }
 
-// Once reply text has reached the client, the request is not sent to another
-// server: the client would get the start of the reply twice. The client must
-// be able to tell the reply is incomplete, so it gets an error event and no
-// [DONE], whatever the model server sent.
-func TestFailureAfterReplyTextEndsTheStreamWithAnErrorAndNoRetry(t *testing.T) {
-	sick := map[string]http.Handler{
-		"reports a failure and then [DONE]": plays(finish, opening, token("one "), token("two "), engineDied, openai.Done),
-		"is cut off":                        plays(cut, opening, token("one "), token("two ")),
-		"goes silent":                       plays(hang, opening, token("one "), token("two ")),
-	}
-	for how, first := range sick {
-		t.Run(how, func(t *testing.T) {
-			h := start(t, retrying, first, healthy(5))
-
-			resp := h.chat(t, context.Background(), streamed)
-			got := readStream(t, resp.Body) // returning at all means the request did not hang
-			if got.text != "one two " {
-				t.Errorf("text before the failure is %q, want %q", got.text, "one two ")
-			}
-			if got.done {
-				t.Error("the failed reply ended with [DONE], so a client would take it as complete")
-			}
-			if got.failure == nil || got.failure.Type != openai.ErrUpstream {
-				t.Errorf("stream failure is %+v, want an upstream_error event", got.failure)
-			}
-			if n := h.tries(1); n != 0 {
-				t.Errorf("the second server was tried %d times, want 0", n)
-			}
-
-			h.wantIdle(t)
-			h.wantMetric(t, `gateway_requests_total{outcome="server_failed",source="laptop"} 1`)
-			h.wantMetric(t, `gateway_server_failures_total{server="s1"} 1`)
-			eventually(t, "the failure is recorded as a dead letter", func() bool { return h.dead.count() == 1 })
-		})
-	}
-}
-
 // An error event with a code in the 400s is the model server saying the
 // request itself is wrong. Another server would say the same, so the answer
 // is passed on as it came and nothing is retried.
@@ -272,14 +238,14 @@ func TestSlowClientIsNotMistakenForASilentServer(t *testing.T) {
 }
 
 // Events are held back only while they are known to be empty. Output under
-// a name the gateway has never heard of, here an older name for reasoning,
-// must reach the client as it is produced, not wait for the first text.
+// a name the gateway has never heard of must reach the client as it is
+// produced, not wait for the first text.
 func TestOutputUnderAnUnknownNameIsPassedOnAtOnce(t *testing.T) {
 	answer := make(chan struct{})
 	server := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_ = openai.WriteEvent(w, []byte(opening))
-		_ = openai.WriteEvent(w, []byte(`{"choices":[{"index":0,"delta":{"reasoning_content":"thinking "},"finish_reason":null}]}`))
+		_ = openai.WriteEvent(w, []byte(unknownOutput))
 		_ = http.NewResponseController(w).Flush()
 		select {
 		case <-answer:
@@ -292,13 +258,13 @@ func TestOutputUnderAnUnknownNameIsPassedOnAtOnce(t *testing.T) {
 
 	resp := h.chat(t, context.Background(), streamed)
 	events := openai.NewEventReader(resp.Body)
-	for range 2 { // the opening and the reasoning, while the server has not answered yet
+	for range 2 { // the opening and the unknown output, while the server has not answered yet
 		if data, err := events.Next(); err != nil || strings.Contains(string(data), "answer") {
-			t.Fatalf("got %q (%v), want the reasoning before the server sends its answer", data, err)
+			t.Fatalf("got %q (%v), want the unknown output before the server sends its answer", data, err)
 		}
 	}
 	close(answer)
-	if got := readStream(t, resp.Body); got.text != "answer" || !got.done {
+	if got := readEvents(t, events); got.text != "answer" || !got.done {
 		t.Errorf("got %q done=%v, want the answer and [DONE]", got.text, got.done)
 	}
 }
@@ -378,6 +344,13 @@ type knobs struct {
 	MaxAttempts  int
 	RetryBackoff time.Duration
 	IdleTimeout  time.Duration
+	// StallTimeout is the limit on silence once a reply has begun. Zero
+	// leaves IdleTimeout in force for the whole reply.
+	StallTimeout time.Duration
+	// Admits, if above 0, is how many tries get a server. The waiting
+	// line then says there is none, as it does when the last server has
+	// left the list.
+	Admits int
 }
 
 // retrying is the settings most tests use: short enough to keep tests fast,
@@ -388,8 +361,9 @@ type harness struct {
 	url  string
 	dead *deadLetters
 
-	mu    sync.Mutex
-	asked []int // requests each server has received
+	mu     sync.Mutex
+	asked  []int      // requests each server has received
+	bodies [][]string // what each of those requests asked, in order
 }
 
 // start runs a gateway in front of the given model servers, named s1, s2
@@ -398,7 +372,7 @@ type harness struct {
 // server that has not failed it (see inOrder).
 func start(t *testing.T, k knobs, upstreams ...http.Handler) *harness {
 	t.Helper()
-	h := &harness{dead: &deadLetters{}, asked: make([]int, len(upstreams))}
+	h := &harness{dead: &deadLetters{}, asked: make([]int, len(upstreams)), bodies: make([][]string, len(upstreams))}
 	var servers []core.Server
 	var running []*httptest.Server
 	t.Cleanup(func() {
@@ -413,8 +387,11 @@ func start(t *testing.T, k knobs, upstreams ...http.Handler) *harness {
 	})
 	for i, up := range upstreams {
 		ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(body))
 			h.mu.Lock()
 			h.asked[i]++
+			h.bodies[i] = append(h.bodies[i], string(body))
 			h.mu.Unlock()
 			up.ServeHTTP(w, r)
 		}))
@@ -434,7 +411,7 @@ func start(t *testing.T, k knobs, upstreams ...http.Handler) *harness {
 	reg := prometheus.NewRegistry()
 	gw := httptest.NewUnstartedServer(gateway.New(gateway.Deps{
 		Keys:         keys,
-		Admitter:     inOrder{admission.NewMemory(registry.Static(servers), admission.Policy{ReplyReserveTokens: 100, Headroom: 0.1}), servers},
+		Admitter:     &inOrder{Admitter: admission.NewMemory(registry.Static(servers), admission.Policy{ReplyReserveTokens: 100, Headroom: 0.1}), servers: servers, limit: k.Admits},
 		DeadLetters:  h.dead,
 		Estimator:    tokens.Rough{},
 		Metrics:      metrics.New(reg),
@@ -445,6 +422,7 @@ func start(t *testing.T, k knobs, upstreams ...http.Handler) *harness {
 		MaxAttempts:  k.MaxAttempts,
 		RetryBackoff: k.RetryBackoff,
 		IdleTimeout:  k.IdleTimeout,
+		StallTimeout: k.StallTimeout,
 		Log:          slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}))
 	gw.Config.ErrorLog = log.New(io.Discard, "", 0)
@@ -463,9 +441,20 @@ func start(t *testing.T, k knobs, upstreams ...http.Handler) *harness {
 type inOrder struct {
 	admission.Admitter
 	servers []core.Server
+
+	limit   int // how many tries get a server, if above 0 (knobs.Admits)
+	mu      sync.Mutex
+	granted int
 }
 
-func (a inOrder) Admit(ctx context.Context, req admission.Request) (admission.Lease, error) {
+func (a *inOrder) Admit(ctx context.Context, req admission.Request) (admission.Lease, error) {
+	a.mu.Lock()
+	a.granted++
+	out := a.limit > 0 && a.granted > a.limit
+	a.mu.Unlock()
+	if out {
+		return nil, admission.ErrNoServers
+	}
 	next := slices.IndexFunc(a.servers, func(s core.Server) bool { return !slices.Contains(req.Avoid, s.ID) })
 	if next >= 0 {
 		req.Avoid = nil
@@ -476,6 +465,13 @@ func (a inOrder) Admit(ctx context.Context, req admission.Request) (admission.Le
 		}
 	}
 	return a.Admitter.Admit(ctx, req)
+}
+
+// asks is the body of each request server i (from 0) has received.
+func (h *harness) asks(i int) []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.bodies[i])
 }
 
 // tries is how many requests server i (from 0) has received.
@@ -566,41 +562,102 @@ func (h *harness) wantMetric(t *testing.T, line string) {
 }
 
 type stream struct {
-	events  int           // how many events arrived, [DONE] included
-	text    string        // all reply text, in order
-	done    bool          // the stream ended with [DONE]
-	failure *openai.Error // an error event, if one arrived
+	events    int           // how many events arrived, [DONE] included
+	text      string        // all reply text, in order
+	reasoning string        // all reasoning, in order
+	calls     []toolCall    // the tool calls, put together from their pieces
+	ids       []string      // each different reply ID the events carried
+	finish    string        // how the reply says it finished
+	usage     *openai.Usage // the token counts, if the reply carried them
+	done      bool          // the stream ended with [DONE]
+	failure   *openai.Error // an error event, if one arrived
+}
+
+// toolCall is one tool call as a client puts it together from a stream.
+type toolCall struct {
+	ids, names []string // every ID and name the pieces carried: one of each in a sound call
+	arguments  string   // the argument fragments joined
 }
 
 // readStream reads a streamed reply to its end.
 func readStream(t *testing.T, body io.Reader) stream {
 	t.Helper()
+	return readEvents(t, openai.NewEventReader(body))
+}
+
+// readEvents reads what is left of a streamed reply.
+func readEvents(t *testing.T, events *openai.EventReader) stream {
+	t.Helper()
 	var s stream
-	events := openai.NewEventReader(body)
 	for {
 		data, err := events.Next()
 		if err != nil {
 			return s // the connection closed
 		}
-		s.events++
-		if string(data) == openai.Done {
-			s.done = true
-			continue
+		s.add(t, data)
+	}
+}
+
+// add takes in one event of a streamed reply.
+func (s *stream) add(t *testing.T, data []byte) {
+	t.Helper()
+	s.events++
+	if string(data) == openai.Done {
+		s.done = true
+		return
+	}
+	var event struct {
+		openai.Chunk
+		Error *openai.Error `json:"error"`
+	}
+	if err := json.Unmarshal(data, &event); err != nil {
+		t.Errorf("stream event is not JSON: %q", data)
+		return
+	}
+	if event.Error != nil {
+		s.failure = event.Error
+	}
+	if event.ID != "" && !slices.Contains(s.ids, event.ID) {
+		s.ids = append(s.ids, event.ID)
+	}
+	if event.Usage != nil {
+		s.usage = event.Usage
+	}
+	if len(event.Choices) == 0 {
+		return
+	}
+	if reason := event.Choices[0].FinishReason; reason != nil {
+		s.finish = *reason
+	}
+	delta := event.Choices[0].Delta
+	if delta == nil {
+		return
+	}
+	s.text += delta.Content
+	s.reasoning += delta.Reasoning
+	var pieces []struct {
+		Index    int    `json:"index"`
+		ID       string `json:"id"`
+		Function struct {
+			Name      string `json:"name"`
+			Arguments string `json:"arguments"`
+		} `json:"function"`
+	}
+	if len(delta.ToolCalls) > 0 && json.Unmarshal(delta.ToolCalls, &pieces) != nil {
+		t.Errorf("tool call piece is not readable: %s", delta.ToolCalls)
+	}
+	for _, p := range pieces {
+		for len(s.calls) <= p.Index {
+			s.calls = append(s.calls, toolCall{})
 		}
-		var event struct {
-			openai.Chunk
-			Error *openai.Error `json:"error"`
+		call := &s.calls[p.Index]
+		if p.ID != "" {
+			call.ids = append(call.ids, p.ID)
 		}
-		if err := json.Unmarshal(data, &event); err != nil {
-			t.Errorf("stream event is not JSON: %q", data)
-			return s
+		if p.Function.Name != "" {
+			call.names = append(call.names, p.Function.Name)
 		}
-		if event.Error != nil {
-			s.failure = event.Error
-		}
-		if len(event.Choices) > 0 && event.Choices[0].Delta != nil {
-			s.text += event.Choices[0].Delta.Content
-		}
+		call.arguments += p.Function.Arguments
 	}
 }
 

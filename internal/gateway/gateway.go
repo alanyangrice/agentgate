@@ -9,8 +9,9 @@
 //  3. Wait in line for a slot (admission.Admitter).
 //  4. Forward the request to the slot's server and copy the reply back
 //     event by event (attempt).
-//  5. Release the slot. If the server failed before any reply text reached
-//     the client, wait a moment and go back to step 3, avoiding that server.
+//  5. Release the slot. If the server failed, wait a moment and go back to
+//     step 3, avoiding that server. What the next server is asked depends
+//     on how much of the reply the client already has (failover.go).
 //  6. Record what happened.
 //
 // The request's context ties these together. When the client disconnects,
@@ -31,6 +32,7 @@ import (
 	mathrand "math/rand/v2"
 	"mime"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -41,6 +43,7 @@ import (
 	"github.com/alanyangrice/agentgate/internal/core"
 	"github.com/alanyangrice/agentgate/internal/metrics"
 	"github.com/alanyangrice/agentgate/internal/openai"
+	"github.com/alanyangrice/agentgate/internal/registry"
 	"github.com/alanyangrice/agentgate/internal/tokens"
 )
 
@@ -56,6 +59,10 @@ type Deps struct {
 	// Heartbeats, if set, serves PUT /servers/{id}, where model servers
 	// register themselves and say they are still alive.
 	Heartbeats http.Handler
+	// Servers, if set, is the list of model servers. The gateway tells it
+	// how each try on a server went, so that a server that keeps failing
+	// is set aside, and GET /debug/servers shows the list.
+	Servers *registry.Live
 	// Models is the list of model names GET /v1/models reports.
 	Models []string
 	// MaxBodyBytes caps the size of a request body.
@@ -71,12 +78,17 @@ type Deps struct {
 	// IdleTimeout is how long a model server may send nothing during a
 	// streamed reply before it counts as failed. 0 means no limit.
 	IdleTimeout time.Duration
-	Log         *slog.Logger
+	// StallTimeout is the same limit once the server has begun its
+	// reply. A server reads a long prompt in silence, and never goes
+	// silent for long between two pieces of a reply, so this one can be
+	// much shorter. 0 means IdleTimeout applies throughout.
+	StallTimeout time.Duration
+	Log          *slog.Logger
 }
 
 // New returns the gateway's HTTP handler.
 func New(d Deps) http.Handler {
-	g := &gateway{Deps: d}
+	g := &gateway{Deps: d, running: make(map[core.ServerID]int)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok\n") })
 	mux.Handle("GET /metrics", promhttp.HandlerFor(d.Gatherer, promhttp.HandlerOpts{}))
@@ -86,11 +98,18 @@ func New(d Deps) http.Handler {
 	if d.Heartbeats != nil {
 		mux.Handle("PUT /servers/{id}", d.Heartbeats)
 	}
+	if d.Servers != nil {
+		mux.HandleFunc("GET /debug/servers", g.withSource(g.handleServers))
+	}
 	return mux
 }
 
 type gateway struct {
 	Deps
+
+	mu sync.Mutex
+	// running counts, by server, the tries this gateway has in flight.
+	running map[core.ServerID]int
 }
 
 // withSource lets a request through only if it carries a known key.
@@ -127,6 +146,43 @@ func (g *gateway) handleSnapshot(w http.ResponseWriter, r *http.Request, _ core.
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(snap)
+}
+
+// handleServers lists every model server the gateway knows of, with its
+// state and how many tries this gateway has running on it. Unlike
+// /debug/admission it includes servers that are given no requests: ones
+// that are starting or draining, and ones set aside for failing.
+func (g *gateway) handleServers(w http.ResponseWriter, _ *http.Request, _ core.Source) {
+	type server struct {
+		registry.Status
+		Running int `json:"running"`
+	}
+	known := g.Servers.Known()
+	servers := make([]server, len(known))
+	g.mu.Lock()
+	for i, s := range known {
+		servers[i] = server{Status: s, Running: g.running[s.ID]}
+	}
+	g.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"servers": servers})
+}
+
+// tried tells the list of servers how a try went, so that a server that
+// keeps failing is set aside (registry.Live.Tried).
+func (g *gateway) tried(server core.ServerID, outcome admission.Outcome) {
+	if g.Servers == nil {
+		return
+	}
+	switch outcome {
+	case admission.ServerFailed:
+		g.Servers.Tried(server, true)
+	case admission.Completed, admission.Rejected:
+		// A server that refuses a request as invalid is working.
+		g.Servers.Tried(server, false)
+	case admission.Canceled:
+		// The client left. That says nothing about the server.
+	}
 }
 
 func (g *gateway) handleChat(w http.ResponseWriter, r *http.Request, src core.Source) {
@@ -169,33 +225,67 @@ func (g *gateway) handleChat(w http.ResponseWriter, r *http.Request, src core.So
 	}
 	areq.Prefixes, areq.Conversation = fingerprint(req)
 	// Each pass of this loop is one try on one model server. A try that
-	// fails before any of the reply has reached the client leaves no trace
-	// the client can see, so the request goes back in line for another
-	// server. Once reply text is out, the failure is the client's to see:
-	// carrying a half-sent reply on to another server is phase 3.
+	// fails is followed by another, on another server when there is one,
+	// and the client is not told. How the next try is asked depends on
+	// what the client already has of the reply (failover.go):
+	//
+	//   nothing         the same request again
+	//   only reasoning  the same request again, so the model thinks again
+	//   reply text      the request with that text attached, and the
+	//                   server is asked to write on from it
+	//
+	// Only when every try has failed, or the reply cannot be carried on,
+	// does the client see a failure.
 	var (
-		res   admission.Result
-		cause string // why the last try failed, if it did
-		sent  bool   // whether any of the reply has been written to the client
+		res     admission.Result
+		cause   string    // why the last try failed, if it did
+		out     delivered // what the client has been sent of the reply
+		tryBody = body    // what the next try sends the model server
 	)
+	asked, limit := areq.PromptTokens, areq.MaxOutputTokens
 	for {
 		lease, err := g.Admitter.Admit(r.Context(), areq)
 		if err != nil {
-			finish(g.refuse(w, r, err))
-			return
-		}
-		if areq.Attempt == 1 {
-			g.Metrics.QueueWait.WithLabelValues(src.Priority.String()).Observe(time.Since(start).Seconds())
+			if out.stage == unsent {
+				finish(g.refuse(w, r, err))
+				return
+			}
+			// Part of the reply is with the client, so this can no
+			// longer be answered with an HTTP error.
+			if r.Context().Err() != nil {
+				res.Outcome, cause = admission.Canceled, ""
+			} else {
+				cause = "no model server could carry the reply on: " + err.Error()
+			}
+			break
 		}
 		server := lease.Server()
-		res, cause, sent = g.attempt(w, r, lease, body, req.Stream, areq, start)
+		if areq.Attempt == 1 {
+			g.Metrics.QueueWait.WithLabelValues(src.Priority.String()).Observe(time.Since(start).Seconds())
+		} else if out.stage != unsent {
+			g.Metrics.Resumes.WithLabelValues(string(src.Name)).Inc()
+			log.Info("carrying the reply on with another try", "server", server.ID, "attempt", areq.Attempt, "tokens_with_the_client", out.tokens)
+		}
+		res, cause = g.attempt(w, r, lease, tryBody, req.Stream, areq, start, &out)
 		if res.Outcome != admission.ServerFailed {
 			break
 		}
 		g.Metrics.ServerFailures.WithLabelValues(string(server.ID)).Inc()
 		log.Warn("model server failed", "server", server.ID, "attempt", areq.Attempt, "cause", cause)
-		if sent || areq.Attempt >= g.MaxAttempts {
+		if out.stage == opaque || areq.Attempt >= g.MaxAttempts {
 			break
+		}
+		if out.stage == writing {
+			if tryBody, err = carryOn(body, &out); err != nil {
+				cause += "; and the reply cannot be carried on: " + err.Error()
+				break
+			}
+			// The next server reads the prompt and the text so far,
+			// and what is left of the client's cap is what it may add.
+			areq.PromptTokens = asked + out.tokens
+			if limit > 0 {
+				areq.MaxOutputTokens = max(1, limit-out.tokens)
+			}
 		}
 		g.backoff(r.Context(), areq.Attempt)
 		areq.Attempt++
@@ -206,9 +296,9 @@ func (g *gateway) handleChat(w http.ResponseWriter, r *http.Request, src core.So
 	g.Metrics.PromptTokens.WithLabelValues(string(src.Name)).Add(float64(res.PromptTokens))
 	g.Metrics.CachedTokens.WithLabelValues(string(src.Name)).Add(float64(res.CachedTokens))
 	g.Metrics.OutputTokens.WithLabelValues(string(src.Name)).Add(float64(res.OutputTokens))
-	if res.Outcome == admission.ServerFailed {
+	if cause != "" {
 		message := "the model server failed: " + cause
-		if sent {
+		if out.stage != unsent {
 			// The client has already been told 200, so the failure
 			// travels as an error event and the stream ends without
 			// its closing [DONE].
@@ -228,7 +318,14 @@ func (g *gateway) handleChat(w http.ResponseWriter, r *http.Request, src core.So
 			log.Error("could not record dead letter", "error", err)
 		}
 	}
-	finish(res.Outcome.String())
+	outcome := res.Outcome
+	if cause != "" {
+		// The client was told the model server failed, whatever the
+		// last try itself is put down as. A server that refuses to
+		// carry a reply on is not counted as failing, for one.
+		outcome = admission.ServerFailed
+	}
+	finish(outcome.String())
 }
 
 // backoff waits before the next try. The wait doubles with each failed
@@ -271,21 +368,27 @@ func (g *gateway) refuse(w http.ResponseWriter, r *http.Request, err error) stri
 var errQuiet = errors.New("the model server went quiet")
 
 // attempt runs the request once on the leased server and gives the slot
-// back before it returns. It reports what happened, why the server failed
-// if it did, and whether any of the reply was written to the client. Until
-// something is written, the client knows nothing of this try.
-func (g *gateway) attempt(w http.ResponseWriter, r *http.Request, lease admission.Lease, body []byte, streamed bool, areq admission.Request, start time.Time) (res admission.Result, cause string, sent bool) {
+// back before it returns. It reports what happened and, if the try failed,
+// why. What it wrote to the client is noted in out. Until out says
+// something was sent, the client knows nothing of this try.
+func (g *gateway) attempt(w http.ResponseWriter, r *http.Request, lease admission.Lease, body []byte, streamed bool, areq admission.Request, start time.Time, out *delivered) (res admission.Result, cause string) {
 	server := lease.Server()
-	inFlight := g.Metrics.InFlight.WithLabelValues(string(server.ID))
-	inFlight.Inc()
+	g.count(server.ID, 1)
 	// The slot goes back however this function ends. If the code below
 	// panics, the result still says ServerFailed because nothing better
 	// is known.
 	res = admission.Result{Outcome: admission.ServerFailed, PromptTokens: areq.PromptTokens}
 	defer func() {
+		// The list of servers hears how the try went before the slot
+		// is free, so that the request which takes the slot next is
+		// not sent to a server that has just been found failing.
+		g.tried(server.ID, res.Outcome)
 		lease.Release(res)
-		inFlight.Dec()
+		g.count(server.ID, -1)
 	}()
+	// later is true for a try that follows one the client has seen part
+	// of. Its reply is joined onto that part.
+	later := out.stage != unsent
 
 	// ctx ends when the client leaves, when the server goes quiet, and
 	// when this try is over. Ending it drops the call to the model server,
@@ -299,12 +402,29 @@ func (g *gateway) attempt(w http.ResponseWriter, r *http.Request, lease admissio
 	// and a client that reads slowly must not be held against the server.
 	// An unstreamed reply is silent until it is complete, so silence says
 	// nothing there and no clock runs.
-	listen, heard := func() {}, func() {}
-	if streamed && g.IdleTimeout > 0 {
-		quiet := time.AfterFunc(g.IdleTimeout, func() { cancel(errQuiet) })
+	//
+	// The limit is long until the reply begins, because a server reads a
+	// long prompt in silence, and short from then on (began).
+	limit := g.IdleTimeout
+	listen, heard, began := func() {}, func() {}, func() {}
+	if streamed {
+		quiet := time.AfterFunc(time.Hour, func() { cancel(errQuiet) })
+		quiet.Stop()
 		defer quiet.Stop()
-		listen = func() { quiet.Reset(g.IdleTimeout) }
+		listen = func() {
+			if limit > 0 {
+				quiet.Reset(limit)
+			}
+		}
 		heard = func() { quiet.Stop() }
+		began = func() {
+			if g.StallTimeout > 0 {
+				limit = g.StallTimeout
+			}
+			if g.Servers != nil {
+				g.Servers.Began(server.ID)
+			}
+		}
 	}
 	// broke names what went wrong when talking to the server failed.
 	broke := func(what string, err error) string {
@@ -313,7 +433,7 @@ func (g *gateway) attempt(w http.ResponseWriter, r *http.Request, lease admissio
 			res.Outcome = admission.Canceled
 			return ""
 		case context.Cause(ctx) == errQuiet:
-			return "it sent nothing for " + g.IdleTimeout.String()
+			return "it sent nothing for " + limit.String()
 		default:
 			return what + err.Error()
 		}
@@ -321,47 +441,55 @@ func (g *gateway) attempt(w http.ResponseWriter, r *http.Request, lease admissio
 
 	up, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/v1/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return res, err.Error(), false
+		return res, err.Error()
 	}
 	up.Header.Set("Content-Type", "application/json")
 	up.Header.Set("X-Request-Id", string(areq.ID))
+	listen()
 	resp, err := g.Upstream.Do(up)
 	heard()
 	if err != nil {
 		// broke may change res, so it is called before res is returned.
 		cause = broke("", err)
-		return res, cause, false
+		return res, cause
 	}
 	defer resp.Body.Close()
 
+	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	switch {
 	case resp.StatusCode >= 500:
-		return res, "it answered " + resp.Status, false
+		return res, "it answered " + resp.Status
+	case resp.StatusCode >= 400 && later:
+		// The client already has part of the reply, so what is refused
+		// here is the gateway's own request to carry it on. Another
+		// server would refuse it too.
+		res.Outcome = admission.Rejected
+		return res, "it would not carry the reply on: it answered " + resp.Status
 	case resp.StatusCode >= 400:
 		// The server says the request itself is wrong. Pass its answer on.
 		res.Outcome = admission.Rejected
 		copyHeader(w, resp, "Content-Type")
 		w.WriteHeader(resp.StatusCode)
 		_, _ = io.Copy(w, resp.Body)
-		return res, "", true
-	}
-
-	if mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); mediaType == "text/event-stream" {
+		return res, ""
+	case mediaType == "text/event-stream":
 		events := openai.NewEventReader(resp.Body)
 		next := func() ([]byte, error) {
 			listen()
 			defer heard()
 			return events.Next()
 		}
-		cause, sent = g.stream(w, next, broke, lease, &res, areq.Source.Name, start)
-		return res, cause, sent
+		cause = g.stream(w, next, broke, began, lease, &res, areq.Source.Name, start, out)
+		return res, cause
+	case later:
+		return res, "it answered a streamed request with an unstreamed reply"
 	}
 
 	// A whole, unstreamed reply.
 	reply, err := io.ReadAll(resp.Body)
 	if err != nil {
 		cause = broke("its reply was cut off: ", err)
-		return res, cause, false
+		return res, cause
 	}
 	var whole openai.Chunk
 	if json.Unmarshal(reply, &whole) == nil {
@@ -371,110 +499,18 @@ func (g *gateway) attempt(w http.ResponseWriter, r *http.Request, lease admissio
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(reply)
 	res.Outcome = admission.Completed
-	return res, "", true
+	return res, ""
 }
 
-// stream copies a streamed reply to the client one event at a time. It
-// writes the outcome to res, and reports why the server failed, if it did,
-// and whether anything was written to the client.
-func (g *gateway) stream(w http.ResponseWriter, next func() ([]byte, error), broke func(string, error) string, lease admission.Lease, res *admission.Result, source core.SourceName, start time.Time) (cause string, sent bool) {
-	flusher := http.NewResponseController(w)
-	// send writes one event to the client. The first call also sends the
-	// headers, and from then on the reply cannot be taken back.
-	send := func(data []byte) error {
-		if !sent {
-			sent = true
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.Header().Set("Cache-Control", "no-cache")
-			w.Header().Set("X-Accel-Buffering", "no")
-			w.WriteHeader(http.StatusOK)
-		}
-		if err := openai.WriteEvent(w, data); err != nil {
-			return err
-		}
-		_ = flusher.Flush()
-		return nil
+// count adds n to the tries running on a server.
+func (g *gateway) count(server core.ServerID, n int) {
+	g.Metrics.InFlight.WithLabelValues(string(server)).Add(float64(n))
+	g.mu.Lock()
+	g.running[server] += n
+	if g.running[server] == 0 {
+		delete(g.running, server)
 	}
-
-	// A reply opens with events that carry nothing yet, such as the one
-	// that only names the role. They are held back until the first event
-	// that carries something. A server that fails before then has shown
-	// the client nothing, so the request can still be retried elsewhere.
-	var held [][]byte
-	sawOutput, refused := false, false
-	for {
-		data, err := next()
-		if err != nil {
-			return broke("its reply was cut off: ", err), sent
-		}
-
-		done := string(data) == openai.Done
-		var event struct {
-			Choices []struct {
-				Delta map[string]json.RawMessage `json:"delta"`
-			} `json:"choices"`
-			Usage *openai.Usage `json:"usage"`
-			Error *openai.Error `json:"error"`
-		}
-		readable := json.Unmarshal(data, &event) == nil
-		if event.Error != nil {
-			// vLLM reports a failure in mid-reply as an error event,
-			// and then still closes the stream with [DONE]. The
-			// event's code is an HTTP status. In the 400s the server
-			// is refusing the request, which is passed on like any
-			// other event. Anything else is the server failing, and
-			// the client must not be handed that [DONE].
-			if code, _ := event.Error.Code.(float64); code < 400 || code >= 500 {
-				return "it reported: " + event.Error.Message, sent
-			}
-			refused = true
-		}
-		// An event has output if its delta holds anything besides the
-		// role and empty values. The gateway does not need to know the
-		// field's name, so a kind of output it has never heard of, such
-		// as a new name for reasoning, is passed on at once like text.
-		hasOutput := false
-		for _, choice := range event.Choices {
-			for field, value := range choice.Delta {
-				if v := string(value); field != "role" && v != `""` && v != "null" {
-					hasOutput = true
-				}
-			}
-		}
-		useServerCount(res, event.Usage)
-
-		if !sent && readable && !hasOutput && event.Error == nil {
-			held = append(held, data)
-			continue
-		}
-		for _, d := range append(held, data) {
-			if send(d) != nil {
-				res.Outcome = admission.Canceled
-				return "", sent
-			}
-		}
-		held = nil
-
-		if done {
-			res.Outcome = admission.Completed
-			if refused {
-				res.Outcome = admission.Rejected
-			}
-			return "", sent
-		}
-		if hasOutput {
-			if event.Usage == nil {
-				// Without the server's own count, one event with output
-				// counts as one token.
-				res.OutputTokens++
-			}
-			if !sawOutput {
-				sawOutput = true
-				g.Metrics.FirstToken.WithLabelValues(string(source)).Observe(time.Since(start).Seconds())
-			}
-			lease.Grow(res.OutputTokens)
-		}
-	}
+	g.mu.Unlock()
 }
 
 // useServerCount replaces the gateway's estimates with the server's counts.
