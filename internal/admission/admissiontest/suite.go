@@ -15,6 +15,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"math/rand/v2"
 	"slices"
 	"sync"
@@ -257,6 +258,167 @@ func Run(t *testing.T, newAdmitter Factory) {
 		want(t, a, 1, usage{"a", 2, 610})
 	})
 
+	// The routing promises: which server a request is put on. Each test
+	// steers its opening requests with Avoid, so that the line's own
+	// tie-break cannot decide the outcome by luck.
+	pair := []core.Server{
+		{ID: "a", URL: "http://a", Slots: 2, CacheTokens: 100_000},
+		{ID: "b", URL: "http://b", Slots: 2, CacheTokens: 100_000},
+	}
+	// read puts r on the named server and lets that server read its prompt.
+	read := func(t *testing.T, a admission.Admitter, r admission.Request, server string) admission.Lease {
+		t.Helper()
+		r.Avoid = []string{map[string]string{"a": "b", "b": "a"}[server]}
+		l := admit(t, a, r)
+		if l.Server().ID != server {
+			t.Fatalf("%s was placed on %q while avoiding the other server, want %q", r.ID, l.Server().ID, server)
+		}
+		l.Grow(1) // the first reply token: the server has read the prompt
+		return l
+	}
+	done := func(l admission.Lease) { l.Release(admission.Result{Outcome: admission.Completed}) }
+	on := func(t *testing.T, l admission.Lease, server, why string) {
+		t.Helper()
+		if l.Server().ID != server {
+			t.Fatalf("placed on %q, want %q: %s", l.Server().ID, server, why)
+		}
+	}
+
+	t.Run("the next turn of a conversation goes to the server that read the earlier ones", func(t *testing.T) {
+		p := policy
+		p.PromptTokensPerSecond = 1000
+		a := build(t, pair, p)
+		for i := range 8 {
+			agent := fmt.Sprintf("agent-%d", i)
+			home := []string{"a", "b"}[i%2]
+			done(read(t, a, turn(agent, 1), home))
+			busy := read(t, a, turn("other-"+agent, 1), home) // the home is now the fuller server
+			next := admit(t, a, turn(agent, 2))
+			on(t, next, home, agent+"'s first turn was read there")
+			done(next)
+			done(busy)
+		}
+	})
+
+	t.Run("agents that share only their instructions are spread over the servers", func(t *testing.T) {
+		p := policy
+		p.PromptTokensPerSecond = 1000
+		a := build(t, pair, p)
+		done(read(t, a, turn("x", 1), "a")) // both servers have read the instructions
+		done(read(t, a, turn("y", 1), "b"))
+		got := map[string]int{}
+		for i := range 16 {
+			l := admit(t, a, turn(fmt.Sprintf("new-%d", i), 1))
+			got[l.Server().ID]++
+			done(l)
+		}
+		if got["a"] == 0 || got["b"] == 0 {
+			t.Fatalf("16 new agents were placed %v, want some on each server", got)
+		}
+	})
+
+	t.Run("a conversation waits for the busy server that holds it rather than move for a small gain, and a new agent does not", func(t *testing.T) {
+		p := policy
+		p.MoveMargin = time.Hour // nothing is a clear enough gain
+		a := build(t, two, p)    // one slot each
+		done(read(t, a, turn("x", 1), "a"))
+		done(read(t, a, turn("y", 1), "b"))
+		busy := read(t, a, turn("z", 1), "a") // a is full, and it has read the shared instructions
+
+		fresh := admit(t, a, turn("new", 1))
+		on(t, fresh, "b", "a new agent has no server of its own to wait for")
+		done(fresh)
+
+		pending := admitAsync(a, turn("x", 2))
+		waitFor(t, a, func(s admission.Snapshot) bool { return s.Waiting == 1 })
+		time.Sleep(300 * time.Millisecond)
+		want(t, a, 1, usage{"b", 0, 0}) // still waiting, with b free
+		done(busy)
+		got := <-pending
+		if got.err != nil {
+			t.Fatalf("x's second turn: %v", got.err)
+		}
+		on(t, got.lease, "a", "x waited for the server that holds it")
+	})
+
+	t.Run("a conversation moves to a free server when its own is busy and nothing is gained by waiting, and then stays", func(t *testing.T) {
+		a := build(t, pair, policy) // reading counts as instant, and no margin
+		for i := range 6 {
+			agent := fmt.Sprintf("agent-%d", i)
+			done(read(t, a, turn(agent, 1), "a"))
+			busy1, busy2 := read(t, a, turn("p-"+agent, 1), "a"), read(t, a, turn("q-"+agent, 1), "a")
+			moved := admit(t, a, turn(agent, 2))
+			on(t, moved, "b", "a was full and b was free")
+			moved.Grow(1)
+			done(moved)
+			done(busy1)
+			done(busy2)
+			// Both have room now. a has read one turn and b two.
+			stays := admit(t, a, turn(agent, 3))
+			on(t, stays, "b", "b has read more of the conversation than a")
+			done(stays)
+		}
+	})
+
+	t.Run("a request that waits for its server lets those behind it go ahead", func(t *testing.T) {
+		p := policy
+		p.PromptTokensPerSecond = 1 // reading a conversation again takes minutes
+		a := build(t, pair, p)
+		done(read(t, a, turn("x", 1), "a"))
+		done(read(t, a, turn("y", 1), "b"))
+		busy, _ := read(t, a, turn("p", 1), "a"), read(t, a, turn("q", 1), "a") // a is full
+
+		pending := admitAsync(a, turn("x", 2))
+		waitFor(t, a, func(s admission.Snapshot) bool { return s.Waiting == 1 })
+		behind := admit(t, a, turn("new", 1))
+		on(t, behind, "b", "it arrived behind x, and b had room")
+		want(t, a, 1) // x is still waiting
+		done(busy)
+		got := <-pending
+		if got.err != nil {
+			t.Fatalf("x's second turn: %v", got.err)
+		}
+		on(t, got.lease, "a", "x waited for the server that holds it")
+	})
+
+	t.Run("a request gives up on a busy server once waiting has cost what moving would", func(t *testing.T) {
+		p := policy
+		p.PromptTokensPerSecond = 200 // x's second turn: 0.5 s to read on a, 1 s on b
+		a := build(t, pair, p)
+		done(read(t, a, turn("x", 1), "a"))
+		done(read(t, a, turn("y", 1), "b"))
+		read(t, a, turn("p", 1), "a")
+		read(t, a, turn("q", 1), "a") // a is full, and stays full
+
+		pending := admitAsync(a, turn("x", 2))
+		waitFor(t, a, func(s admission.Snapshot) bool { return s.Waiting == 1 })
+		got := <-pending
+		if got.err != nil {
+			t.Fatalf("x's second turn never left the line: %v", got.err)
+		}
+		on(t, got.lease, "b", "a never had room")
+	})
+
+	t.Run("a conversation a server no longer has room to hold is not waited for there", func(t *testing.T) {
+		p := policy
+		p.PromptTokensPerSecond = 1
+		small := []core.Server{
+			{ID: "a", URL: "http://a", Slots: 2, CacheTokens: 1000},
+			{ID: "b", URL: "http://b", Slots: 2, CacheTokens: 1000},
+		}
+		a := build(t, small, p)
+		done(read(t, a, turn("x", 2), "a")) // a holds x: 400 of its 1,000 tokens
+		done(read(t, a, turn("y", 1), "b"))
+		for _, other := range []string{"u", "v", "w"} {
+			done(read(t, a, turn(other, 3), "a")) // 300 new tokens each: x is pushed out
+		}
+		read(t, a, turn("p", 1), "a")
+		read(t, a, turn("q", 1), "a") // a is full
+
+		next := admit(t, a, turn("x", 3))
+		on(t, next, "b", "a can no longer be holding x, so there is nothing to wait for")
+	})
+
 	t.Run("random load never overfills a server and ends empty", func(t *testing.T) {
 		servers := []core.Server{
 			{ID: "a", URL: "http://a", Slots: 3, CacheTokens: 2000},
@@ -333,6 +495,25 @@ func req(id string, promptTokens int) admission.Request {
 		PromptTokens: promptTokens,
 		Enqueued:     time.Now(),
 	}
+}
+
+// turn is the request for one turn of an agent's conversation, with the
+// fingerprint a gateway would give it. Every agent's prompt starts with the
+// same instructions, 200 tokens long. After that come the agent's own
+// messages, 100 tokens each, and each turn adds one.
+func turn(agent string, turns int) admission.Request {
+	hash := func(text string) uint64 {
+		h := fnv.New64a()
+		_, _ = h.Write([]byte(text))
+		return h.Sum64()
+	}
+	prefixes := []admission.Prefix{{Hash: hash("instructions"), Tokens: 200}}
+	for i := range turns {
+		prefixes = append(prefixes, admission.Prefix{Hash: hash(fmt.Sprintf("instructions/%s/%d", agent, i)), Tokens: 300 + 100*i})
+	}
+	r := req(fmt.Sprintf("%s turn %d", agent, turns), prefixes[turns].Tokens)
+	r.Prefixes, r.Conversation = prefixes, prefixes[1].Hash
+	return r
 }
 
 // from is a request of promptTokens from the given source.

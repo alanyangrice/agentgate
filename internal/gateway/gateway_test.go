@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -393,8 +394,8 @@ type harness struct {
 
 // start runs a gateway in front of the given model servers, named s1, s2
 // and so on, each with one slot. A nil server is one that is switched off.
-// With every server idle the waiting line picks the lowest name, so a
-// request's first try always goes to s1.
+// A request's first try always goes to s1, and each later try to the next
+// server that has not failed it (see inOrder).
 func start(t *testing.T, k knobs, upstreams ...http.Handler) *harness {
 	t.Helper()
 	h := &harness{dead: &deadLetters{}, asked: make([]int, len(upstreams))}
@@ -433,7 +434,7 @@ func start(t *testing.T, k knobs, upstreams ...http.Handler) *harness {
 	reg := prometheus.NewRegistry()
 	gw := httptest.NewUnstartedServer(gateway.New(gateway.Deps{
 		Keys:         keys,
-		Admitter:     admission.NewMemory(registry.Static(servers), admission.Policy{ReplyReserveTokens: 100, Headroom: 0.1}),
+		Admitter:     inOrder{admission.NewMemory(registry.Static(servers), admission.Policy{ReplyReserveTokens: 100, Headroom: 0.1}), servers},
 		DeadLetters:  h.dead,
 		Estimator:    tokens.Rough{},
 		Metrics:      metrics.New(reg),
@@ -451,6 +452,30 @@ func start(t *testing.T, k knobs, upstreams ...http.Handler) *harness {
 	running = append(running, gw)
 	h.url = gw.URL
 	return h
+}
+
+// inOrder makes the waiting line try the servers in the order they are
+// listed. These tests are about what the gateway does when a server fails,
+// so they need to know which server is tried first, and the routing rule
+// would otherwise choose by a hash of the conversation. It works by telling
+// the line to avoid every server but the first that has not failed the
+// request.
+type inOrder struct {
+	admission.Admitter
+	servers []core.Server
+}
+
+func (a inOrder) Admit(ctx context.Context, req admission.Request) (admission.Lease, error) {
+	next := slices.IndexFunc(a.servers, func(s core.Server) bool { return !slices.Contains(req.Avoid, s.ID) })
+	if next >= 0 {
+		req.Avoid = nil
+		for i, s := range a.servers {
+			if i != next {
+				req.Avoid = append(req.Avoid, s.ID)
+			}
+		}
+	}
+	return a.Admitter.Admit(ctx, req)
 }
 
 // tries is how many requests server i (from 0) has received.

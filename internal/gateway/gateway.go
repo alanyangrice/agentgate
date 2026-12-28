@@ -167,6 +167,7 @@ func (g *gateway) handleChat(w http.ResponseWriter, r *http.Request, src core.So
 		MaxOutputTokens: req.MaxOutputTokens(),
 		Enqueued:        start,
 	}
+	areq.Prefixes, areq.Conversation = fingerprint(req)
 	// Each pass of this loop is one try on one model server. A try that
 	// fails before any of the reply has reached the client leaves no trace
 	// the client can see, so the request goes back in line for another

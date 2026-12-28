@@ -89,6 +89,10 @@ type file struct {
 		SmallPromptTokens     int     `yaml:"small_prompt_tokens"`
 		SmallHeadStartSeconds int     `yaml:"small_head_start_seconds"`
 	} `yaml:"admission"`
+	Routing struct {
+		PromptTokensPerSecond float64       `yaml:"prompt_tokens_per_second"`
+		MoveMargin            time.Duration `yaml:"move_margin"`
+	} `yaml:"routing"`
 	MaxBodyBytes int64    `yaml:"max_body_bytes"`
 	Upstream     Upstream `yaml:"upstream"`
 	Redis        struct {
@@ -131,6 +135,9 @@ func Parse(raw []byte, getenv func(string) string) (Config, error) {
 			PromoteAfter:       time.Duration(f.Admission.PromoteAfterSeconds) * time.Second,
 			SmallTokens:        f.Admission.SmallPromptTokens,
 			SmallHeadStart:     time.Duration(f.Admission.SmallHeadStartSeconds) * time.Second,
+
+			PromptTokensPerSecond: f.Routing.PromptTokensPerSecond,
+			MoveMargin:            f.Routing.MoveMargin,
 		},
 		RedisURL: f.Redis.URL,
 		LeaseTTL: time.Duration(f.Redis.LeaseTTLSeconds) * time.Second,
@@ -161,6 +168,9 @@ func Parse(raw []byte, getenv func(string) string) (Config, error) {
 	}
 	if a := f.Admission; a.InteractiveSlots < 0 || a.PromoteAfterSeconds < 0 || a.SmallPromptTokens < 0 || a.SmallHeadStartSeconds < 0 {
 		return Config{}, errors.New("admission: interactive_slots, promote_after_seconds, small_prompt_tokens and small_head_start_seconds must be 0 or more")
+	}
+	if f.Routing.PromptTokensPerSecond < 0 || f.Routing.MoveMargin < 0 {
+		return Config{}, errors.New("routing: prompt_tokens_per_second and move_margin must be 0 or more")
 	}
 	if cfg.LeaseTTL < 0 {
 		return Config{}, errors.New("redis: lease_ttl_seconds must be 0 or more")

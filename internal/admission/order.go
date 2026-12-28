@@ -7,9 +7,10 @@ import (
 	"github.com/alanyangrice/agentgate/internal/core"
 )
 
-// This file is the whole ordering rule: who is served next, and on which
-// server. It is written once, in Go, and every kind of Line uses it, so the
-// order is the same whether or not Redis can be reached.
+// This file is the whole ordering rule: who is served next. Which server
+// a request is put on is the routing rule, in route.go. Both are written
+// once, in Go, and every kind of Line uses them, so they are the same
+// whether or not Redis can be reached.
 //
 // Alan's decision is a priority line with small requests fast-tracked, in
 // the style of the Slurm job scheduler. The details here are the plan's
@@ -27,49 +28,68 @@ import (
 //
 // The request this picks is the head of the line. If it has no room yet,
 // nobody behind it is served, so a large request cannot be overtaken
-// forever by small ones. There is one exception, for the reason the line
-// has priorities at all: interactive requests go around a background
-// request that is stuck at the head.
+// forever by small ones. There are two exceptions. Interactive requests go
+// around a background request that is stuck at the head, which is the
+// reason the line has priorities at all. And a request that could start
+// now but chooses to wait for the server that holds its conversation lets
+// those behind it go ahead.
 
 // next picks the request to serve now and the server to put it on. It
 // returns nil when nobody can be served. The caller holds m.mu.
+//
+// It walks the line in order and asks the routing rule (route.go) about
+// each request in turn. Most of the time it stops at the head: either the
+// head is placed, or it has no room and everybody waits behind it. It goes
+// further in two cases. A request that could start now and chooses to wait
+// for a busy server is passed over, because nobody is holding it back. And
+// when a background request is stuck at the head, only interactive
+// requests are looked at behind it.
 func (m *Line) next(servers []core.Server, now time.Time) (*waiter, core.Server) {
 	if len(servers) == 0 {
 		return nil, core.Server{}
 	}
-	use := m.usage()
-	head := m.first(now, func(*waiter) bool { return true })
-	if head == nil {
-		return nil, core.Server{}
-	}
-	if s, ok := m.place(servers, use, head); ok {
-		return head, s
-	}
-	if head.req.Source.Priority == core.Interactive {
-		return nil, core.Server{}
-	}
-	// A background request is stuck at the head. A person does not wait
-	// behind it.
-	head = m.first(now, func(w *waiter) bool { return w.req.Source.Priority == core.Interactive })
-	if head == nil {
-		return nil, core.Server{}
-	}
-	if s, ok := m.place(servers, use, head); ok {
-		return head, s
-	}
-	return nil, core.Server{}
-}
-
-// first returns the waiter that goes before all others among those that
-// only accepts, or nil if there is none.
-func (m *Line) first(now time.Time, only func(*waiter) bool) *waiter {
-	var best *waiter
-	for _, w := range m.waiters {
-		if only(w) && (best == nil || m.before(w, best, now)) {
-			best = w
+	// A server that has left the list comes back, if it does, as a fresh
+	// process with an empty cache.
+	for id := range m.caches {
+		if !slices.ContainsFunc(servers, func(s core.Server) bool { return s.ID == id }) {
+			delete(m.caches, id)
 		}
 	}
-	return best
+	use := m.usage()
+	line := slices.Clone(m.waiters)
+	slices.SortFunc(line, func(a, b *waiter) int {
+		switch {
+		case m.before(a, b, now):
+			return -1
+		case m.before(b, a, now):
+			return 1
+		}
+		return 0
+	})
+	queued := make(map[string]int)
+	interactiveOnly := false
+	for _, w := range line {
+		if interactiveOnly && w.req.Source.Priority != core.Interactive {
+			continue
+		}
+		switch s, v := m.place(servers, use, queued, w, now); v {
+		case placed:
+			return w, s
+		case waits:
+			if w.declined.IsZero() {
+				w.declined = now
+			}
+			queued[s.ID]++
+		case stuck:
+			if w.req.Source.Priority == core.Interactive {
+				return nil, core.Server{}
+			}
+			// A background request is stuck at the head. A person
+			// does not wait behind it.
+			interactiveOnly = true
+		}
+	}
+	return nil, core.Server{}
 }
 
 // before reports whether a is served before b. It is the three steps of
@@ -106,45 +126,4 @@ func (m *Line) arrived(w *waiter) time.Time {
 		return w.req.Enqueued.Add(-m.policy.SmallHeadStart)
 	}
 	return w.req.Enqueued
-}
-
-// place picks the server with the most free tokens among those that have a
-// free slot and room for the request. Servers in the request's Avoid list
-// are skipped unless every server is on it.
-//
-// A background request is placed nowhere if that would use one of the
-// slots kept free for interactive sources.
-func (m *Line) place(servers []core.Server, use map[string]Usage, w *waiter) (core.Server, bool) {
-	if w.req.Source.Priority != core.Interactive {
-		total, free := 0, 0
-		for _, s := range servers {
-			total += s.Slots
-			free += max(0, s.Slots-use[s.ID].Slots)
-		}
-		// Never keep back every slot, or background work could not
-		// run at all on a small cluster.
-		if keep := min(m.policy.InteractiveSlots, total-1); free-1 < keep {
-			return core.Server{}, false
-		}
-	}
-
-	avoid := func(s core.Server) bool { return slices.Contains(w.req.Avoid, s.ID) }
-	allAvoided := !slices.ContainsFunc(servers, func(s core.Server) bool { return !avoid(s) })
-
-	var best core.Server
-	bestFree, found := 0, false
-	for _, s := range servers {
-		if avoid(s) && !allAvoided {
-			continue
-		}
-		u := use[s.ID]
-		free := m.budget(s) - u.Tokens
-		if u.Slots >= s.Slots || free < w.need {
-			continue
-		}
-		if !found || free > bestFree || (free == bestFree && s.ID < best.ID) {
-			best, bestFree, found = s, free, true
-		}
-	}
-	return best, found
 }
