@@ -1,0 +1,192 @@
+// Package admission is the contract between the gateway's request handler
+// and the waiting line.
+//
+// The handler asks one question: "may this request run, and on which
+// server?" It calls Admit, which waits in line for as long as it takes, and
+// gets back a Lease on one slot of one server. When the reply is finished,
+// cut off or failed, the handler releases the lease.
+//
+// Everything about the line is hidden behind this interface: the order
+// requests are served in, how a server is chosen, where the bookkeeping is
+// stored and how a crashed gateway's slots free themselves. The handler
+// never learns whether the answer came from Redis or from memory.
+//
+// This package ships one implementation, Memory, which keeps everything in
+// the gateway process. The Redis implementation is built against the same
+// interface and must pass the same tests (package admissiontest).
+package admission
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"time"
+
+	"github.com/alanyangrice/agentgate/internal/core"
+)
+
+// Errors that Admit can return. Any other error means the waiting line
+// itself is broken.
+var (
+	// ErrTooLarge means the request can never fit on any server, however
+	// long it waits.
+	ErrTooLarge = errors.New("admission: request is larger than any server can hold")
+	// ErrNoServers means there is no server that could ever take the
+	// request, for example because the registry is empty.
+	ErrNoServers = errors.New("admission: no model servers available")
+)
+
+// Request is what the waiting line needs to know about one attempt to run
+// a request. It carries no prompt text.
+type Request struct {
+	// ID identifies the client's request. It stays the same when the
+	// gateway retries the request on another server.
+	ID string
+	// Attempt counts tries of this request, starting at 1.
+	Attempt int
+	// Source is who sent the request, taken from the gateway key.
+	Source core.Source
+	// Model is the model name the client asked for.
+	Model string
+	// PromptTokens is the gateway's estimate of the prompt length.
+	PromptTokens int
+	// MaxOutputTokens is the client's own cap on the reply, or 0 if it
+	// set none. The line may use it to bound its guess of the reply
+	// length. It is never changed or sent anywhere by the line.
+	MaxOutputTokens int
+	// Avoid lists server IDs that just failed this request. The line
+	// should place the request elsewhere when it can.
+	Avoid []string
+	// Enqueued is when the request first joined the line. It is kept
+	// across attempts so that waiting time is counted from the start.
+	Enqueued time.Time
+}
+
+// Admitter is the waiting line.
+type Admitter interface {
+	// Admit waits until the request may run and returns a Lease on one
+	// slot of one server.
+	//
+	// It returns when a slot is granted, when ctx ends (the request then
+	// leaves the line and holds nothing), or when the request can never
+	// be served (ErrTooLarge, ErrNoServers).
+	Admit(ctx context.Context, req Request) (Lease, error)
+
+	// Snapshot reports the line's current state, for tests, dashboards
+	// and the debug endpoint. It must be safe to call at any time.
+	Snapshot(ctx context.Context) (Snapshot, error)
+
+	// Close stops background work such as lease renewal. Leases still
+	// held are left to run out by themselves.
+	Close() error
+}
+
+// Lease is the right to run one request on one server. The implementation
+// keeps the lease alive for as long as the gateway process lives. If the
+// gateway crashes, the lease runs out and the slot frees itself.
+type Lease interface {
+	// ID identifies this lease in logs and snapshots.
+	ID() string
+
+	// Server is where the request must be sent.
+	Server() core.Server
+
+	// Grow tells the line how many reply tokens have been produced so
+	// far, so it can raise the reservation when a reply runs longer than
+	// guessed. It is bookkeeping only: it never blocks and never fails a
+	// request. The gateway calls it for every piece of a reply, so it
+	// must be cheap.
+	Grow(outputTokens int)
+
+	// Release gives the slot back. It is safe to call more than once, and
+	// only the first call counts. It takes no context on purpose: a slot
+	// must be freed even when the request's own context is already
+	// canceled.
+	Release(result Result)
+}
+
+// Outcome says how a leased request ended.
+type Outcome int
+
+const (
+	// Completed means the server answered and the whole reply reached the
+	// client.
+	Completed Outcome = iota
+	// Canceled means the client went away or canceled.
+	Canceled
+	// ServerFailed means the model server failed, died or sent a cut-off
+	// reply.
+	ServerFailed
+	// Rejected means the model server refused the request as invalid, so
+	// trying again would not help.
+	Rejected
+)
+
+func (o Outcome) String() string {
+	switch o {
+	case Completed:
+		return "completed"
+	case Canceled:
+		return "canceled"
+	case ServerFailed:
+		return "server_failed"
+	case Rejected:
+		return "rejected"
+	default:
+		return "unknown"
+	}
+}
+
+// Result is what the handler learned by the time it released the lease.
+// The line uses it to improve its guess of reply lengths.
+type Result struct {
+	Outcome Outcome
+	// PromptTokens, CachedTokens and OutputTokens are the server's own
+	// counts when it reported them, and the gateway's estimates otherwise.
+	PromptTokens int
+	CachedTokens int
+	OutputTokens int
+}
+
+// Snapshot is the state of the line at one moment.
+type Snapshot struct {
+	// Waiting is how many requests are in line without a slot.
+	Waiting int `json:"waiting"`
+	// Servers has one entry per known server, sorted by ID.
+	Servers []ServerUsage `json:"servers"`
+}
+
+// ServerUsage is how full one server is.
+type ServerUsage struct {
+	ID             string `json:"id"`
+	Slots          int    `json:"slots"`
+	SlotsInUse     int    `json:"slots_in_use"`
+	CacheTokens    int    `json:"cache_tokens"`
+	TokensReserved int    `json:"tokens_reserved"`
+}
+
+// DeadLetter is a request the gateway gave up on after its last retry.
+type DeadLetter struct {
+	Request  Request
+	Reason   string
+	FailedAt time.Time
+}
+
+// DeadLetters stores requests that failed every retry, so a person can look
+// at them later. Nothing reads them back automatically.
+type DeadLetters interface {
+	Add(ctx context.Context, d DeadLetter) error
+}
+
+// LoggedDeadLetters is a DeadLetters that only writes each one to the log.
+// It stands in until the Redis-backed store exists.
+type LoggedDeadLetters struct {
+	Log *slog.Logger
+}
+
+// Add implements DeadLetters.
+func (d LoggedDeadLetters) Add(_ context.Context, dl DeadLetter) error {
+	d.Log.Warn("dead letter", "request_id", dl.Request.ID, "source", dl.Request.Source.Name,
+		"attempts", dl.Request.Attempt, "reason", dl.Reason)
+	return nil
+}
