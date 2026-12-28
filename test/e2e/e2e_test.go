@@ -333,6 +333,7 @@ type setup struct {
 	behavior fakeserver.Behavior // how they behave
 	policy   admission.Policy    // the waiting line's numbers; the zero value means the usual ones
 	upstream *http.Client        // between the gateway and the model servers; nil means a plain one
+	tries    int                 // tries per request; 0 means one
 	setAside registry.Limits     // when a failing server is set aside; the zero value means never
 }
 
@@ -397,9 +398,12 @@ func startCluster(t *testing.T, s setup) *cluster {
 		Metrics:      metrics.New(reg),
 		Gatherer:     reg,
 		Heartbeats:   live.Handler(serverKey),
+		Servers:      live,
 		Models:       []string{model},
 		MaxBodyBytes: 1 << 20,
 		Upstream:     s.upstream,
+		MaxAttempts:  s.tries,
+		RetryBackoff: 10 * time.Millisecond,
 		Log:          quiet,
 	}))
 	c.gateway.Config.ErrorLog = log.New(io.Discard, "", 0)
