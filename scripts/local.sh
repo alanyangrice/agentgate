@@ -209,6 +209,12 @@ if [ "$mode" = load ]; then
       || fail "the model server on port $port is still working on something: $st"
     grep -q '"waited":0' <<<"$st" && grep -q '"preemptions":0' <<<"$st" \
       || fail "the model server on port $port ran out of memory: requests waited inside it or were preempted, which admission by tokens should prevent: $st"
+    # No client leaves during the load, so the server must never have had
+    # more requests at once than the slots the gateway was told it has.
+    peak="$(grep -o '"peak_in_flight":[0-9]*' <<<"$st" | cut -d: -f2)"
+    [ -n "$peak" ] && [ "$peak" -le "${LOAD_SLOTS:-8}" ] \
+      || fail "the model server on port $port worked on $peak requests at once, more than its ${LOAD_SLOTS:-8} slots: $st"
+    most=$((peak > ${most:-0} ? peak : ${most:-0}))
     started=$((started + $(grep -o '"started":[0-9]*' <<<"$st" | cut -d: -f2)))
     whole=$((whole + $(grep -o '"completed":[0-9]*' <<<"$st" | cut -d: -f2)))
   done
@@ -216,6 +222,7 @@ if [ "$mode" = load ]; then
     || fail "the gateway finished $finished requests, and the model servers started $started and completed $whole"
   pass "the model servers started and completed the same $finished requests, and are idle"
   pass "no model server ran out of memory (no request waited inside one, none preempted)"
+  pass "no model server worked on more requests at once than its ${LOAD_SLOTS:-8} slots (the most was $most)"
 
   # Not checks: the numbers the routing rule is there to move. The share of
   # prompt tokens the model servers already held, and how long the first
