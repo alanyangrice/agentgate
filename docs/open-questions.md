@@ -1,6 +1,6 @@
 # Open design questions
 
-Building and reviewing the skeleton and the pieces after it turned up decisions the plan leaves open. Each one is Alan's to make. The skeleton does something simple for each so that it runs, and that placeholder is named here so it is not mistaken for a decision. The options and trade-offs are listed without a recommendation, as the plan's design loop asks.
+Building and reviewing phase 1 turned up decisions the plan leaves open. Each one is Alan's to make. The code does something simple for each so that it runs, and that placeholder is named here so it is not mistaken for a decision. The options and trade-offs are listed without a recommendation, as the plan's design loop asks.
 
 ## 1. What is the waiting line made of in Redis?
 
@@ -16,7 +16,14 @@ Second, the fairness decision needs the line to be reordered. Interactive reques
 | **B. Sorted set scored by priority, with Lua scripts** | Any order is possible, because each ticket's score can be recomputed. Canceling is one delete. Taking a slot is one atomic script | Leases are built by hand, with expiring keys and renewal. Less famous than Streams, though a sorted set as a priority queue is a classic pattern too |
 | **C. Both**: a sorted set for the line, a Stream for the dead-letter queue and the event log | Each structure does the job it suits. An append-only log is exactly what a dead-letter queue and an event history want | Two structures to learn, test and keep consistent |
 
-**Placeholder in the skeleton.** No Redis. An in-memory line, first come, first served.
+**Placeholder in the code.** None of A, B or C yet, so all three are still open. The line of waiting requests stays in the memory of the gateway that holds the clients' connections, and its order is decided in Go. Redis holds two other things: the slots each gateway has taken (one hash, written by one Lua script, with leases that run out) and the dead letters (a Stream, as in option C).
+
+This was chosen because it is the easiest to change. With one gateway, which is the plan through phase 2, a line in Redis would have nobody else reading it. The choice starts to matter in phase 3, when two gateways need to agree on who is next. What phase 3 would add under each option:
+
+- **A or C with Streams for the line:** each gateway appends its tickets to a stream per level. The ordering rule would have to be rebuilt on top of fixed arrival order.
+- **B or C with a sorted set:** each gateway writes its tickets to a sorted set, and every gateway reads the same set and applies the same Go rule. The Lua script that takes a slot stays as it is.
+
+What two gateways do today, before that decision: each orders its own waiting requests, and neither can overfill a server, because taking a slot is checked in Redis. The order between a request waiting at one gateway and a request waiting at the other is whoever asks Redis first.
 
 ## 2. What happens when a request waits in line longer than the client will wait?
 
@@ -43,7 +50,7 @@ Second, the fairness decision needs the line to be reordered. Interactive reques
 | **C. Run the model's tokenizer inside the gateway** | Exact, no round trip | Needs a Go tokenizer that matches this model exactly. Changing models means changing the gateway |
 | **D. Rough estimate, corrected by what servers report** | Cheap and self-correcting: every reply reports the true prompt length, so the gateway can learn its own error | Never exact for any single request |
 
-**Placeholder in the skeleton.** Option A, behind the `tokens.Estimator` interface.
+**Placeholder in the code.** Option A, behind the `tokens.Estimator` interface. This did not change when the waiting line was built. The line takes the number as given, so any option can replace the estimator without touching the line. Option D would also need the line to learn from the counts a reply reports, which `Release` already hands it and it ignores for now.
 
 ## 4. What does an idempotency key mean for a streamed reply?
 
@@ -75,9 +82,38 @@ A second part of the question: who makes the key? The client, if OpenCode sends 
 
 **Looked at again when streaming was built (28 Dec 2026).** Still option A. It is the only option that edits nothing, so choosing B or C later undoes nothing. Phase 1 runs on fake servers, so no real numbers are being lost yet. This needs an answer before the first request reaches a real GPU in phase 2, because from then on the numbers cannot be recreated. For option B the gateway already reads every event of a streamed reply, so dropping one usage event is a small change in `stream` in `internal/gateway/gateway.go`.
 
-## 8. What must the load test measure to pass, and how fast is "promptly"?
+## 6. What are the details of the order of the line?
 
-Questions 6 and 7 come with the Redis waiting line.
+**Why it comes up.** Alan's decision is a priority line with small requests fast-tracked, in the style of Slurm. The plan then lists proposed details that are "open for Alan to change". The code had to pick a shape and numbers for each one. They are all in `internal/admission/order.go` and in the `admission` block of the config file.
+
+| Detail | Placeholder in the code | Other ways to do it |
+| --- | --- | --- |
+| **Aging**: how waiting raises priority | A step. After `promote_after_seconds` (60) a background request is ordered like an interactive one | A slope, as Slurm does: every second of waiting adds a little priority, and an interactive request starts with a fixed lead. Smoother, but harder to predict by hand |
+| **Turns** between sources | The source that got a slot least recently goes first, whatever its requests cost | Turns weighted by tokens used, so a source of huge requests gets fewer turns. Fairer by GPU time, more state to keep |
+| **Kept-free capacity** for interactive sources | `interactive_slots` (1) counts slots only. A swarm can still fill a server's token budget and make a person wait for tokens | Keep some tokens free as well. One more number to tune |
+| **What "kept free" costs** | A slot must be free at all times. So while a person's request runs in the kept slot, background work may not take the next slot that frees either: one interactive request costs the swarm two slots for as long as it runs | Cap how many slots background sources may hold instead. The swarm then loses one slot, not two, but a second person arriving at the same moment can find nothing free |
+| **Who may use the kept-free slot** | Sources whose key says interactive. A background request that has aged does not get it | Let aged background requests use it too. Nothing then guarantees a free slot for a person |
+| **Small** requests | A prompt of at most `small_prompt_tokens` (2,000) counts as arriving `small_head_start_seconds` (10) earlier, within its own source | A sliding scale by size. Or let small requests jump across sources, which weakens turns |
+| **What "small" measures** | The whole prompt. The plan says the uncached part, but the gateway does not know yet what a server has cached, so almost every OpenCode request, with its long instructions, counts as large for now | Becomes possible with phase 3 routing, which tracks what is cached where |
+| **A head of the line that does not fit** | Nobody behind it is served, except that interactive requests go around a stuck background request | Slurm's "backfill": let a later request run if it fits and would not delay the head. Uses idle capacity, needs an estimate of when the head could start |
+
+A second part of the question: the reply-length guess. The plan says it "starts as a fixed number and later uses about the 90th percentile of recent replies". Only the fixed number is built.
+
+## 7. How long does a crashed gateway keep its slots?
+
+**Why it comes up.** A gateway that crashes cannot give its slots back, so each gateway's claim on its slots is a lease that runs out unless renewed. The plan asks for this and leaves the length open. The same number decides two opposite things.
+
+| Lease length | Good | Costs |
+| --- | --- | --- |
+| **Short**, a few seconds | A crashed gateway's slots are free again almost at once | A gateway that is only paused for a moment, by a slow disk or a laptop lid, loses its claim while its requests are still running on the GPU. A second gateway could then overfill that server |
+| **Long**, a minute or more | A hiccup never loses a claim | After a crash, the slots sit unused for that long |
+| **Tie the claim to the request**, not to a clock: the model server reports what it is really running | No guessing | Needs the server registry and heartbeats of phase 3 |
+
+Two smaller choices sit inside this one. A gateway renews all of its slots with one call, not slot by slot: less traffic, but one missed renewal affects them all. And with one gateway there is nobody to take the slots early, so until phase 3 the lease length only sets how long a restarted gateway waits to reuse them.
+
+**Placeholder in the code.** `redis.lease_ttl_seconds`, 15 seconds by default, renewed five times per lease.
+
+## 8. What must the load test measure to pass, and how fast is "promptly"?
 
 **Why it comes up.** The phase 1 exit test says "a k6 load test passes" and "a quick interactive request starts promptly" while a 20-agent swarm fills the servers. Neither says what number makes the test pass or fail. A load test with no limit on waiting passes even when a person's question sits behind the whole swarm, and a limit picked by whoever writes the test is a design decision made by accident.
 

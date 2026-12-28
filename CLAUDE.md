@@ -11,6 +11,7 @@ AgentGate is a Go gateway in front of GPU model servers. Read `README.md` for wh
 - `make lint`: gofmt, `go vet`, golangci-lint.
 - `make check`: all of the above. Run it before opening a pull request.
 - `make redis`, then `make test-redis`: also run the tests that need Redis.
+- `make redis`, then `make verify-redis`: `make verify` through the Redis-backed waiting line.
 
 ## Rules
 

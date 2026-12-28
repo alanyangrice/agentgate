@@ -11,9 +11,11 @@
 // stored and how a crashed gateway's slots free themselves. The handler
 // never learns whether the answer came from Redis or from memory.
 //
-// This package ships one implementation, Memory, which keeps everything in
-// the gateway process. The Redis implementation is built against the same
-// interface and must pass the same tests (package admissiontest).
+// This package ships one implementation, Line. It keeps the line of waiting
+// requests in the gateway process and decides their order (order.go). It
+// can also record the slots it holds in a Ledger that other gateways share;
+// the Redis one is in package redisstore. With or without a ledger, a line
+// must pass the same tests (package admissiontest).
 package admission
 
 import (

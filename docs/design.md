@@ -49,15 +49,48 @@ A server can fail mid-reply in three ways, and the client sees the same thing fo
 
 Not yet checked: that OpenCode retries by itself when it sees the gateway's error event (`type: upstream_error`, `code: 502`). The plan relies on that, and it needs a test against real OpenCode in phase 2.
 
-**8. Every waiting line must pass the same tests.** `internal/admission/admissiontest` is a test suite written against the interface only. The in-memory line passes it today. The Redis line has to pass it too, so "works like the in-memory one" is checked by a machine and not by reading code. It includes a random-load test that hammers the line from 16 goroutines and checks that no server is ever over its limits.
+**8. Every waiting line must pass the same tests.** `internal/admission/admissiontest` is a test suite written against the interface only. It is run three times: on the line with no ledger, on the line with Redis, and on a line whose ledger can never be reached. So "works the same with Redis, without it, and while it is down" is checked by a machine and not by reading code. The suite includes the order of the line, and a random-load test that hammers the line from 16 goroutines and checks that no server is ever over its limits.
 
-**9. The in-memory line is a real line, not a mock.** It is correct for one gateway. The plan's decision for a Redis outage is that a single gateway keeps serving from its own slot counts, and this is that bookkeeping. Whether the Redis line falls back to it is for the piece that builds the Redis line. One thing to watch: if the ordering rule (priorities, turns, aging) is written only as Redis scripts, a Redis outage quietly falls back to first come, first served. Writing the ordering once in Go, for both lines to use, avoids that.
+**9. There is one waiting line, and Redis is a shared ledger beside it.** A waiting request is an open connection to one gateway. It cannot be handed to another gateway, so the line of waiting requests stays in that gateway's memory (`admission.Line`). What can be shared is the count of slots in use. Each gateway is the authority on the slots it holds itself, and it publishes that list to Redis. It is like cashiers who each keep their own till and also write their total on one shared whiteboard. `NewMemory` is the line with no whiteboard, which is correct for a single gateway. `NewShared` adds one: the `admission.Ledger` interface, kept in Redis by `internal/admission/redisstore`.
+
+Three things follow from that split.
+
+- *Taking a slot is one step.* It is a Lua script in Redis: add up what every gateway holds on that server, and add the new slot only if there is still room. Redis runs a script from start to end with nothing in between, so two gateways can never both take the last slot.
+- *A gateway's list is a lease.* The list counts only until a use-by time, and every call the gateway makes pushes that time forward. A gateway that crashes stops calling, its list goes out of date, and the others ignore it. Nobody has to notice the crash or clean up after it. The use-by time is read from Redis's own clock, so gateways whose clocks disagree still agree on it.
+- *A Redis outage changes nothing a client can see.* When Redis cannot be reached, the line carries on from its own list, which is the plan's decision for an outage. It is the same code as the line with no ledger, so the order of the line stays the same. When Redis is back, even empty after a restart, the gateway's next call publishes its whole list again. There is no repair step, because Redis only ever held a copy. A Redis that hangs, accepting calls and never answering, costs the one request that finds out a wait of one second, the time limit on a call. After that the line asks Redis again only in the background, away from the code that grants slots.
+
+```mermaid
+sequenceDiagram
+    participant A as Gateway A
+    participant R as Redis hash gateway:slots
+    participant B as Gateway B
+    A->>R: here is my list, and I want one more slot on fake-1
+    R-->>A: granted. Others hold nothing
+    B->>R: here is my list, and I want one more slot on fake-1
+    R-->>B: refused, fake-1 is full. A holds 1 slot there
+    Note over A: A crashes and stops renewing
+    Note over R: A's list passes its use-by time
+    B->>R: here is my list, and I want one more slot on fake-1
+    R-->>B: granted. A's list is out of date and is deleted
+```
+
+To look at the ledger: `redis-cli HGETALL gateway:slots`. Dead letters are a Redis Stream, an append-only log: `redis-cli XRANGE gateway:dead_letters - +`.
 
 **10. The fake model server can be changed while it runs.** Speed, reply length, failing with an error, dying after N tokens, failing the way vLLM does and going silent can be set from Go or over HTTP. Tests do not need a special build of the server to break it at a chosen moment, and neither do load tests.
 
 The fake also models a GPU's memory, because admission by tokens cannot be tested against a server that never runs out. A request starts only when its prompt fits, in order of arrival, and when running replies outgrow the limit the newest one is preempted and computed again later. Those are the rules of vLLM's scheduler, and the fake counts both. It reports the repeated start of a prompt as cached and reads it in no time. `internal/fakeserver/memory.go` says what is modelled and why. None of it has been checked against a real GPU yet. That is for phase 2.
 
 **11. Metric names are fixed now.** The plan says the "before" numbers cannot be recreated later, so queue wait, time to first token, tokens and outcomes are recorded from the first request, under names that should not change.
+
+**12. The order of the line is written once, in Go.** It is in `internal/admission/order.go`, about a hundred lines, and both kinds of line use it. If it lived in Redis scripts, a Redis outage would quietly fall back to first come, first served. Alan's decision is a priority line with small requests fast-tracked, in the style of the Slurm job scheduler. The details are the plan's proposed defaults and are placeholders (open question 6):
+
+1. *Level.* Requests from interactive sources go before background ones. A background request that has waited long enough (`promote_after_seconds`) is ordered like an interactive one from then on, so background work is never starved.
+2. *Turns.* Among sources at the same level, the one that got a slot least recently goes first. A swarm of 20 agents is one source, so it gets one turn and not 20. It is the difference between a queue of people and a queue of households.
+3. *Arrival.* Within a source, oldest first, and a small request counts as having arrived a little earlier than it did (`small_head_start_seconds`).
+
+The request this picks is the head of the line. If it has no room yet, nobody behind it is served, so a large request cannot be overtaken forever by small ones. Two things protect a person's quick question from a swarm. Some slots (`interactive_slots`) are never given to background sources. And an interactive request goes around a background request that is stuck at the head.
+
+The split with Redis is: Redis guards the hard limit, that no server is overfilled, and Go decides the order. A gateway picks who is next and where, then asks Redis for exactly that slot.
 
 **13. A try leaves no trace until its first reply text.** A reply opens with an event that names the role and carries no text. The gateway holds such events back, and sends the client nothing, not even the `200`, until the first event with text arrives. Until then the client cannot tell which server is answering, so a server that fails can be swapped for another without the client noticing. It is like a waiter who finds the kitchen has dropped your plate before it left the kitchen: you get a fresh plate a little later and never hear about it. Once part of the plate is on the table, that stops being possible, and carrying a half-sent reply on to another server is phase 3.
 
@@ -73,13 +106,14 @@ These are deliberate gaps, each owned by one of the next pieces.
 
 | Gap | Today | Owner |
 | --- | --- | --- |
-| Priorities, fair turns, aging, small-first | First come, first served | Redis waiting line |
-| Shared state, leases that expire when a gateway crashes | Kept in the gateway's memory | Redis waiting line |
-| Dead-letter store | Written to the log | Redis waiting line |
+| One fair line across two gateways | Each gateway orders its own waiting requests. It learns that another gateway freed a slot at its next renewal, up to a fifth of the lease later | Phase 3, with the second gateway (open question 1) |
+| Two gateways while Redis is down | Each serves from its own counts, so together they can overfill a server | Phase 3 (an open question in the plan) |
+| The reply-length guess learns from recent replies | A fixed number from the config. The plan's "about the 90th percentile of recent replies" is not built | Not assigned yet |
+| Reading dead letters without `redis-cli` | A Redis Stream and the log | Not assigned yet |
 | A limit on an unstreamed reply, and on connecting to a server | No limit on an unstreamed reply. Connecting uses Go's default of 30 seconds | Open question 9 |
 | Carrying a half-sent reply on to another server | The stream ends with an error event | Phase 3 failover |
 | Exact token counts when the client does not ask for usage | Estimates: bytes divided by 4 for the prompt, one per event for the reply, no cache count | Open question 5 |
-| A request's conversation, and how much of its prompt is probably cached | Not on `admission.Request` | Redis waiting line, as a contract change ("small" is judged by the uncached part) |
+| A request's conversation, and how much of its prompt is probably cached | Not on `admission.Request`, because nothing in the gateway knows it yet. Until then "small" is judged by the whole prompt | Phase 3 routing, as a contract change |
 | Idempotency keys | No key is read. The gateway's own retries never run twice (note 13) | Open question 4 |
 | A server that just failed is avoided by other requests | Only the request it failed avoids it. Every other request still tries it first and pays one failed try | Phase 3 health checks and circuit breakers |
 | Failure tests that need retries, timeouts, priorities or Redis | Written as scenarios 6 to 12 in `docs/failures/predictions.md`, not yet as tests | Fake servers and failure tests, as each piece is merged |
@@ -92,7 +126,7 @@ Three pieces are built next, in parallel. Each has its own folders, so they shou
 
 | Piece | Owns | Plugs in at |
 | --- | --- | --- |
-| Redis waiting line and slots | A new package under `internal/admission/` | Implements `admission.Admitter` and `admission.DeadLetters`, passes `admissiontest`, and is chosen in `cmd/gateway/main.go` |
+| Redis waiting line and slots | `internal/admission/line.go` and `order.go`, and `internal/admission/redisstore` | Implements `admission.Admitter`, `admission.Ledger` and `admission.DeadLetters`, passes `admissiontest`, and is chosen in `cmd/gateway/main.go` when the config has a Redis address |
 | Gateway streaming, cancels and retries | `internal/gateway` | The marked retry point in `handleChat`, using `Request.Attempt` and `Request.Avoid` |
 | Fake servers and failure tests | `internal/fakeserver`, `test/`, `scripts/` | `fakeserver.Behavior` and the `/fake/` endpoints |
 

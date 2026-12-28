@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alanyangrice/agentgate/internal/admission"
 	"github.com/alanyangrice/agentgate/internal/core"
 )
 
@@ -20,6 +21,36 @@ models: [m]
 admission: {reply_reserve_tokens: 1024, headroom: 0.1}
 upstream: {max_attempts: 5, idle_timeout: 90s}
 `
+
+func TestParseOrderingAndRedisSettings(t *testing.T) {
+	text := strings.Replace(valid, "headroom: 0.1}", `headroom: 0.1, interactive_slots: 1,
+  promote_after_seconds: 60, small_prompt_tokens: 2000, small_head_start_seconds: 10}
+redis: {url: "redis://localhost:6379/0", lease_ttl_seconds: 5}`, 1)
+	cfg, err := Parse([]byte(text), env(map[string]string{"SWARM_KEY": "k-swarm"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := admission.Policy{
+		ReplyReserveTokens: 1024, Headroom: 0.1, InteractiveSlots: 1,
+		PromoteAfter: time.Minute, SmallTokens: 2000, SmallHeadStart: 10 * time.Second,
+	}
+	if cfg.Admission != want {
+		t.Errorf("admission: %+v, want %+v", cfg.Admission, want)
+	}
+	if cfg.RedisURL != "redis://localhost:6379/0" || cfg.LeaseTTL != 5*time.Second {
+		t.Errorf("redis: url %q, lease %v", cfg.RedisURL, cfg.LeaseTTL)
+	}
+}
+
+func TestParseWithoutRedis(t *testing.T) {
+	cfg, err := Parse([]byte(valid), env(map[string]string{"SWARM_KEY": "k-swarm"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.RedisURL != "" || cfg.LeaseTTL != 15*time.Second {
+		t.Errorf("redis: url %q, lease %v, want no url and the 15 s default", cfg.RedisURL, cfg.LeaseTTL)
+	}
+}
 
 func env(vars map[string]string) func(string) string {
 	return func(k string) string { return vars[k] }
@@ -65,6 +96,7 @@ func TestParseRejects(t *testing.T) {
 		{"a misspelled setting", "listen:", "lisen:", swarmKey, "lisen"},
 		{"more tries than makes sense", "max_attempts: 5", "max_attempts: 50", swarmKey, "max_attempts"},
 		{"a time without a unit", "idle_timeout: 90s", "idle_timeout: 90", swarmKey, "time.Duration"},
+		{"a negative number of kept slots", "headroom: 0.1", "headroom: 0.1, interactive_slots: -1", swarmKey, "interactive_slots"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
