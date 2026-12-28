@@ -256,6 +256,44 @@ func TestReplyThatBeganBeforeTheServerWasSetAsideDoesNotPutItBack(t *testing.T) 
 	}
 }
 
+// "Before the server was set aside" means before the last time it was. A
+// server on probation has all its slots, so several replies begin there.
+// When one of them fails, the server is set aside again, and the others
+// that began on probation are now old evidence too.
+func TestReplyThatBeganBeforeTheSecondTimeAsideDoesNotPutTheServerBack(t *testing.T) {
+	live := list(t, limits, 2)
+	fail(live, "s1", 3)
+	time.Sleep(rest + rest/4)
+	onProbation := time.Now()
+	live.Began("s1", onProbation) // the request that tries it begins a reply
+	if got := offered(t, live); got != "s1:4 s2:4" {
+		t.Fatalf("on probation: offered %q, want s1 with all its slots", got)
+	}
+	time.Sleep(time.Millisecond)
+	fail(live, "s1", 1) // another reply fails: set aside for the second time
+
+	live.Tried("s1", onProbation, false) // a reply that began on probation ends well
+	if got, all := offered(t, live), known(live); got != "s2:4" || all != "s1:set_aside s2:serving" {
+		t.Errorf("after a reply from before the second time aside ended well: offered %q, known %q; want s1 still set aside", got, all)
+	}
+}
+
+// When every server is set aside, all are offered. A try that begins on a
+// server during its time aside is new evidence: if it ends well, the server
+// is back.
+func TestReplyThatBeginsDuringTheTimeAsideAndEndsWellPutsTheServerBack(t *testing.T) {
+	live := list(t, limits, 1)
+	fail(live, "s1", 3)
+	if all := known(live); all != "s1:set_aside" {
+		t.Fatalf("known %q, want s1 set aside", all)
+	}
+	time.Sleep(time.Millisecond)
+	works(live, "s1")
+	if got, all := offered(t, live), known(live); got != "s1:4" || all != "s1:serving" {
+		t.Errorf("after a reply that began during the time aside ended well: offered %q, known %q; want s1 serving", got, all)
+	}
+}
+
 // When every server is set aside, all are offered, so new tries begin on a
 // server during its time aside. If they fail, the time does not grow.
 func TestFailuresDuringTheTimeAsideDoNotLengthenIt(t *testing.T) {
