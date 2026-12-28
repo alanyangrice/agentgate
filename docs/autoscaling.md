@@ -104,7 +104,7 @@ To repeat any of it: `go run ./cmd/scalesim -setting fastest`, `-quiet 10m`, `-a
 
 `cmd/autoscaler` looks once every interval (`internal/autoscale/control`). One look is:
 
-1. **Who exists.** The pool (`internal/autoscale/pool`) says which servers have a process. It keeps one small file per server it started, so an autoscaler that is restarted finds its servers again. Here a server is a fake model server process. On AWS it would be a stopped instance.
+1. **Who exists.** The pool (`internal/autoscale/pool`) says which servers have a process. It keeps one small file per server it started, so an autoscaler that is restarted finds its servers again. A file is believed only if the process it names was started with that server's command line, because the system hands an ended process's number to the next program that starts. Here a server is a fake model server process. On AWS it would be a stopped instance.
 2. **What they are doing.** Each gateway is asked for `/debug/admission` (who waits, how long, which conversations it has seen and their sizes) and `/debug/servers` (each server's state and how many requests run on it). The answers are added up, never compared, because with two gateways one takes the requests and the other has nothing to count. A process no gateway lists yet is still starting.
 3. **Decide and act.** `Decide` and `Reconcile` are the same functions the simulator ran. A start or a stop goes to the pool. A drain or a resume is `PUT /fake/drain` on the server itself, at the address it gave the gateway, and the gateway learns of it from the server's next heartbeat.
 
@@ -179,7 +179,7 @@ The program is tested against a real gateway and real fake-server processes (`in
 | Two autoscalers | The first gives the claim up, and later gets it back | The second takes over at its next look and leaves the server on. The first, back in charge, removes nothing until it has watched a whole quiet period again |
 | Two gateways | One gateway says the server is draining with one request, the other says serving with two; each has its own waiting requests and agents | Three running, three waiting, two agents, and the server counts as draining. It is resumed by a call to the server's own address |
 | The claim | Eight cases in `internal/autoscale/leader` | One holder at a time, renewed only by its holder, taken over when it runs out or is given up, and nobody holds it while Redis is down |
-| The pool | Cases in `internal/autoscale/pool` | A server is started once, found again by a new pool, stopped politely and then by force, and a dead process is not counted as running |
+| The pool | Ten cases in `internal/autoscale/pool` | A server is started once, found again by a new pool, stopped politely and then by force, and a dead process is not counted as running. A record whose process number now belongs to another program is not taken for the server, and that program is not stopped |
 
 `make verify` runs the real `autoscaler` program: with no server on, a request starts one server and is answered whole, and once the agent has gone quiet the server is drained, stopped, and no server process is left.
 
