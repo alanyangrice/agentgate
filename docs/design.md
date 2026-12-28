@@ -238,6 +238,8 @@ One thing was changed for those moments. A gateway with a request waiting for a 
 
 When Redis returns, each gateway's next call publishes its whole list, and the counts are in step again within one renewal.
 
+*One lost answer is not an outage.* A single call to Redis that fails puts a gateway on its own count, the same as an outage does. It used to stay there until its next renewal, up to 3 seconds of not seeing the other gateway's slots, though Redis was fine. Now it asks again within 100 ms, once. If that fails too it is an outage, and the gateway asks at each renewal as before, so a real outage does not turn into ten failed calls a second. Found by the audit of the locks in this piece.
+
 **25. The rules for sharing slots are checked by a model, in every order of events.** A test tries the orders that happen to occur on the day. Two gateways, Redis and a lease that runs out make more orders than tests can reach, and the bug in such a design is usually one particular order. `formal/Slots.tla` is the same rules written in about 300 lines of TLA+, a language for describing a system as a set of small steps, and TLC, its checker, tries every order those steps can happen in. `make model` runs it in about half a minute. Each step in the model names the function it stands for (`Line.dispatch`, the Lua script, `lease.Release`, `Line.probe`).
 
 What is promised, and held in every order TLC found:

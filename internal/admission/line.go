@@ -159,6 +159,10 @@ type Line struct {
 	// alone is true while the ledger cannot be reached. The line then
 	// serves from its own counts and ignores other gateways.
 	alone bool
+	// lostTouch is set when the ledger has just failed a call. One lost
+	// answer looks the same as the start of an outage, so the line asks
+	// again straight away, once, and after that only at each renewal.
+	lostTouch bool
 	// probing is true while a probe is asking whether the ledger is back.
 	probing bool
 	probes  sync.WaitGroup
@@ -355,11 +359,16 @@ func (m *Line) run() {
 			// the ledger. A request held up by such a slot should not
 			// wait for the next renewal to hear of it.
 			renew = m.heldUpByOthers()
+			// A gateway that serves from its own count does not see
+			// the others' slots, and one lost answer from the ledger
+			// is enough to put it there. It should not stay there
+			// until the next renewal when the ledger is in fact fine.
+			m.probe(true)
 		case <-tick:
 			// Time to renew this gateway's claim on its slots, and to
 			// look at what the other gateways hold now.
 			renew = true
-			m.probe()
+			m.probe(false)
 		}
 		m.dispatch(renew)
 	}
@@ -377,13 +386,17 @@ func (m *Line) heldUpByOthers() bool {
 // does so on a goroutine of its own, because a ledger that hangs takes the
 // whole ledgerTimeout to say nothing, and requests must not wait for that:
 // while the line is alone, run grants slots without asking anybody.
-func (m *Line) probe() {
+//
+// With justLost it asks only if the ledger has failed since the last
+// probe. During a real outage that keeps the asking to once a renewal, and
+// not ten times a second.
+func (m *Line) probe(justLost bool) {
 	m.mu.Lock()
-	if !m.alone || m.probing {
+	if !m.alone || m.probing || (justLost && !m.lostTouch) {
 		m.mu.Unlock()
 		return
 	}
-	m.probing = true
+	m.probing, m.lostTouch = true, false
 	held := m.heldList()
 	m.mu.Unlock()
 
@@ -499,6 +512,7 @@ func (m *Line) dispatch(renew bool) {
 			// this gateway's own slot counts.
 			if !m.alone {
 				m.log.Warn("cannot reach the shared slot ledger; serving from this gateway's own slot counts", "error", err)
+				m.lostTouch = true
 			}
 			m.alone, m.others, granted = true, nil, true
 		default:

@@ -333,6 +333,8 @@ Measured with `make load` against an address where no Redis answers (`REDIS_URL=
 
 A is taken because the front door already keeps one gateway in use, and for that case A is the only option with no cost at all. B pays a heavy and certain price to avoid a mild and rare one. An overfilled server is slow, and no reply is lost or wrong.
 
+**One lost answer from Redis** used to count as an outage until the next renewal, 3 seconds. A gateway now asks again within 100 ms after a failed call, once, and only then treats it as an outage (`TestOneLostAnswerFromRedisDoesNotLeaveAGatewayOnItsOwnCountUntilItsNextRenewal`). The request whose call failed is still served from the gateway's own count. That one slot can be one too many.
+
 **Redis coming back empty** is a different case, found by the model (design note 25). A Redis that restarts without its data answers again and knows nothing. For up to one renewal, 3 seconds, a gateway can be granted a slot that the other is using. Then the other's next call publishes its list again, and a test holds it to that (`TestSlotsAreBackInRedisWithinOneRenewalAfterRedisLosesItsMemory`). It needs both gateways to hold slots at that moment, so it is rare with one in use.
 
 | Option | Good | Costs |

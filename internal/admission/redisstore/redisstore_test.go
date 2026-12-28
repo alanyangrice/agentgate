@@ -2,12 +2,14 @@ package redisstore_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"math/rand/v2"
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -157,6 +159,57 @@ func TestARequestWaitingAtOneGatewayGetsASlotTheOtherGivesBackWithoutWaitingForA
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("two seconds after the first gateway gave its slot back, the request at the second one is still waiting")
+	}
+}
+
+// lossy is a ledger that loses the answer to one call when told to. That
+// is not an outage: Redis is there, and the next call would get through.
+type lossy struct {
+	admission.Ledger
+	loseNext atomic.Bool
+}
+
+func (l *lossy) Sync(ctx context.Context, g admission.GatewayID, held []admission.Held, take *admission.Take) (map[core.ServerID]admission.Usage, bool, error) {
+	if l.loseNext.CompareAndSwap(true, false) {
+		return nil, false, errors.New("the answer was lost")
+	}
+	return l.Ledger.Sync(ctx, g, held, take)
+}
+
+func TestOneLostAnswerFromRedisDoesNotLeaveAGatewayOnItsOwnCountUntilItsNextRenewal(t *testing.T) {
+	rdb := redistest.ClientDB(t, 2)
+	servers := []core.Server{{ID: "a", URL: "http://a", Slots: 2, CacheTokens: 1000}}
+	// Neither gateway renews during the test. So a gateway that has
+	// lost touch with Redis gets back in step only by asking again of
+	// its own accord.
+	first := gatewayRenewing(t, rdb, servers, time.Hour, time.Hour)
+	ledger := &lossy{Ledger: redisstore.NewSlots(rdb, time.Hour)}
+	second := admission.NewShared(registry.Static(servers), policy, ledger, time.Hour, quiet)
+	t.Cleanup(func() { _ = second.Close() })
+	inRedis := func() int {
+		others, _, err := redisstore.NewSlots(rdb, time.Hour).Sync(context.Background(), "watcher", nil, nil)
+		if err != nil {
+			t.Fatalf("watcher: %v", err)
+		}
+		return others["a"].Slots
+	}
+
+	admit(t, first, "r1")
+	// The second gateway loses one answer, and so takes the server's
+	// other slot on its own count, as it would in an outage.
+	ledger.loseNext.Store(true)
+	admit(t, second, "r2")
+	eventually(t, "Redis shows both slots, the second gateway's too", func() bool { return inRedis() == 2 })
+
+	pending := admitAsync(first, "r3")
+	eventually(t, "a third request waits at the first gateway, which counts both slots as taken", func() bool {
+		s := snapshot(t, first)
+		return s.Waiting == 1 && s.Servers[0].SlotsInUse == 2
+	})
+	select {
+	case got := <-pending:
+		t.Fatalf("a third request was let onto a server with 2 slots, both in use (err: %v)", got.err)
+	default:
 	}
 }
 
