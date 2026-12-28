@@ -125,6 +125,33 @@ func TestRequestToWriteOnIsRefusedWhereVLLMRefusesIt(t *testing.T) {
 	}
 }
 
+// A real model writes on from whatever text it is handed. The fake's reply
+// is fixed, so it refuses text that is not an exact start of it. That makes
+// every test that carries a reply on a check of the text handed over: a
+// gateway that drops the last space, or hands over something the client
+// does not hold, gets a refusal and not a reply that happens to look right.
+func TestServerRefusesToWriteOnFromTextThatIsNotAStartOfItsReply(t *testing.T) {
+	fake := New(Config{Behavior: Behavior{ReplyTokens: 5}})
+	ts := httptest.NewServer(fake.Handler())
+	defer ts.Close()
+
+	for why, text := range map[string]string{
+		"the last space is missing": "tok0 tok1",
+		"a word is different":       "tok0 tik1 ",
+		"a space too many":          "tok0  tok1 ",
+	} {
+		t.Run(why, func(t *testing.T) {
+			resp := post(t, ts.URL+"/v1/chat/completions", strings.Replace(writeOn, `"content":"tok0 tok1 "`, `"content":"`+text+`"`, 1))
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Errorf("handed %q the server answered %s, want 400", text, resp.Status)
+			}
+		})
+	}
+	if s := fake.Stats(); s.Started != 0 {
+		t.Errorf("the refused requests were started %d times, want 0", s.Started)
+	}
+}
+
 // A thinking model's thoughts arrive before its answer, in their own field.
 // A server asked to write on from the answer does not think again.
 func TestReasoningComesBeforeTheTextAndNotAgainWhenWritingOn(t *testing.T) {
