@@ -96,6 +96,10 @@ type Lease interface {
 	// guessed. It is bookkeeping only: it never blocks and never fails a
 	// request. The gateway calls it for every piece of a reply, so it
 	// must be cheap.
+	//
+	// The tokens already exist on the server, so the line records them
+	// even when that takes the server past what may be reserved. New
+	// requests then wait until the server is back under its limit.
 	Grow(outputTokens int)
 
 	// Release gives the slot back. It is safe to call more than once, and
