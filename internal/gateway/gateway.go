@@ -28,6 +28,7 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -160,13 +161,22 @@ func (g *gateway) handleChat(w http.ResponseWriter, r *http.Request, src core.So
 	inFlight := g.Metrics.InFlight.WithLabelValues(server.ID)
 	inFlight.Inc()
 
+	// The slot goes back however this function ends. If the code below
+	// panics, the deferred call frees it, and the result still says
+	// ServerFailed because nothing better is known.
+	res := admission.Result{Outcome: admission.ServerFailed, PromptTokens: areq.PromptTokens}
+	release := sync.OnceFunc(func() {
+		lease.Release(res)
+		inFlight.Dec()
+	})
+	defer release()
+
 	// Retries with backoff go here: on ServerFailed before any reply
 	// text has reached the client, release, add the server to
 	// areq.Avoid, raise areq.Attempt and admit again.
 	res, cause := g.forward(w, r, server, body, areq, lease, start)
 
-	lease.Release(res)
-	inFlight.Dec()
+	release() // now, not at return: recording the outcome must not hold the slot
 	g.Metrics.PromptTokens.WithLabelValues(src.Name).Add(float64(res.PromptTokens))
 	g.Metrics.CachedTokens.WithLabelValues(src.Name).Add(float64(res.CachedTokens))
 	g.Metrics.OutputTokens.WithLabelValues(src.Name).Add(float64(res.OutputTokens))
