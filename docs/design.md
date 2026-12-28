@@ -186,12 +186,6 @@ The same limit holds for a request that was already in line when the last server
 
 What is not changed: with the setting off, a request already in line when the last server leaves waits as it did before, with no limit of its own. And while a server is listed, no request is refused for waiting, however long.
 
-**23. The gateway reports what an autoscaler decides from.** `/debug/admission` gains two things. `longest_wait_seconds` is how long the request that has been in line longest has waited. `conversations` lists every conversation that sent a request in the last half hour, with the size of its latest prompt and how long ago it was seen. The scaling rule adds up those sizes to see how much memory the agents need (`docs/autoscaling.md`), and it has to count an agent that is quiet for minutes while it runs a tool, which is why the list goes back further than the requests now running.
-
-A conversation is noted when its request joins the line, so one that is waiting counts, and so does one that was refused because no server is listed: with every server stopped, that note is the only sign that someone is asking. A request too large for any server is not noted, because no number of servers would help it.
-
-The autoscaler reads this view over HTTP from each gateway and adds the answers up. The other ways considered: the gateway writing each request to a Redis stream for the autoscaler to read (it would survive an autoscaler restart without a gap, and it makes scaling depend on Redis being up and adds a write to every request), and metrics (they cannot carry one line per conversation). A gateway that has just started has an empty list, so after a restart the autoscaler sees fewer agents than there are until each sends its next request. Servers are only removed after a whole quiet period, which covers the agents that are working. An agent that is in a long tool call across a gateway restart is not counted until it comes back.
-
 **19. A server that dies in mid-reply is not the client's problem.** A client such as OpenCode takes a cut-off reply as final, and an agent working alone then stops until a person types "continue". So the gateway finishes the reply on another server, and the client holds one whole reply that arrived a little late. All of it is in `internal/gateway/failover.go`.
 
 What the next try is asked depends on what the client already holds:
@@ -251,6 +245,12 @@ Draining is how a server is taken out of service without a client noticing, whic
 `GET /debug/servers` needs a gateway key and answers `{"servers": [{"id", "url", "slots", "cache_tokens", "state", "running"}]}`. `running` is the tries this gateway has in flight on that server. The state names are fixed: the autoscaler reads them.
 
 The state travels in the heartbeat, and not in a call to the gateway, because the heartbeat already reaches every gateway there is, and it repeats: a gateway that restarts learns the state within a second, and nothing has to be told twice. Open question 17 has the alternative.
+
+**23. The gateway reports what an autoscaler decides from.** `/debug/admission` gains two things. `longest_wait_seconds` is how long the request that has been in line longest has waited. `conversations` lists every conversation that sent a request in the last half hour, with the size of its latest prompt and how long ago it was seen. The scaling rule adds up those sizes to see how much memory the agents need (`docs/autoscaling.md`), and it has to count an agent that is quiet for minutes while it runs a tool, which is why the list goes back further than the requests now running.
+
+A conversation is noted when its request joins the line, so one that is waiting counts, and so does one that was refused because no server is listed: with every server stopped, that note is the only sign that someone is asking. A request too large for any server is not noted, because no number of servers would help it.
+
+The autoscaler reads this view over HTTP from each gateway and adds the answers up. The other ways considered: the gateway writing each request to a Redis stream for the autoscaler to read (it would survive an autoscaler restart without a gap, and it makes scaling depend on Redis being up and adds a write to every request), and metrics (they cannot carry one line per conversation). A gateway that has just started has an empty list, so after a restart the autoscaler sees fewer agents than there are until each sends its next request. Servers are only removed after a whole quiet period, which covers the agents that are working. An agent that is in a long tool call across a gateway restart is not counted until it comes back.
 
 ## What the skeleton does not do
 
