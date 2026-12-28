@@ -15,9 +15,10 @@ This is the skeleton. One request can travel the whole path, and the seams where
 - A model server that fails before any of its reply reached the client is retried on another server, with backoff. The client sees one normal reply.
 - A model server that fails, dies or goes silent mid-reply produces a clear error, never a hung request.
 - Prometheus metrics from the first request: queue wait, time to first token, tokens, outcomes.
-- A fake model server whose speed, reply length and failures can be changed while it runs.
+- A fake model server whose speed, reply length, memory and failures can be changed while it runs.
+- A k6 load test, and tests that kill the real programs in mid-request.
 
-Not built yet: the Redis waiting line with priorities and fairness, the dead-letter store, load tests and dashboards. [docs/design.md](docs/design.md) says where each one plugs in.
+Not built yet: the Redis waiting line with priorities and fairness, the dead-letter store and dashboards. [docs/design.md](docs/design.md) says where each one plugs in.
 
 ## Try it
 
@@ -43,8 +44,9 @@ The keys in `config.example.yaml` are for local use only. For real keys, copy th
 | --- | --- |
 | `make test` | Unit and end-to-end tests with the race detector |
 | `make verify` | Starts the real programs, then checks them from outside with `curl`, including killing a model server mid-reply |
+| `make load` | Starts the real programs and runs a k6 load test against them: 20 agents and one person. The first run builds k6, which takes a minute or two |
 | `make lint` | Formatting, `go vet` and golangci-lint |
-| `make check` | All three, as CI runs them |
+| `make check` | All of the above, as CI runs them |
 | `make redis` then `make test-redis` | Also runs the tests that need a real Redis (needs Docker) |
 
 ## Where things are
@@ -58,8 +60,11 @@ The keys in `config.example.yaml` are for local use only. For real keys, copy th
 | `internal/openai` | The part of the OpenAI chat API both sides agree on |
 | `internal/core`, `internal/registry`, `internal/auth`, `internal/config`, `internal/tokens`, `internal/metrics` | Shared types, the server list, keys, config, token estimates, metric names |
 | `test/e2e` | Tests of the gateway and fake servers together over real HTTP |
-| `scripts/local.sh` | `make run` and `make verify` |
+| `test/failure` | Tests that kill the real programs in mid-request |
+| `test/load` | The k6 load test |
+| `scripts/local.sh` | `make run`, `make verify` and `make load` |
 | `docs/design.md` | How a request flows, the design choices, and who owns what |
 | `docs/open-questions.md` | Design decisions that are still open |
+| `docs/failures` | Failure scenarios to predict before running them, and what was observed |
 
 The project name appears only in the Go module path and the docs. The programs, environment variables and metric names say "gateway", so a rename stays small.

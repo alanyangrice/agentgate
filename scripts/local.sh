@@ -4,6 +4,8 @@
 #   scripts/local.sh run      start them and leave them running until Ctrl-C
 #   scripts/local.sh verify   start them, check the request path from outside
 #                             with curl, and stop them
+#   scripts/local.sh load     start them, run the k6 load test against them,
+#                             check that nothing is left held, and stop them
 #
 # "verify" is the proof that the programs work as built, not only that
 # their tests pass. Run it before saying a change to the request path works.
@@ -14,7 +16,8 @@ mode="${1:-}"
 case "$mode" in
   run)    gw=8080;  f1=9001;  f2=9002 ;;
   verify) gw=18080; f1=19001; f2=19002 ;;
-  *) echo "usage: $0 run|verify" >&2; exit 2 ;;
+  load)   gw=28080; f1=29001; f2=29002 ;;
+  *) echo "usage: $0 run|verify|load" >&2; exit 2 ;;
 esac
 
 work="$(mktemp -d)"
@@ -29,8 +32,17 @@ trap cleanup EXIT
 go build -o "$work/" ./cmd/...
 sed -e "s/:8080/:$gw/" -e "s/:9001/:$f1/" -e "s/:9002/:$f2/" config.example.yaml > "$work/config.yaml"
 
-"$work/fakeserver" -addr "127.0.0.1:$f1" -reply-tokens 20 -tokens-per-second 100 2> "$work/fake-1.log" & pids+=($!); fake1=$!
-"$work/fakeserver" -addr "127.0.0.1:$f2" -reply-tokens 20 -tokens-per-second 100 2> "$work/fake-2.log" & pids+=($!); fake2=$!
+fake=(-reply-tokens 20 -tokens-per-second 100)
+if [ "$mode" = load ]; then
+  # Many slots and little memory, so that tokens and not slots decide how
+  # many requests run at once. The gateway is told each server holds 8,000
+  # tokens, and by default the fake servers really do. Set
+  # FAKE_CACHE_TOKENS lower to see what an overfilled server does.
+  sed -i -e "s/slots: 2/slots: 8/" -e "s/cache_tokens: 200000/cache_tokens: 8000/" "$work/config.yaml"
+  fake=(-reply-tokens 64 -tokens-per-second 200 -prompt-tokens-per-second 20000 -cache-tokens "${FAKE_CACHE_TOKENS:-8000}")
+fi
+"$work/fakeserver" -addr "127.0.0.1:$f1" "${fake[@]}" 2> "$work/fake-1.log" & pids+=($!); fake1=$!
+"$work/fakeserver" -addr "127.0.0.1:$f2" "${fake[@]}" 2> "$work/fake-2.log" & pids+=($!); fake2=$!
 "$work/gateway" -config "$work/config.yaml" 2> "$work/gateway.log" & pids+=($!)
 
 url="http://127.0.0.1:$gw"
@@ -57,8 +69,6 @@ EOF
   exit 0
 fi
 
-# ---- verify ----
-
 fail() {
   echo "FAIL: $1" >&2
   echo "--- gateway log ---" >&2; tail -n 20 "$work/gateway.log" >&2
@@ -82,6 +92,50 @@ stats() { curl -s "http://127.0.0.1:$1/fake/stats"; }
 slow() { # make a fake server's replies long enough to interrupt
   curl -sf -X PUT "http://127.0.0.1:$1/fake/behavior" -d '{"reply_tokens":100000,"tokens_per_second":50}'
 }
+
+# ---- load ----
+
+if [ "$mode" = load ]; then
+  # k6 is built from source the first time, which takes a minute or two.
+  # Set K6 to use an installed one, for example K6=k6.
+  ${K6:-go run go.k6.io/k6@v1.8.3} run --quiet --no-usage-report -e "GATEWAY_URL=$url" test/load/chat.js \
+    || fail "the k6 load test did not pass"
+  pass "k6: no request failed and every reply arrived whole"
+
+  wait_until "no slot or token is held after the load" idle
+  pass "no slot or token is held after the load"
+
+  metrics="$(curl -s "$url/metrics")"
+  sum() { awk -v name="$1" '$1 ~ "^" name "(\\{|$)" { total += $NF } END { print total + 0 }' <<<"$metrics"; }
+  finished="$(sum gateway_requests_total)"
+  completed="$(awk '/^gateway_requests_total\{outcome="completed"/ { total += $NF } END { print total + 0 }' <<<"$metrics")"
+  [ "$finished" -gt 0 ] && [ "$finished" = "$completed" ] \
+    || fail "the gateway finished $finished requests and only $completed completed: $(grep ^gateway_requests_total <<<"$metrics")"
+  pass "the gateway counts all $finished requests as completed"
+
+  started=0; whole=0
+  for port in "$f1" "$f2"; do
+    st="$(stats "$port")"
+    grep -q '"in_flight":0' <<<"$st" && grep -q '"tokens_held":0' <<<"$st" \
+      || fail "the model server on port $port is still working on something: $st"
+    grep -q '"waited":0' <<<"$st" && grep -q '"preemptions":0' <<<"$st" \
+      || fail "the model server on port $port ran out of memory: requests waited inside it or were preempted, which admission by tokens should prevent: $st"
+    started=$((started + $(grep -o '"started":[0-9]*' <<<"$st" | cut -d: -f2)))
+    whole=$((whole + $(grep -o '"completed":[0-9]*' <<<"$st" | cut -d: -f2)))
+  done
+  [ "$started" = "$finished" ] && [ "$whole" = "$finished" ] \
+    || fail "the gateway finished $finished requests, and the model servers started $started and completed $whole"
+  pass "the model servers started and completed the same $finished requests, and are idle"
+  pass "no model server ran out of memory (no request waited inside one, none preempted)"
+
+  # Not a check: the share of prompt tokens the model servers already
+  # held. It is the number that cache-aware routing (phase 3) should raise.
+  echo "note cached prompt tokens: $(sum gateway_cached_prompt_tokens_total) of $(sum gateway_prompt_tokens_total)"
+  echo "load: all checks passed"
+  exit 0
+fi
+
+# ---- verify ----
 
 [ "$(curl -s "$url/healthz")" = ok ] || fail "the gateway is not healthy"
 pass "gateway is up"

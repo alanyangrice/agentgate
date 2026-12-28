@@ -35,3 +35,5 @@ jobs:
         run: make test
       - name: Verify the real programs
         run: make verify
+      - name: Load test the real programs
+        run: make load

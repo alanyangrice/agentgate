@@ -109,7 +109,7 @@ func Parse(raw []byte, getenv func(string) string) (Config, error) {
 		cfg.MaxBodyBytes = 32 << 20
 	}
 	// The numbers below are placeholders until Alan decides them
-	// (docs/open-questions.md, questions 2 and 6).
+	// (docs/open-questions.md, questions 2 and 9).
 	up := &cfg.Upstream
 	if up.MaxAttempts == 0 {
 		up.MaxAttempts = 3

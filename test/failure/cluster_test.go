@@ -1,0 +1,442 @@
+// Package failure breaks a running gateway and its model servers on
+// purpose and checks what a client and an operator can still observe.
+//
+// Unlike test/e2e, everything here is a real program: the gateway and the
+// fake model servers are built once and run as separate processes, so a
+// test can kill one with SIGKILL, which is the one failure that cannot be
+// staged inside a single process. Each test is one scenario from
+// docs/failures/predictions.md and logs what it does step by step. Run one
+// with:
+//
+//	go test ./test/failure -run TestModelServerKilledUnderLoad -v
+package failure
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/alanyangrice/agentgate/internal/admission"
+	"github.com/alanyangrice/agentgate/internal/fakeserver"
+	"github.com/alanyangrice/agentgate/internal/openai"
+)
+
+const (
+	laptopKey = "test-laptop-key"
+	swarmKey  = "test-swarm-key"
+)
+
+// bin is the folder holding the two programs under test.
+var bin string
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "gateway-failure-")
+	if err != nil {
+		panic(err)
+	}
+	// Built with the race detector, so a data race that only shows under
+	// real load is caught too (see cluster.stop).
+	build := exec.Command("go", "build", "-race", "-o", dir+"/", "../../cmd/...")
+	if out, err := build.CombinedOutput(); err != nil {
+		fmt.Fprintf(os.Stderr, "building the programs: %v\n%s", err, out)
+		os.Exit(1)
+	}
+	bin = dir
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+// setup says what cluster a scenario runs on. Zero values take the
+// defaults in start.
+type setup struct {
+	servers int // model servers
+	slots   int // requests each server runs at once
+	// serverMemory is how many tokens each model server can really hold.
+	// 0 means no limit.
+	serverMemory int
+	// gatewayBelieves is how many tokens the gateway is told each server
+	// holds. It defaults to the truth.
+	gatewayBelieves int
+	// replyReserve is the gateway's guess of a reply's length.
+	replyReserve int
+}
+
+// cluster is one gateway in front of some fake model servers, each a
+// separate process.
+type cluster struct {
+	t       *testing.T
+	dir     string
+	url     string // the gateway
+	gateway *process
+	fakes   []*process
+}
+
+type process struct {
+	name string
+	cmd  *exec.Cmd
+	url  string
+	args []string
+}
+
+// start runs the model servers and the gateway and waits until they
+// answer.
+func start(t *testing.T, s setup) *cluster {
+	t.Helper()
+	if s.servers == 0 {
+		s.servers = 2
+	}
+	if s.slots == 0 {
+		s.slots = 2
+	}
+	if s.gatewayBelieves == 0 {
+		s.gatewayBelieves = max(s.serverMemory, 200_000)
+	}
+	if s.replyReserve == 0 {
+		s.replyReserve = 100
+	}
+	listen := freeAddr(t)
+	c := &cluster{t: t, dir: t.TempDir(), url: "http://" + listen}
+	t.Cleanup(c.stop)
+
+	config := fmt.Sprintf(`listen: %q
+sources:
+  - {name: laptop, priority: interactive, key: %s}
+  - {name: swarm, priority: background, key: %s}
+models: [fake-model]
+admission: {reply_reserve_tokens: %d, headroom: 0.1}
+servers:
+`, listen, laptopKey, swarmKey, s.replyReserve)
+	for i := range s.servers {
+		addr := freeAddr(t)
+		fake := c.run(fmt.Sprintf("fake-%d", i+1), "fakeserver", "-addr", addr, "-tokens-per-second", "0",
+			"-cache-tokens", fmt.Sprint(s.serverMemory))
+		fake.url = "http://" + addr
+		c.fakes = append(c.fakes, fake)
+		config += fmt.Sprintf("  - {id: fake-%d, url: %s, slots: %d, cache_tokens: %d}\n", i+1, fake.url, s.slots, s.gatewayBelieves)
+	}
+	path := filepath.Join(c.dir, "config.yaml")
+	if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c.gateway = c.run("gateway", "gateway", "-config", path)
+
+	for _, fake := range c.fakes {
+		c.eventually("the model server "+fake.name+" answers", func() bool { return get(fake.url+"/health", "", nil) == nil })
+	}
+	c.eventually("the gateway answers", func() bool { return get(c.url+"/healthz", "", nil) == nil })
+	return c
+}
+
+// run starts one of the programs. Its log goes to a file named after it.
+func (c *cluster) run(name, program string, args ...string) *process {
+	c.t.Helper()
+	log, err := os.OpenFile(filepath.Join(c.dir, name+".log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	defer func() { _ = log.Close() }()
+	p := &process{name: name, cmd: exec.Command(filepath.Join(bin, program), args...), args: args}
+	p.cmd.Stderr = log
+	if err := p.cmd.Start(); err != nil {
+		c.t.Fatalf("starting %s: %v", name, err)
+	}
+	return p
+}
+
+// kill ends a process the way a crash or a pulled plug does: at once, with
+// no chance to clean up.
+func (c *cluster) kill(p *process) {
+	c.t.Helper()
+	c.t.Logf("kill -9 %s", p.name)
+	_ = p.cmd.Process.Signal(syscall.SIGKILL)
+	_ = p.cmd.Wait()
+}
+
+// restartGateway starts a new gateway on the old one's address, as a
+// process supervisor would after a crash.
+func (c *cluster) restartGateway() {
+	c.t.Helper()
+	c.t.Log("start the gateway again")
+	c.gateway = c.run("gateway", "gateway", c.gateway.args...)
+	c.eventually("the restarted gateway answers", func() bool { return get(c.url+"/healthz", "", nil) == nil })
+}
+
+// stop ends every process and fails the test if any of them reported a
+// data race. After a failed test it shows the end of the gateway's log.
+func (c *cluster) stop() {
+	for _, p := range append(c.fakes, c.gateway) {
+		if p != nil {
+			_ = p.cmd.Process.Signal(syscall.SIGKILL)
+			_ = p.cmd.Wait()
+			if log, _ := os.ReadFile(filepath.Join(c.dir, p.name+".log")); bytes.Contains(log, []byte("DATA RACE")) {
+				c.t.Errorf("%s reported a data race:\n%s", p.name, log)
+			}
+		}
+	}
+	if c.t.Failed() {
+		log, _ := os.ReadFile(filepath.Join(c.dir, "gateway.log"))
+		lines := strings.Split(strings.TrimSpace(string(log)), "\n")
+		c.t.Logf("end of the gateway log:\n%s", strings.Join(lines[max(0, len(lines)-15):], "\n"))
+	}
+}
+
+// behave changes how one model server answers from now on.
+func (c *cluster) behave(fake *process, b fakeserver.Behavior) {
+	c.t.Helper()
+	body, _ := json.Marshal(b)
+	req, _ := http.NewRequest(http.MethodPut, fake.url+"/fake/behavior", bytes.NewReader(body))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		c.t.Fatalf("changing the behaviour of %s: %v", fake.name, err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		c.t.Fatalf("changing the behaviour of %s: %s", fake.name, resp.Status)
+	}
+}
+
+// behaveAll is behave for every model server.
+func (c *cluster) behaveAll(b fakeserver.Behavior) {
+	c.t.Helper()
+	for _, fake := range c.fakes {
+		c.behave(fake, b)
+	}
+}
+
+// stats is what one model server says has happened to its requests.
+func (c *cluster) stats(fake *process) fakeserver.Stats {
+	c.t.Helper()
+	var s fakeserver.Stats
+	if err := get(fake.url+"/fake/stats", "", &s); err != nil {
+		c.t.Fatalf("reading the stats of %s: %v", fake.name, err)
+	}
+	return s
+}
+
+// line is the waiting line's state, from the gateway's debug endpoint.
+func (c *cluster) line() (admission.Snapshot, error) {
+	var snap admission.Snapshot
+	err := get(c.url+"/debug/admission", laptopKey, &snap)
+	return snap, err
+}
+
+// wantNothingHeld checks that the gateway holds no slot and no tokens,
+// nobody is waiting, and no model server is still working on anything.
+func (c *cluster) wantNothingHeld() {
+	c.t.Helper()
+	c.eventually("no slot is held, nobody waits and every model server is idle", func() bool {
+		snap, err := c.line()
+		if err != nil || snap.Waiting != 0 {
+			return false
+		}
+		for _, u := range snap.Servers {
+			if u.SlotsInUse != 0 || u.TokensReserved != 0 {
+				return false
+			}
+		}
+		for _, fake := range c.fakes {
+			if fake.cmd.ProcessState != nil {
+				continue // killed earlier in the test
+			}
+			if s := c.stats(fake); s.InFlight != 0 || s.TokensHeld != 0 {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+// counted reads a counter from the gateway's /metrics page: the sum of
+// every line of that metric whose labels include all of the given ones.
+func (c *cluster) counted(metric string, labels ...string) int {
+	c.t.Helper()
+	resp, err := http.Get(c.url + "/metrics")
+	if err != nil {
+		c.t.Fatalf("reading /metrics: %v", err)
+	}
+	defer resp.Body.Close()
+	page, _ := io.ReadAll(resp.Body)
+	total := 0
+lines:
+	for _, l := range strings.Split(string(page), "\n") {
+		if !strings.HasPrefix(l, metric+"{") {
+			continue
+		}
+		for _, label := range labels {
+			if !strings.Contains(l, label) {
+				continue lines
+			}
+		}
+		var n int
+		_, _ = fmt.Sscan(l[strings.LastIndex(l, " ")+1:], &n)
+		total += n
+	}
+	return total
+}
+
+func (c *cluster) eventually(what string, ok func() bool) {
+	c.t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !ok() {
+		if time.Now().After(deadline) {
+			c.t.Fatalf("timed out waiting until %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// reply is everything a client saw of one streamed chat request.
+type reply struct {
+	status  int           // the HTTP status, or 0 if no reply began
+	text    string        // all reply text, in order
+	done    bool          // the stream ended with [DONE]
+	failure *openai.Error // an error body or an error event, if one came
+	err     error         // why the connection ended, if not cleanly
+	took    time.Duration
+}
+
+// whole reports whether the client got a complete reply of n tokens.
+func (r reply) whole(n int) bool {
+	return r.status == http.StatusOK && r.done && r.failure == nil && r.text == fakeserver.Reply(n)
+}
+
+// failedCleanly reports whether the client was plainly told the request
+// failed: an error status with an error body, or an error event in a
+// stream that then ends without [DONE].
+func (r reply) failedCleanly() bool {
+	return r.failure != nil && !r.done
+}
+
+func (r reply) String() string {
+	return fmt.Sprintf("status %d, %d bytes of text, done=%v, failure=%+v, err=%v, after %v",
+		r.status, len(r.text), r.done, r.failure, r.err, r.took.Round(time.Millisecond))
+}
+
+// chat sends one streamed chat request through the gateway and reads the
+// reply to its end. prompt is the user's message.
+func (c *cluster) chat(ctx context.Context, key, prompt string) reply {
+	start := time.Now()
+	r := c.readChat(ctx, key, prompt)
+	r.took = time.Since(start)
+	return r
+}
+
+func (c *cluster) readChat(ctx context.Context, key, prompt string) (r reply) {
+	body, _ := json.Marshal(map[string]any{
+		"model": "fake-model", "stream": true,
+		"messages": []map[string]string{{"role": "user", "content": prompt}},
+	})
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, c.url+"/v1/chat/completions", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+key)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		r.err = err
+		return r
+	}
+	defer resp.Body.Close()
+	r.status = resp.StatusCode
+	if resp.StatusCode != http.StatusOK {
+		var failed openai.ErrorBody
+		if json.NewDecoder(resp.Body).Decode(&failed) == nil && failed.Error.Type != "" {
+			r.failure = &failed.Error
+		}
+		return r
+	}
+	events := openai.NewEventReader(resp.Body)
+	for {
+		data, err := events.Next()
+		if err != nil {
+			if err != io.EOF {
+				r.err = err
+			}
+			return r
+		}
+		if string(data) == openai.Done {
+			r.done = true
+			continue
+		}
+		var failed openai.ErrorBody
+		if json.Unmarshal(data, &failed) == nil && failed.Error.Type != "" {
+			r.failure = &failed.Error
+			continue
+		}
+		var chunk openai.Chunk
+		if json.Unmarshal(data, &chunk) == nil && len(chunk.Choices) > 0 && chunk.Choices[0].Delta != nil {
+			r.text += chunk.Choices[0].Delta.Content
+		}
+	}
+}
+
+// chatAll sends n requests at once and returns a channel that delivers
+// each reply as it ends. Each prompt starts with its own number, so no
+// request finds another one's prompt in a server's cache.
+func (c *cluster) chatAll(ctx context.Context, n int, key, prompt string) <-chan reply {
+	replies := make(chan reply, n)
+	for i := range n {
+		go func() { replies <- c.chat(ctx, key, fmt.Sprintf("%d %s", i, prompt)) }()
+	}
+	return replies
+}
+
+// collect waits for n replies. A reply that has not ended by the limit is
+// the hung request this project exists to prevent, so the test stops.
+func (c *cluster) collect(replies <-chan reply, n int, limit time.Duration) []reply {
+	c.t.Helper()
+	var all []reply
+	timeout := time.After(limit)
+	for len(all) < n {
+		select {
+		case r := <-replies:
+			all = append(all, r)
+		case <-timeout:
+			c.t.Fatalf("%d of %d requests were still hanging after %v", n-len(all), n, limit)
+		}
+	}
+	return all
+}
+
+// get fetches a URL and decodes its JSON body into v, if v is not nil.
+func get(url, key string, v any) error {
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	resp, err := (&http.Client{Timeout: 2 * time.Second}).Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s answered %s", url, resp.Status)
+	}
+	if v == nil {
+		return nil
+	}
+	return json.NewDecoder(resp.Body).Decode(v)
+}
+
+// freeAddr returns a local address nothing is listening on.
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+	return l.Addr().String()
+}

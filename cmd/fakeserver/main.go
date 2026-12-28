@@ -20,6 +20,7 @@ func main() {
 	flag.Float64Var(&cfg.Behavior.TokensPerSecond, "tokens-per-second", 50, "reply speed; 0 for no delay")
 	flag.Float64Var(&cfg.Behavior.PromptTokensPerSecond, "prompt-tokens-per-second", 0, "prompt reading speed; 0 for instant")
 	flag.IntVar(&cfg.Behavior.ReplyTokens, "reply-tokens", 64, "reply length when the request sets no cap")
+	flag.IntVar(&cfg.CacheTokens, "cache-tokens", 0, "tokens the running requests may hold in memory together; 0 for no limit")
 	flag.Parse()
 
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
