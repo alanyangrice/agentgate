@@ -39,7 +39,7 @@ var (
 )
 
 // Request is what the waiting line needs to know about one attempt to run
-// a request. It carries no prompt text.
+// a request. It carries no prompt text, only fingerprints of it.
 type Request struct {
 	// ID identifies the client's request. It stays the same when the
 	// gateway retries the request on another server.
@@ -62,6 +62,25 @@ type Request struct {
 	// Enqueued is when the request first joined the line. It is kept
 	// across attempts so that waiting time is counted from the start.
 	Enqueued time.Time
+	// Prefixes fingerprints the prompt, one entry per message and in the
+	// messages' order, so that the line can tell how much of the prompt a
+	// server has already read. Empty means unknown, and the line then
+	// treats the prompt as new to every server.
+	Prefixes []Prefix
+	// Conversation names the conversation the request belongs to. It is
+	// the Hash in Prefixes at the first message from the user, so it
+	// stays the same on every turn, and two agents that share their
+	// instructions and nothing else get different names. 0 means unknown.
+	Conversation uint64
+}
+
+// Prefix stands for the start of a prompt, up to the end of one message.
+type Prefix struct {
+	// Hash names everything up to there. Two prompts that begin with the
+	// same messages have the same Hash at the end of each of them.
+	Hash uint64
+	// Tokens is the estimated length of the prompt up to there.
+	Tokens int
 }
 
 // Admitter is the waiting line.
