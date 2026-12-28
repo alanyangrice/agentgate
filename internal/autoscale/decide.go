@@ -56,8 +56,9 @@ func (c Config) Check() error {
 type Observation struct {
 	// At is when the counts were taken.
 	At time.Time
-	// Stale means the counts are missing or too old to trust. Then
-	// nothing else in the observation is read, apart from Servers.
+	// Stale means the gateway's counts are missing or too old to trust.
+	// Then nothing else in the observation is read, apart from Servers
+	// and Spent, which the autoscaler knows without the gateway.
 	Stale bool
 	// Servers has every server, stopped ones included.
 	Servers []Server
@@ -166,9 +167,10 @@ type need struct {
 
 // Decide applies the limits to what the rule asks for.
 //
-// The order matters. Missing information comes first, because a rule fed
-// zeros would ask for nothing and every server would be drained. The
-// spending cap comes next, because it must hold whatever the load is.
+// The order matters. The spending cap comes first, because it must hold
+// whatever else is going on, a gateway that cannot be reached included.
+// Missing counts come next, because a rule fed zeros would ask for nothing
+// and every server would be drained.
 //
 // Growing happens at once. Shrinking waits until the rule has asked for
 // fewer servers at every look for a whole quiet period, which is the rule
@@ -186,14 +188,14 @@ func Decide(cfg Config, rule Rule, obs Observation, mem Memory) (Decision, Memor
 		draining = draining || s.State == Draining
 	}
 
+	if cfg.SpendingCap > 0 && obs.Spent >= cfg.SpendingCap {
+		// The cap beats the minimum number of servers.
+		return Decision{Want: None(), Reason: CapReached}, mem
+	}
 	if obs.Stale {
 		// Forget what was seen before, so that a full quiet period of
 		// good counts must pass again before anything is removed.
 		return Decision{Want: cfg.Limits.Count(wanted), Reason: StaleCounts, Need: wanted}, Memory{}
-	}
-	if cfg.SpendingCap > 0 && obs.Spent >= cfg.SpendingCap {
-		// The cap beats the minimum number of servers.
-		return Decision{Want: Count{}, Reason: CapReached}, mem
 	}
 
 	asked, note := rule.Need(cfg, obs)
