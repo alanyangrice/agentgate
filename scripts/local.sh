@@ -28,6 +28,11 @@ trap cleanup EXIT
 
 go build -o "$work/" ./cmd/...
 sed -e "s/:8080/:$gw/" -e "s/:9001/:$f1/" -e "s/:9002/:$f2/" config.example.yaml > "$work/config.yaml"
+if [ "$mode" = verify ] && [ -n "${REDIS_URL:-}" ]; then
+  # Given a Redis, verify runs every check through the Redis-backed waiting
+  # line. The short lease keeps "wait for a crashed gateway's slots" quick.
+  printf 'redis:\n  url: "%s"\n  lease_ttl_seconds: 2\n' "$REDIS_URL" >> "$work/config.yaml"
+fi
 
 "$work/fakeserver" -addr "127.0.0.1:$f1" -reply-tokens 20 -tokens-per-second 100 2> "$work/fake-1.log" & pids+=($!); fake1=$!
 "$work/fakeserver" -addr "127.0.0.1:$f2" -reply-tokens 20 -tokens-per-second 100 2> "$work/fake-2.log" & pids+=($!); fake2=$!
@@ -103,6 +108,26 @@ canceled() { local all; all="$(stats "$f1")$(stats "$f2")"; grep -q '"canceled":
 wait_until "the model server stops generating for a client that left" canceled
 wait_until "the slot is free after a client left" idle
 pass "a client that disconnects stops generation and frees its slot"
+
+if [ -n "${REDIS_URL:-}" ]; then
+  # A second gateway on the same Redis takes a request and is then killed.
+  # The first gateway must count that slot as held, and must see it come
+  # free by itself when the dead gateway's lease runs out.
+  gw2=$((gw + 1))
+  sed "s/^listen: .*/listen: \":$gw2\"/" "$work/config.yaml" > "$work/config-2.yaml"
+  "$work/gateway" -config "$work/config-2.yaml" 2> "$work/gateway-2.log" & second=$!; pids+=($second)
+  wait_until "the second gateway is up" curl -sf -o /dev/null "http://127.0.0.1:$gw2/healthz"
+  (url="http://127.0.0.1:$gw2"; chat >/dev/null) &
+  held() { local snap; snap="$(snapshot)"; grep -q '"slots_in_use":1' <<<"$snap"; }
+  wait_until "the first gateway counts the slot the second one holds" held
+  pass "with Redis, a slot held by a second gateway counts at the first one"
+  kill -9 "$second"; wait "$second" 2>/dev/null || true
+  held || fail "the slot of a gateway killed a moment ago is free already; its lease should still hold it"
+  wait_until "the killed gateway's slot is free once its lease runs out" idle
+  pass "with Redis, a gateway killed with kill -9 frees its slot when its 2 s lease runs out"
+  generating() { local all; all="$(stats "$f1")$(stats "$f2")"; grep -q '"in_flight":[1-9]' <<<"$all"; }
+  wait_until "the model servers have stopped working for the killed gateway" eval "! generating"
+fi
 
 chat > "$work/cut.txt" & client=$!
 busy() { local st; st="$(stats "$1")"; grep -q '"in_flight":1' <<<"$st"; }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -15,8 +16,10 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/redis/go-redis/v9"
 
 	"github.com/alanyangrice/agentgate/internal/admission"
+	"github.com/alanyangrice/agentgate/internal/admission/redisstore"
 	"github.com/alanyangrice/agentgate/internal/auth"
 	"github.com/alanyangrice/agentgate/internal/config"
 	"github.com/alanyangrice/agentgate/internal/gateway"
@@ -48,8 +51,34 @@ func run(configPath string, log *slog.Logger) error {
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 
-	// The in-memory waiting line stands in until the Redis one exists.
-	admitter := admission.NewMemory(registry.Static(cfg.Servers), cfg.Admission)
+	// Without a Redis address the waiting line keeps its slot counts in
+	// this process only. With one, the counts are also recorded in Redis,
+	// so they free themselves if this gateway crashes and a second
+	// gateway would see them. Redis being down never stops the gateway:
+	// the line then serves from its own counts.
+	var admitter admission.Admitter
+	var deadLetters admission.DeadLetters
+	if cfg.RedisURL == "" {
+		admitter = admission.NewMemory(registry.Static(cfg.Servers), cfg.Admission)
+		deadLetters = admission.LoggedDeadLetters{Log: log}
+	} else {
+		opts, err := redis.ParseURL(cfg.RedisURL)
+		if err != nil {
+			return fmt.Errorf("redis url: %w", err)
+		}
+		// Fail at once instead of retrying inside the client. The line
+		// tries Redis again by itself at its next renewal, and a
+		// request must not wait while a dead Redis is retried.
+		opts.MaxRetries = -1
+		opts.DialerRetries = 1
+		rdb := redis.NewClient(opts)
+		defer func() { _ = rdb.Close() }()
+		// Renewing five times per lease leaves room for a few slow or
+		// lost renewals before the slots are given up.
+		admitter = admission.NewShared(registry.Static(cfg.Servers), cfg.Admission,
+			redisstore.NewSlots(rdb, cfg.LeaseTTL), cfg.LeaseTTL/5, log)
+		deadLetters = redisstore.DeadLetters{Redis: rdb, Log: log}
+	}
 	defer func() { _ = admitter.Close() }()
 
 	srv := &http.Server{
@@ -57,7 +86,7 @@ func run(configPath string, log *slog.Logger) error {
 		Handler: gateway.New(gateway.Deps{
 			Keys:         keys,
 			Admitter:     admitter,
-			DeadLetters:  admission.LoggedDeadLetters{Log: log},
+			DeadLetters:  deadLetters,
 			Estimator:    tokens.Rough{},
 			Metrics:      metrics.New(reg),
 			Gatherer:     reg,
@@ -74,7 +103,7 @@ func run(configPath string, log *slog.Logger) error {
 	defer stop()
 	served := make(chan error, 1)
 	go func() { served <- srv.ListenAndServe() }()
-	log.Info("gateway listening", "addr", cfg.Listen, "servers", len(cfg.Servers), "sources", len(cfg.Keys))
+	log.Info("gateway listening", "addr", cfg.Listen, "servers", len(cfg.Servers), "sources", len(cfg.Keys), "redis", cfg.RedisURL != "")
 
 	select {
 	case err := <-served:
