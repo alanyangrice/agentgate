@@ -8,6 +8,7 @@ AgentGate is a Go gateway in front of GPU model servers. Read `README.md` for wh
 - `make verify`: builds and runs the real programs, then checks them from outside with `curl`.
 - `make load`: runs the real programs under a k6 load test, then checks nothing is left held.
 - `go test ./test/failure -v`: kills the real programs in mid-request and shows what clients see.
+- `make scale`: compares the scaling rules on simulated load. Run it after a change to `internal/autoscale`.
 - `make lint`: gofmt, `go vet`, golangci-lint.
 - `make check`: all of the above. Run it before opening a pull request.
 - `make redis`, then `make test-redis`: also run the tests that need Redis.

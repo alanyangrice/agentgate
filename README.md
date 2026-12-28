@@ -48,6 +48,7 @@ The keys in `config.example.yaml` are for local use only. For real keys, copy th
 | `make test` | Unit and end-to-end tests with the race detector |
 | `make verify` | Starts the real programs, then checks them from outside with `curl`, including killing a model server mid-reply |
 | `make load` | Starts the real programs and runs a k6 load test against them: 20 agents and one person. The first run builds k6, which takes a minute or two. `scripts/local.sh` lists the settings that give it another shape, for comparing routing settings |
+| `make scale` | Plays ten simulated loads against each scaling rule and prints what each cost and how long requests took. Starts nothing |
 | `make lint` | Formatting, `go vet` and golangci-lint |
 | `make check` | All of the above, as CI runs them |
 | `make redis` then `make test-redis` | Also runs the tests that need a real Redis (needs Docker) |
@@ -58,9 +59,11 @@ The keys in `config.example.yaml` are for local use only. For real keys, copy th
 | Path | What it holds |
 | --- | --- |
 | `cmd/gateway`, `cmd/fakeserver` | The two programs |
+| `cmd/scalesim` | Compares scaling rules on simulated load (`make scale`) |
 | `internal/gateway` | The HTTP front door and the path of one request |
 | `internal/admission` | The waiting line: its interface, the line and its ordering rule, the Redis store, and the test suite every version must pass |
 | `internal/fakeserver` | The stand-in for a vLLM model server |
+| `internal/autoscale` | How many model servers should run: the decision as plain functions, and a simulator to try rules on |
 | `internal/openai` | The part of the OpenAI chat API both sides agree on |
 | `internal/core`, `internal/registry`, `internal/auth`, `internal/config`, `internal/tokens`, `internal/metrics` | Shared types, the server list, keys, config, token estimates, metric names |
 | `test/e2e` | Tests of the gateway and fake servers together over real HTTP |
@@ -68,6 +71,7 @@ The keys in `config.example.yaml` are for local use only. For real keys, copy th
 | `test/load` | The k6 load test |
 | `scripts/local.sh` | `make run`, `make verify` and `make load` |
 | `docs/design.md` | How a request flows, the design choices, and who owns what |
+| `docs/autoscaling.md` | The scaling decision, the rules that were compared and what was measured |
 | `docs/open-questions.md` | Design decisions that are still open |
 | `docs/failures` | Failure scenarios to predict before running them, and what was observed |
 
