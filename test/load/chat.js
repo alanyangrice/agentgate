@@ -21,7 +21,7 @@ const duration = __ENV.DURATION || '20s';
 
 export const options = {
   scenarios: {
-    swarm: { executor: 'constant-vus', exec: 'agent', vus: 20, duration: duration },
+    swarm: { executor: 'constant-vus', exec: 'agent', vus: Number(__ENV.AGENTS || 20), duration: duration },
     person: { executor: 'constant-arrival-rate', exec: 'person', rate: 1, timeUnit: '2s', duration: duration, preAllocatedVUs: 5 },
   },
   thresholds: {
