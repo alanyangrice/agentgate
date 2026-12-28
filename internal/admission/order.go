@@ -48,13 +48,6 @@ func (m *Line) next(servers []core.Server, now time.Time) (*waiter, core.Server)
 	if len(servers) == 0 {
 		return nil, core.Server{}
 	}
-	// A server that has left the list comes back, if it does, as a fresh
-	// process with an empty cache.
-	for id := range m.caches {
-		if !slices.ContainsFunc(servers, func(s core.Server) bool { return s.ID == id }) {
-			delete(m.caches, id)
-		}
-	}
 	use := m.usage()
 	line := slices.Clone(m.waiters)
 	slices.SortFunc(line, func(a, b *waiter) int {
@@ -90,6 +83,17 @@ func (m *Line) next(servers []core.Server, now time.Time) (*waiter, core.Server)
 		}
 	}
 	return nil, core.Server{}
+}
+
+// forget drops what the line believed about the cache of every server that
+// is not listed. A server that has left the list comes back, if it does, as
+// a fresh process with an empty cache.
+func (m *Line) forget(listed []core.Server) {
+	for id := range m.caches {
+		if !slices.ContainsFunc(listed, func(s core.Server) bool { return s.ID == id }) {
+			delete(m.caches, id)
+		}
+	}
 }
 
 // before reports whether a is served before b. It is the three steps of

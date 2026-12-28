@@ -370,6 +370,13 @@ func (m *Line) dispatch(renew bool) {
 		// Nobody can be placed without the list. The slots held are
 		// still renewed below, and the next wake tries again.
 		m.log.Warn("waiting line cannot list model servers", "error", err)
+	} else {
+		// Also when the list is empty and when nobody is waiting: the
+		// line looks every recheck, so a server that was gone for
+		// longer than that is noticed whatever else is going on.
+		m.mu.Lock()
+		m.forget(servers)
+		m.mu.Unlock()
 	}
 	refused := 0
 	for {

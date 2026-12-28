@@ -87,9 +87,8 @@ func TestModelServerThatRegistersIsGivenRequests(t *testing.T) {
 	if status != http.StatusOK || got.text != fakeserver.Reply(5) || !got.done {
 		t.Fatalf("after a server registered a request got %d %q done=%v, want the whole reply", status, got.text, got.done)
 	}
-	if n := fake.Stats().Completed; n != 1 {
-		t.Errorf("the registered server completed %d requests, want 1", n)
-	}
+	// The server counts a reply as completed a moment after its last byte.
+	eventually(t, "the registered server has completed one request", func() bool { return fake.Stats().Completed == 1 })
 }
 
 // A server's process is up long before it can answer: a real one loads its
@@ -128,9 +127,8 @@ func TestModelServerThatGoesSilentIsDroppedUntilItIsHeardFromAgain(t *testing.T)
 	if status, got := c.ask(t); status != http.StatusOK || !got.done {
 		t.Fatalf("after the server came back a request got %d done=%v, want a whole reply", status, got.done)
 	}
-	if n := back.Stats().Completed; n != 1 {
-		t.Errorf("the server that came back completed %d requests, want 1", n)
-	}
+	// The server counts a reply as completed a moment after its last byte.
+	eventually(t, "the server that came back has completed one request", func() bool { return back.Stats().Completed == 1 })
 }
 
 // Being dropped means "no new requests". It must not cut a reply that is
@@ -184,9 +182,8 @@ func TestWaitingRequestIsServedByAServerThatRegistersWhileItWaits(t *testing.T) 
 	case <-time.After(3 * time.Second):
 		t.Fatal("the waiting request was not served by the server that registered")
 	}
-	if n := joined.Stats().Completed; n != 1 {
-		t.Errorf("the server that registered completed %d requests, want 1", n)
-	}
+	// The server counts a reply as completed a moment after its last byte.
+	eventually(t, "the server that registered has completed one request", func() bool { return joined.Stats().Completed == 1 })
 }
 
 func TestHeartbeatIsRefusedWithoutTheServerKeyOrWithABadBody(t *testing.T) {
