@@ -38,8 +38,9 @@ func (d DeadLetters) Add(ctx context.Context, dl admission.DeadLetter) error {
 		MaxLen: deadLettersKept,
 		Approx: true, // trimming to "about" the limit is much cheaper for Redis
 		Values: map[string]any{
-			"request_id":    dl.Request.ID,
-			"source":        dl.Request.Source.Name,
+			// Plain strings: the Redis client cannot send a named type.
+			"request_id":    string(dl.Request.ID),
+			"source":        string(dl.Request.Source.Name),
 			"priority":      dl.Request.Source.Priority.String(),
 			"model":         dl.Request.Model,
 			"attempts":      dl.Request.Attempt,

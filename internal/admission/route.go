@@ -107,7 +107,7 @@ func (o *option) beats(b *option) bool {
 // A background request is placed nowhere if that would use one of the
 // slots kept free for interactive sources. Servers in the request's Avoid
 // list are skipped unless every server is on it.
-func (m *Line) place(servers []core.Server, use map[string]Usage, queued map[string]int, w *waiter, now time.Time) (core.Server, verdict) {
+func (m *Line) place(servers []core.Server, use map[core.ServerID]Usage, queued map[core.ServerID]int, w *waiter, now time.Time) (core.Server, verdict) {
 	if w.req.Source.Priority != core.Interactive {
 		total, free := 0, 0
 		for _, s := range servers {
@@ -193,7 +193,7 @@ func (m *Line) place(servers []core.Server, use map[string]Usage, queued map[str
 // form of consistent hashing: when a server joins or leaves, the numbers of
 // the others do not change, so only the conversations that ranked that
 // server first move.
-func rank(conversation uint64, server string) uint64 {
+func rank(conversation uint64, server core.ServerID) uint64 {
 	sum := sha256.Sum256(binary.LittleEndian.AppendUint64([]byte(server), conversation))
 	return binary.LittleEndian.Uint64(sum[:8])
 }

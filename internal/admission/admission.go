@@ -38,12 +38,24 @@ var (
 	ErrNoServers = errors.New("admission: no model servers available")
 )
 
+// RequestID names one client request. It stays the same across the
+// gateway's tries of that request.
+type RequestID string
+
+// LeaseID names one slot held on one server. A request that is tried three
+// times has one RequestID and up to three LeaseIDs.
+type LeaseID string
+
+// GatewayID names one running gateway in the shared ledger. A gateway that
+// restarts gets a new one.
+type GatewayID string
+
 // Request is what the waiting line needs to know about one attempt to run
 // a request. It carries no prompt text, only fingerprints of it.
 type Request struct {
 	// ID identifies the client's request. It stays the same when the
 	// gateway retries the request on another server.
-	ID string
+	ID RequestID
 	// Attempt counts tries of this request, starting at 1.
 	Attempt int
 	// Source is who sent the request, taken from the gateway key.
@@ -58,7 +70,7 @@ type Request struct {
 	MaxOutputTokens int
 	// Avoid lists server IDs that just failed this request. The line
 	// should place the request elsewhere when it can.
-	Avoid []string
+	Avoid []core.ServerID
 	// Enqueued is when the request first joined the line. It is kept
 	// across attempts so that waiting time is counted from the start.
 	Enqueued time.Time
@@ -107,7 +119,7 @@ type Admitter interface {
 // gateway crashes, the lease runs out and the slot frees itself.
 type Lease interface {
 	// ID identifies this lease in logs and snapshots.
-	ID() string
+	ID() LeaseID
 
 	// Server is where the request must be sent.
 	Server() core.Server
@@ -183,11 +195,11 @@ type Snapshot struct {
 
 // ServerUsage is how full one server is.
 type ServerUsage struct {
-	ID             string `json:"id"`
-	Slots          int    `json:"slots"`
-	SlotsInUse     int    `json:"slots_in_use"`
-	CacheTokens    int    `json:"cache_tokens"`
-	TokensReserved int    `json:"tokens_reserved"`
+	ID             core.ServerID `json:"id"`
+	Slots          int           `json:"slots"`
+	SlotsInUse     int           `json:"slots_in_use"`
+	CacheTokens    int           `json:"cache_tokens"`
+	TokensReserved int           `json:"tokens_reserved"`
 }
 
 // DeadLetter is a request the gateway gave up on after its last retry.

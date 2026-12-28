@@ -30,7 +30,7 @@ func main() {
 	gateway := flag.String("register", "", "gateway address to register with, such as http://localhost:8080; empty for none")
 	key := flag.String("server-key", "", "the gateway's registration key")
 	self := core.Server{}
-	flag.StringVar(&self.ID, "id", "", "name to register under, such as fake-1")
+	id := flag.String("id", "", "name to register under, such as fake-1")
 	flag.StringVar(&self.URL, "url", "", "address the gateway reaches this server at, such as http://localhost:9001")
 	flag.IntVar(&self.Slots, "slots", 2, "how many requests at once to tell the gateway this server runs")
 	interval := flag.Duration("heartbeat", time.Second, "time between heartbeats to the gateway")
@@ -42,6 +42,11 @@ func main() {
 		// The size it reports is its real memory limit, so -cache-tokens
 		// must be set for a server that registers.
 		self.CacheTokens = cfg.CacheTokens
+		var err error
+		if self.ID, err = core.ParseServerID(*id); err != nil {
+			log.Error("cannot register: set -id", "error", err)
+			os.Exit(2)
+		}
 		go registry.Announce(context.Background(), *gateway, *key, self, fake.Ready, *interval, log)
 	}
 	srv := &http.Server{

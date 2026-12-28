@@ -132,11 +132,11 @@ func (g *gateway) handleSnapshot(w http.ResponseWriter, r *http.Request, _ core.
 func (g *gateway) handleChat(w http.ResponseWriter, r *http.Request, src core.Source) {
 	start := time.Now()
 	id := newRequestID()
-	w.Header().Set("X-Request-Id", id)
+	w.Header().Set("X-Request-Id", string(id))
 	log := g.Log.With("request_id", id, "source", src.Name)
 	finish := func(outcome string) {
-		g.Metrics.Requests.WithLabelValues(src.Name, outcome).Inc()
-		g.Metrics.Duration.WithLabelValues(src.Name).Observe(time.Since(start).Seconds())
+		g.Metrics.Requests.WithLabelValues(string(src.Name), outcome).Inc()
+		g.Metrics.Duration.WithLabelValues(string(src.Name)).Observe(time.Since(start).Seconds())
 		log.Info("request finished", "outcome", outcome, "seconds", time.Since(start).Seconds())
 	}
 
@@ -192,7 +192,7 @@ func (g *gateway) handleChat(w http.ResponseWriter, r *http.Request, src core.So
 		if res.Outcome != admission.ServerFailed {
 			break
 		}
-		g.Metrics.ServerFailures.WithLabelValues(server.ID).Inc()
+		g.Metrics.ServerFailures.WithLabelValues(string(server.ID)).Inc()
 		log.Warn("model server failed", "server", server.ID, "attempt", areq.Attempt, "cause", cause)
 		if sent || areq.Attempt >= g.MaxAttempts {
 			break
@@ -203,9 +203,9 @@ func (g *gateway) handleChat(w http.ResponseWriter, r *http.Request, src core.So
 	}
 
 	// The slot is already free here: recording the outcome must not hold it.
-	g.Metrics.PromptTokens.WithLabelValues(src.Name).Add(float64(res.PromptTokens))
-	g.Metrics.CachedTokens.WithLabelValues(src.Name).Add(float64(res.CachedTokens))
-	g.Metrics.OutputTokens.WithLabelValues(src.Name).Add(float64(res.OutputTokens))
+	g.Metrics.PromptTokens.WithLabelValues(string(src.Name)).Add(float64(res.PromptTokens))
+	g.Metrics.CachedTokens.WithLabelValues(string(src.Name)).Add(float64(res.CachedTokens))
+	g.Metrics.OutputTokens.WithLabelValues(string(src.Name)).Add(float64(res.OutputTokens))
 	if res.Outcome == admission.ServerFailed {
 		message := "the model server failed: " + cause
 		if sent {
@@ -276,7 +276,7 @@ var errQuiet = errors.New("the model server went quiet")
 // something is written, the client knows nothing of this try.
 func (g *gateway) attempt(w http.ResponseWriter, r *http.Request, lease admission.Lease, body []byte, streamed bool, areq admission.Request, start time.Time) (res admission.Result, cause string, sent bool) {
 	server := lease.Server()
-	inFlight := g.Metrics.InFlight.WithLabelValues(server.ID)
+	inFlight := g.Metrics.InFlight.WithLabelValues(string(server.ID))
 	inFlight.Inc()
 	// The slot goes back however this function ends. If the code below
 	// panics, the result still says ServerFailed because nothing better
@@ -324,7 +324,7 @@ func (g *gateway) attempt(w http.ResponseWriter, r *http.Request, lease admissio
 		return res, err.Error(), false
 	}
 	up.Header.Set("Content-Type", "application/json")
-	up.Header.Set("X-Request-Id", areq.ID)
+	up.Header.Set("X-Request-Id", string(areq.ID))
 	resp, err := g.Upstream.Do(up)
 	heard()
 	if err != nil {
@@ -377,7 +377,7 @@ func (g *gateway) attempt(w http.ResponseWriter, r *http.Request, lease admissio
 // stream copies a streamed reply to the client one event at a time. It
 // writes the outcome to res, and reports why the server failed, if it did,
 // and whether anything was written to the client.
-func (g *gateway) stream(w http.ResponseWriter, next func() ([]byte, error), broke func(string, error) string, lease admission.Lease, res *admission.Result, source string, start time.Time) (cause string, sent bool) {
+func (g *gateway) stream(w http.ResponseWriter, next func() ([]byte, error), broke func(string, error) string, lease admission.Lease, res *admission.Result, source core.SourceName, start time.Time) (cause string, sent bool) {
 	flusher := http.NewResponseController(w)
 	// send writes one event to the client. The first call also sends the
 	// headers, and from then on the reply cannot be taken back.
@@ -470,7 +470,7 @@ func (g *gateway) stream(w http.ResponseWriter, next func() ([]byte, error), bro
 			}
 			if !sawOutput {
 				sawOutput = true
-				g.Metrics.FirstToken.WithLabelValues(source).Observe(time.Since(start).Seconds())
+				g.Metrics.FirstToken.WithLabelValues(string(source)).Observe(time.Since(start).Seconds())
 			}
 			lease.Grow(res.OutputTokens)
 		}
@@ -491,8 +491,8 @@ func copyHeader(w http.ResponseWriter, resp *http.Response, name string) {
 	}
 }
 
-func newRequestID() string {
+func newRequestID() admission.RequestID {
 	var b [12]byte
 	_, _ = rand.Read(b[:])
-	return "req_" + hex.EncodeToString(b[:])
+	return admission.RequestID("req_" + hex.EncodeToString(b[:]))
 }

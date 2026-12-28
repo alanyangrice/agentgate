@@ -59,7 +59,7 @@ func (m *Line) next(servers []core.Server, now time.Time) (*waiter, core.Server)
 		}
 		return 0
 	})
-	queued := make(map[string]int)
+	queued := make(map[core.ServerID]int)
 	interactiveOnly := false
 	for _, w := range line {
 		if interactiveOnly && w.req.Source.Priority != core.Interactive {

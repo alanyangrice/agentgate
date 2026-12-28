@@ -17,6 +17,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/alanyangrice/agentgate/internal/admission"
+	"github.com/alanyangrice/agentgate/internal/core"
 )
 
 // callTimeout is the longest one Redis call may take. Redis on the same
@@ -136,7 +137,7 @@ func NewSlots(rdb redis.Scripter, ttl time.Duration) *Slots {
 }
 
 // Sync implements admission.Ledger.
-func (s *Slots) Sync(ctx context.Context, gateway string, held []admission.Held, take *admission.Take) (map[string]admission.Usage, bool, error) {
+func (s *Slots) Sync(ctx context.Context, gateway admission.GatewayID, held []admission.Held, take *admission.Take) (map[core.ServerID]admission.Usage, bool, error) {
 	if held == nil {
 		held = []admission.Held{} // so the script gets [] and not null
 	}
@@ -152,13 +153,13 @@ func (s *Slots) Sync(ctx context.Context, gateway string, held []admission.Held,
 		}
 		want = string(b)
 	}
-	raw, err := syncScript.Run(ctx, s.rdb, []string{slotsKey}, gateway, s.ttl.Milliseconds(), string(list), want).Text()
+	raw, err := syncScript.Run(ctx, s.rdb, []string{slotsKey}, string(gateway), s.ttl.Milliseconds(), string(list), want).Text()
 	if err != nil {
 		return nil, false, fmt.Errorf("redis slot ledger: %w", err)
 	}
 	var out struct {
-		Granted bool                       `json:"granted"`
-		Others  map[string]admission.Usage `json:"others"`
+		Granted bool                              `json:"granted"`
+		Others  map[core.ServerID]admission.Usage `json:"others"`
 	}
 	if err := json.Unmarshal([]byte(raw), &out); err != nil {
 		return nil, false, fmt.Errorf("redis slot ledger: reading the script's answer %q: %w", raw, err)

@@ -33,16 +33,16 @@ const hello = `{"model":"fake-model","stream":true,"messages":[{"role":"user","c
 // gateway and sends heartbeats as the real program does. The returned
 // function stops the heartbeats and nothing else: the server still answers,
 // as a server would that is alive and cut off from the gateway.
-func (c *cluster) join(t *testing.T, id string) (fake *fakeserver.Server, silence func()) {
+func (c *cluster) join(t *testing.T, id core.ServerID) (fake *fakeserver.Server, silence func()) {
 	t.Helper()
 	fake, silence = c.announce(t, id, 0)
-	eventually(t, "the gateway lists "+id, func() bool { return c.lists(t, id) })
+	eventually(t, "the gateway lists "+string(id), func() bool { return c.lists(t, id) })
 	return fake, silence
 }
 
 // announce is join for a server that takes loading to become ready, and it
 // does not wait for the server to be listed.
-func (c *cluster) announce(t *testing.T, id string, loading time.Duration) (fake *fakeserver.Server, silence func()) {
+func (c *cluster) announce(t *testing.T, id core.ServerID, loading time.Duration) (fake *fakeserver.Server, silence func()) {
 	t.Helper()
 	fake = fakeserver.New(fakeserver.Config{Model: model, Behavior: c.behavior, StartupDelay: loading})
 	ts := httptest.NewServer(fake.Handler())
@@ -55,7 +55,7 @@ func (c *cluster) announce(t *testing.T, id string, loading time.Duration) (fake
 }
 
 // lists reports whether the gateway's list of model servers has id on it.
-func (c *cluster) lists(t *testing.T, id string) bool {
+func (c *cluster) lists(t *testing.T, id core.ServerID) bool {
 	t.Helper()
 	for _, u := range c.snapshot(t).Servers {
 		if u.ID == id {

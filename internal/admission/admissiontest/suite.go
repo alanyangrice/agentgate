@@ -162,7 +162,7 @@ func Run(t *testing.T, newAdmitter Factory) {
 		a := build(t, two, policy)
 		for range 5 {
 			r := req("r1", 10)
-			r.Attempt, r.Avoid = 2, []string{"a"}
+			r.Attempt, r.Avoid = 2, []core.ServerID{"a"}
 			l := admit(t, a, r)
 			if l.Server().ID != "b" {
 				t.Fatalf("placed on %q, want b", l.Server().ID)
@@ -174,7 +174,7 @@ func Run(t *testing.T, newAdmitter Factory) {
 	t.Run("avoiding every server still gets a slot", func(t *testing.T) {
 		a := build(t, two, policy)
 		r := req("r1", 10)
-		r.Avoid = []string{"a", "b"}
+		r.Avoid = []core.ServerID{"a", "b"}
 		admit(t, a, r)
 	})
 
@@ -266,9 +266,9 @@ func Run(t *testing.T, newAdmitter Factory) {
 		{ID: "b", URL: "http://b", Slots: 2, CacheTokens: 100_000},
 	}
 	// send puts r on the named server.
-	send := func(t *testing.T, a admission.Admitter, r admission.Request, server string) admission.Lease {
+	send := func(t *testing.T, a admission.Admitter, r admission.Request, server core.ServerID) admission.Lease {
 		t.Helper()
-		r.Avoid = []string{map[string]string{"a": "b", "b": "a"}[server]}
+		r.Avoid = []core.ServerID{map[core.ServerID]core.ServerID{"a": "b", "b": "a"}[server]}
 		l := admit(t, a, r)
 		if l.Server().ID != server {
 			t.Fatalf("%s was placed on %q while avoiding the other server, want %q", r.ID, l.Server().ID, server)
@@ -277,14 +277,14 @@ func Run(t *testing.T, newAdmitter Factory) {
 	}
 	// read is send, and then the server reads the prompt and starts its
 	// reply.
-	read := func(t *testing.T, a admission.Admitter, r admission.Request, server string) admission.Lease {
+	read := func(t *testing.T, a admission.Admitter, r admission.Request, server core.ServerID) admission.Lease {
 		t.Helper()
 		l := send(t, a, r, server)
 		l.Grow(1)
 		return l
 	}
 	done := func(l admission.Lease) { l.Release(admission.Result{Outcome: admission.Completed}) }
-	on := func(t *testing.T, l admission.Lease, server, why string) {
+	on := func(t *testing.T, l admission.Lease, server core.ServerID, why string) {
 		t.Helper()
 		if l.Server().ID != server {
 			t.Fatalf("placed on %q, want %q: %s", l.Server().ID, server, why)
@@ -297,7 +297,7 @@ func Run(t *testing.T, newAdmitter Factory) {
 		a := build(t, pair, p)
 		for i := range 8 {
 			agent := fmt.Sprintf("agent-%d", i)
-			home := []string{"a", "b"}[i%2]
+			home := []core.ServerID{"a", "b"}[i%2]
 			first := send(t, a, turn(agent, 1), home)
 			if i < 4 {
 				first.Grow(1) // a streamed reply: the gateway reports each piece
@@ -316,7 +316,7 @@ func Run(t *testing.T, newAdmitter Factory) {
 		p.PromptTokensPerSecond = 1000
 		a := build(t, pair, p)
 		send(t, a, turn("x", 1), "a") // a has the instructions in front of it, and no reply has started
-		got := map[string]int{}
+		got := map[core.ServerID]int{}
 		for i := range 8 {
 			l := admit(t, a, turn(fmt.Sprintf("new-%d", i), 1))
 			got[l.Server().ID]++
@@ -333,7 +333,7 @@ func Run(t *testing.T, newAdmitter Factory) {
 		a := build(t, pair, p)
 		done(read(t, a, turn("x", 1), "a")) // both servers have read the instructions
 		done(read(t, a, turn("y", 1), "b"))
-		got := map[string]int{}
+		got := map[core.ServerID]int{}
 		for i := range 16 {
 			l := admit(t, a, turn(fmt.Sprintf("new-%d", i), 1))
 			got[l.Server().ID]++
@@ -453,7 +453,7 @@ func Run(t *testing.T, newAdmitter Factory) {
 		done(read(t, a, turn("x", 1), "a"))
 		done(read(t, a, turn("y", 1), "b"))
 		retry := turn("x", 2)
-		retry.Attempt, retry.Avoid = 2, []string{"a"}
+		retry.Attempt, retry.Avoid = 2, []core.ServerID{"a"}
 		on(t, admit(t, a, retry), "b", "a has just failed this request")
 	})
 
@@ -539,12 +539,12 @@ func Run(t *testing.T, newAdmitter Factory) {
 }
 
 type usage struct {
-	id     string
+	id     core.ServerID
 	slots  int
 	tokens int
 }
 
-func req(id string, promptTokens int) admission.Request {
+func req(id admission.RequestID, promptTokens int) admission.Request {
 	return admission.Request{
 		ID:           id,
 		Attempt:      1,
@@ -569,13 +569,13 @@ func turn(agent string, turns int) admission.Request {
 	for i := range turns {
 		prefixes = append(prefixes, admission.Prefix{Hash: hash(fmt.Sprintf("instructions/%s/%d", agent, i)), Tokens: 300 + 100*i})
 	}
-	r := req(fmt.Sprintf("%s turn %d", agent, turns), prefixes[turns].Tokens)
+	r := req(admission.RequestID(fmt.Sprintf("%s turn %d", agent, turns)), prefixes[turns].Tokens)
 	r.Prefixes, r.Conversation = prefixes, prefixes[1].Hash
 	return r
 }
 
 // from is a request of promptTokens from the given source.
-func from(source core.Source, id string, promptTokens int) admission.Request {
+func from(source core.Source, id admission.RequestID, promptTokens int) admission.Request {
 	r := req(id, promptTokens)
 	r.Source = source
 	return r
@@ -585,10 +585,10 @@ func from(source core.Source, id string, promptTokens int) admission.Request {
 // the line's only slot as blocker, so every request has to wait. Each one
 // joins the line before the next is sent, then the slot is freed and
 // passed from one request to the next.
-func served(t *testing.T, a admission.Admitter, blocker admission.Lease, reqs ...admission.Request) []string {
+func served(t *testing.T, a admission.Admitter, blocker admission.Lease, reqs ...admission.Request) []admission.RequestID {
 	t.Helper()
 	type result struct {
-		id string
+		id admission.RequestID
 		admitted
 	}
 	results := make(chan result, len(reqs))
@@ -598,7 +598,7 @@ func served(t *testing.T, a admission.Admitter, blocker admission.Lease, reqs ..
 		waitFor(t, a, func(s admission.Snapshot) bool { return s.Waiting == i+1 })
 	}
 	blocker.Release(admission.Result{})
-	var order []string
+	var order []admission.RequestID
 	for range reqs {
 		got := <-results
 		if got.err != nil {
@@ -610,7 +610,7 @@ func served(t *testing.T, a admission.Admitter, blocker admission.Lease, reqs ..
 	return order
 }
 
-func wantOrder(t *testing.T, got []string, want ...string) {
+func wantOrder(t *testing.T, got []admission.RequestID, want ...admission.RequestID) {
 	t.Helper()
 	if !slices.Equal(got, want) {
 		t.Fatalf("served in the order %v, want %v", got, want)

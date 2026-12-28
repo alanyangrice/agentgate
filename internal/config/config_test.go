@@ -115,6 +115,8 @@ func TestParseRejects(t *testing.T) {
   - {id: s1, url: "http://localhost:9001", slots: 4, cache_tokens: 100000}`, "", swarmKey, "registration.key"},
 		{"a server key that is also a source's key", "models:", "registration: {key: k-laptop}\nmodels:", swarmKey, "already used by a source"},
 		{"a server key_env that is not set", "models:", "registration: {key_env: SERVER_KEY}\nmodels:", swarmKey, "SERVER_KEY"},
+		{"a source with no name", "name: laptop", `name: ""`, swarmKey, "empty or used twice"},
+		{"a server with no id", "id: s1", `id: ""`, swarmKey, "empty or used twice"},
 		{"a negative reading speed", "models:", "routing: {prompt_tokens_per_second: -1}\nmodels:", swarmKey, "prompt_tokens_per_second"},
 		{"a negative number of kept slots", "headroom: 0.1", "headroom: 0.1, interactive_slots: -1", swarmKey, "interactive_slots"},
 	}

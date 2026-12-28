@@ -6,7 +6,40 @@
 // edits as an interface change and not as a local refactor.
 package core
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
+
+// The gateway handles four kinds of name: a model server's, a source's, a
+// gateway's and a request's. All are short strings, and passing one where
+// another is wanted would compile and misroute. So each has its own type,
+// and the compiler refuses the mix-up. A plain string becomes one of them
+// in a single place, where it enters the program: the config file, a
+// heartbeat, or the code that makes up a new ID.
+
+// ServerID names one model server, such as "fake-1". It is unique and does
+// not change while the server lives.
+type ServerID string
+
+// ParseServerID checks a server's name where it enters the program.
+func ParseServerID(s string) (ServerID, error) {
+	if s == "" {
+		return "", errors.New("a model server needs an id")
+	}
+	return ServerID(s), nil
+}
+
+// SourceName names where requests come from, such as "laptop" or "swarm".
+type SourceName string
+
+// ParseSourceName checks a source's name where it enters the program.
+func ParseSourceName(s string) (SourceName, error) {
+	if s == "" {
+		return "", errors.New("a source needs a name")
+	}
+	return SourceName(s), nil
+}
 
 // Priority is how urgent a request is. The waiting line serves a lower
 // number first.
@@ -48,7 +81,7 @@ func ParsePriority(s string) (Priority, error) {
 type Source struct {
 	// Name is a short label such as "laptop", "phone" or "swarm". Requests
 	// with the same name share one turn in the fairness rule.
-	Name string
+	Name SourceName
 	// Priority is the level every request from this source gets.
 	Priority Priority
 }
@@ -57,7 +90,7 @@ type Source struct {
 // it is a fake server on the laptop. Later it is vLLM on a GPU machine.
 type Server struct {
 	// ID is unique and stable, such as "fake-1".
-	ID string
+	ID ServerID
 	// URL is the base address, such as "http://localhost:9001". The
 	// OpenAI-compatible API lives under URL + "/v1".
 	URL string

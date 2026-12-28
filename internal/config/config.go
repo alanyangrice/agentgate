@@ -182,12 +182,13 @@ func Parse(raw []byte, getenv func(string) string) (Config, error) {
 	if len(f.Sources) == 0 {
 		return Config{}, errors.New("sources: at least one source with a key is needed")
 	}
-	names := make(map[string]bool)
+	names := make(map[core.SourceName]bool)
 	for _, s := range f.Sources {
-		if s.Name == "" || names[s.Name] {
+		name, err := core.ParseSourceName(s.Name)
+		if err != nil || names[name] {
 			return Config{}, fmt.Errorf("sources: name %q is empty or used twice", s.Name)
 		}
-		names[s.Name] = true
+		names[name] = true
 		prio, err := core.ParsePriority(s.Priority)
 		if err != nil {
 			return Config{}, fmt.Errorf("source %q: %w", s.Name, err)
@@ -202,7 +203,7 @@ func Parse(raw []byte, getenv func(string) string) (Config, error) {
 		if _, dup := cfg.Keys[key]; dup {
 			return Config{}, fmt.Errorf("source %q: its key is already used by another source", s.Name)
 		}
-		cfg.Keys[key] = core.Source{Name: s.Name, Priority: prio}
+		cfg.Keys[key] = core.Source{Name: name, Priority: prio}
 	}
 
 	cfg.ServerKey, cfg.DropAfter = f.Registration.Key, f.Registration.DropAfter
@@ -226,19 +227,20 @@ func Parse(raw []byte, getenv func(string) string) (Config, error) {
 	if len(f.Servers) == 0 && cfg.ServerKey == "" {
 		return Config{}, errors.New("servers: list at least one model server, or set registration.key so that model servers can register themselves")
 	}
-	ids := make(map[string]bool)
+	ids := make(map[core.ServerID]bool)
 	for _, s := range f.Servers {
-		if s.ID == "" || ids[s.ID] {
+		id, err := core.ParseServerID(s.ID)
+		if err != nil || ids[id] {
 			return Config{}, fmt.Errorf("servers: id %q is empty or used twice", s.ID)
 		}
-		ids[s.ID] = true
+		ids[id] = true
 		if u, err := url.Parse(s.URL); err != nil || u.Scheme == "" || u.Host == "" {
 			return Config{}, fmt.Errorf("server %q: url %q is not a full address such as http://host:port", s.ID, s.URL)
 		}
 		if s.Slots <= 0 || s.CacheTokens <= 0 {
 			return Config{}, fmt.Errorf("server %q: slots and cache_tokens must be above 0", s.ID)
 		}
-		cfg.Servers = append(cfg.Servers, core.Server{ID: s.ID, URL: s.URL, Slots: s.Slots, CacheTokens: s.CacheTokens})
+		cfg.Servers = append(cfg.Servers, core.Server{ID: id, URL: s.URL, Slots: s.Slots, CacheTokens: s.CacheTokens})
 	}
 	return cfg, nil
 }

@@ -425,7 +425,7 @@ func start(t *testing.T, k knobs, upstreams ...http.Handler) *harness {
 		} else {
 			running = append(running, ts)
 		}
-		servers = append(servers, core.Server{ID: fmt.Sprintf("s%d", i+1), URL: ts.URL, Slots: 1, CacheTokens: 10_000})
+		servers = append(servers, core.Server{ID: core.ServerID(fmt.Sprintf("s%d", i+1)), URL: ts.URL, Slots: 1, CacheTokens: 10_000})
 	}
 	keys, err := auth.NewKeyring(map[string]core.Source{"key": {Name: "laptop", Priority: core.Interactive}})
 	if err != nil {
