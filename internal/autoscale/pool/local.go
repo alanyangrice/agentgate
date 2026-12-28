@@ -151,11 +151,24 @@ func (p *Local) running(id core.ServerID) (int, error) {
 		return 0, fmt.Errorf("pool: %w", err)
 	}
 	pid, err := strconv.Atoi(strings.TrimSpace(string(text)))
-	if err != nil || pid <= 0 || !alive(pid) {
+	if err != nil || pid <= 0 || !p.ours(id, pid) {
 		// The server ended by itself, or the file is not one of ours.
 		return 0, p.forget(id)
 	}
 	return pid, nil
+}
+
+// ours reports whether the process with that number is the server this
+// pool starts under that ID. The number alone is not enough. Once a server
+// has ended, the system hands its number to some other program, and a
+// record left by an earlier run would then point at a stranger, which Stop
+// would kill. So the process must also have been started with the server's
+// command line. "ps" is asked because it answers the same way on Linux and
+// macOS. A process that has ended and not been collected yet shows no such
+// command line, so it is not counted either.
+func (p *Local) ours(id core.ServerID, pid int) bool {
+	out, err := exec.Command("ps", "-ww", "-o", "command=", "-p", strconv.Itoa(pid)).Output()
+	return err == nil && strings.TrimSpace(string(out)) == strings.Join(p.command(id).Args, " ")
 }
 
 func (p *Local) forget(id core.ServerID) error {

@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"testing"
 	"time"
@@ -189,6 +190,41 @@ func TestARecordThatIsNotAProcessIsThrownAway(t *testing.T) {
 	}
 	if !list(t, p)["gpu-1"].Running {
 		t.Error("gpu-1 could not be started after the bad record")
+	}
+}
+
+// A record can outlive its server, and by then the number in it may belong
+// to a program that has nothing to do with the pool.
+func TestARecordThatPointsAtAnotherProgramIsNotTakenForTheServerOrStopped(t *testing.T) {
+	stranger := exec.Command("sleep", "301")
+	if err := stranger.Start(); err != nil {
+		t.Fatal(err)
+	}
+	ended := make(chan error, 1)
+	go func() { ended <- stranger.Wait() }()
+	t.Cleanup(func() { _ = stranger.Process.Kill() })
+
+	dir := t.TempDir()
+	p := newPool(t, dir, sleeper)
+	if err := os.WriteFile(filepath.Join(dir, "gpu-1.pid"), []byte(strconv.Itoa(stranger.Process.Pid)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if list(t, p)["gpu-1"].Running {
+		t.Error("gpu-1 is listed as running, and the process in its record is another program")
+	}
+	if err := p.Stop("gpu-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Start("gpu-1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := list(t, p)["gpu-1"]; !got.Running || got.PID == stranger.Process.Pid {
+		t.Errorf("after a start gpu-1 is %+v, want a process of its own", got)
+	}
+	select {
+	case err := <-ended:
+		t.Fatalf("the other program was stopped (%v), and the pool had no business with it", err)
+	case <-time.After(200 * time.Millisecond):
 	}
 }
 
