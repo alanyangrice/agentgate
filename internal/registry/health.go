@@ -57,9 +57,10 @@ func ParseState(s string) (State, error) {
 // of Limits.SetAsideFor.
 const longestRest = 8
 
-// Tried tells the list how one try of a request on a server went. It is
-// how a server that sends heartbeats and fails every request is found out,
-// and how a server named in the config file, which is never dropped, is.
+// Tried tells the list how one try of a request on a server went, and
+// when that try began. It is how a server that sends heartbeats and fails
+// every request is found out, and how a server named in the config file,
+// which is never dropped, is.
 //
 // After Limits.SetAsideAfter failed tries in a row, the server is set
 // aside: Servers leaves it out. When its time aside is over it is offered
@@ -67,17 +68,23 @@ const longestRest = 8
 // If that request works, the server is back in full (see also Began). If
 // it fails, the server is set aside for twice as long.
 //
+// A try that began before the server was last set aside is old evidence,
+// and is not counted either way. A reply can run for minutes: one that
+// began while the server was well and ends well after it broke must not
+// put the server back in use, and one that fails late is the fault that
+// was already counted.
+//
 // Tries that end because the client left say nothing about the server and
 // are not reported.
-func (r *Live) Tried(id core.ServerID, failed bool) {
+func (r *Live) Tried(id core.ServerID, began time.Time, failed bool) {
 	if r.limits.SetAsideAfter <= 0 {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	m := r.members[id]
-	if m == nil {
-		return // dropped since the try began
+	if m == nil || began.Before(m.asideAt) {
+		return // dropped since the try began, or the try is old evidence
 	}
 	if !failed {
 		if !m.asideUntil.IsZero() {
@@ -88,14 +95,15 @@ func (r *Live) Tried(id core.ServerID, failed bool) {
 	}
 	m.failed++
 	now := time.Now()
-	// Requests that were already running when the server was set aside
-	// may still fail. They do not make its time aside any longer.
+	// When every server is set aside, all are offered, so a try can
+	// begin and fail during a server's time aside. That does not make
+	// the time any longer.
 	if m.failed < r.limits.SetAsideAfter || now.Before(m.asideUntil) {
 		return
 	}
 	rest := r.limits.SetAsideFor * time.Duration(min(1<<m.rests, longestRest))
 	m.rests++
-	m.asideUntil = now.Add(rest)
+	m.asideAt, m.asideUntil = now, now.Add(rest)
 	r.log.Warn("model server set aside: the last tries on it failed", "server", id, "failed_in_a_row", m.failed, "for_seconds", rest.Seconds())
 }
 
@@ -108,10 +116,14 @@ func (r *Live) Tried(id core.ServerID, failed bool) {
 // every reply and finish none. So the server is on probation until a reply
 // has ended well: one more failed try sets it aside again, for twice as
 // long as the last time.
-func (r *Live) Began(id core.ServerID) {
+//
+// began is when the try began. As in Tried, a try from before the server
+// was last set aside is old evidence: a reply that was slow to start says
+// nothing about the requests that failed after it was sent.
+func (r *Live) Began(id core.ServerID, began time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if m := r.members[id]; m != nil && !m.asideUntil.IsZero() {
+	if m := r.members[id]; m != nil && !m.asideUntil.IsZero() && !began.Before(m.asideAt) {
 		r.log.Info("model server is on probation: it began a reply", "server", id)
 		m.asideUntil, m.failed = time.Time{}, r.limits.SetAsideAfter-1
 	}

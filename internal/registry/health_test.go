@@ -61,10 +61,16 @@ func known(live *registry.Live) string {
 	return strings.Join(out, " ")
 }
 
+// fail reports tries on a server that begin now and fail at once.
 func fail(live *registry.Live, id string, times int) {
 	for range times {
-		live.Tried(core.ServerID(id), true)
+		live.Tried(core.ServerID(id), time.Now(), true)
 	}
+}
+
+// works reports a try on a server that begins now and ends well.
+func works(live *registry.Live, id string) {
+	live.Tried(core.ServerID(id), time.Now(), false)
 }
 
 // A heartbeat says what state the server is in. Only a serving server is
@@ -147,7 +153,7 @@ func TestServerIsSetAsideAfterThreeFailedTriesInARow(t *testing.T) {
 	if got := offered(t, live); got != "s1:4 s2:4" {
 		t.Errorf("after two failures: offered %q, want both servers still", got)
 	}
-	live.Tried("s1", false)
+	works(live, "s1")
 	fail(live, "s1", 2)
 	if got := offered(t, live); got != "s1:4 s2:4" {
 		t.Errorf("after two failures, a success and two more failures: offered %q, want both servers still", got)
@@ -173,7 +179,7 @@ func TestServerSetAsideIsTriedAgainWithOneSlotAndComesBackWhenThatWorks(t *testi
 	if got, all := offered(t, live), known(live); got != "s1:1 s2:4" || all != "s1:set_aside s2:serving" {
 		t.Errorf("after its time aside: offered %q, known %q; want s1 offered with one slot and still shown as set aside", got, all)
 	}
-	live.Tried("s1", false)
+	works(live, "s1")
 	if got, all := offered(t, live), known(live); got != "s1:4 s2:4" || all != "s1:serving s2:serving" {
 		t.Errorf("after a request on it worked: offered %q, known %q; want s1 back in full", got, all)
 	}
@@ -207,11 +213,55 @@ func TestServerThatFailsItsTrialIsSetAsideForTwiceAsLong(t *testing.T) {
 
 // Requests that were already running on a server when it was set aside may
 // fail after it. They are the same fault, and must not make the server rest
-// longer.
+// longer: not while it is aside, and not when they fail after its time
+// aside is over, while the one request that tries it is still running.
 func TestFailuresOfRequestsAlreadyRunningDoNotLengthenTheTimeAside(t *testing.T) {
 	live := list(t, limits, 2)
+	before := time.Now()
 	fail(live, "s1", 3)
-	fail(live, "s1", 4) // the others that were running there
+	for range 4 { // the others that were running there
+		live.Tried("s1", before, true)
+	}
+	time.Sleep(rest + rest/4)
+	if got := offered(t, live); got != "s1:1 s2:4" {
+		t.Errorf("after one time aside: offered %q, want s1 with one slot", got)
+	}
+	live.Tried("s1", before, true) // one more of them, later still
+	if got := offered(t, live); got != "s1:1 s2:4" {
+		t.Errorf("after an old request failed during the trial: offered %q, want s1 still offered with one slot", got)
+	}
+}
+
+// A reply can run for minutes. One that began while the server was well
+// can end well after the server broke and was set aside. That is old
+// evidence: the server stays set aside, and its time aside still doubles
+// when the request that tries it fails.
+func TestReplyThatBeganBeforeTheServerWasSetAsideDoesNotPutItBack(t *testing.T) {
+	live := list(t, limits, 2)
+	longAgo := time.Now()
+	fail(live, "s1", 3)
+
+	live.Began("s1", longAgo)        // an old reply that was slow to start sends its first token
+	live.Tried("s1", longAgo, false) // and ends well
+	if got, all := offered(t, live), known(live); got != "s2:4" || all != "s1:set_aside s2:serving" {
+		t.Errorf("after a reply that began before the failures ended well: offered %q, known %q; want s1 still set aside", got, all)
+	}
+
+	time.Sleep(rest + rest/4)
+	fail(live, "s1", 1)              // the request that tries it fails
+	live.Tried("s1", longAgo, false) // another old reply ends well
+	time.Sleep(rest + rest/4)
+	if got := offered(t, live); got != "s2:4" {
+		t.Errorf("one time aside after the failed trial: offered %q, want only s2: the old replies must not start the doubling over", got)
+	}
+}
+
+// When every server is set aside, all are offered, so new tries begin on a
+// server during its time aside. If they fail, the time does not grow.
+func TestFailuresDuringTheTimeAsideDoNotLengthenIt(t *testing.T) {
+	live := list(t, limits, 2)
+	fail(live, "s1", 3)
+	fail(live, "s1", 4)
 	time.Sleep(rest + rest/4)
 	if got := offered(t, live); got != "s1:1 s2:4" {
 		t.Errorf("after one time aside: offered %q, want s1 with one slot", got)
@@ -227,7 +277,7 @@ func TestServerOnTrialThatBeginsAReplyGetsItsSlotsBackOnProbation(t *testing.T) 
 	fail(live, "s1", 3)
 	time.Sleep(rest + rest/4)
 
-	live.Began("s1")
+	live.Began("s1", time.Now())
 	if got, all := offered(t, live), known(live); got != "s1:4 s2:4" || all != "s1:serving s2:serving" {
 		t.Errorf("after the trial began a reply: offered %q, known %q; want s1 back in full", got, all)
 	}
@@ -242,7 +292,7 @@ func TestServerOnTrialThatBeginsAReplyGetsItsSlotsBackOnProbation(t *testing.T) 
 
 	// A server that was never set aside is not put on probation by
 	// beginning a reply: two failures still leave it on the list.
-	live.Began("s2")
+	live.Began("s2", time.Now())
 	fail(live, "s2", 2)
 	if got := offered(t, live); !strings.Contains(got, "s2:4") {
 		t.Errorf("after s2 began a reply and failed twice: offered %q, want s2 still offered", got)
@@ -295,7 +345,7 @@ func TestServersAreNeverSetAsideWhenTheLimitIsZero(t *testing.T) {
 func TestReportAboutAServerThatHasLeftIsIgnored(t *testing.T) {
 	live := list(t, limits, 1)
 	fail(live, "gone", 5)
-	live.Began("gone")
+	live.Began("gone", time.Now())
 	if all := known(live); all != "s1:serving" {
 		t.Errorf("known %q, want only s1", all)
 	}
