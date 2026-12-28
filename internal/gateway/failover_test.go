@@ -6,7 +6,9 @@ package gateway_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -59,6 +61,13 @@ func TestReplyCutOffAfterTextIsCarriedOnByAnotherServer(t *testing.T) {
 			h.wantMetric(t, `gateway_server_failures_total{server="s1"} 1`)
 			h.wantMetric(t, `gateway_reply_resumes_total{source="laptop"} 1`)
 			h.wantMetric(t, `gateway_output_tokens_total{source="laptop"} 5`)
+			// The two tokens handed to the second server are reply, not
+			// prompt: the prompt counted is the client's own.
+			var asked openai.ChatRequest
+			if err := json.Unmarshal([]byte(streamed), &asked); err != nil {
+				t.Fatal(err)
+			}
+			h.wantMetric(t, fmt.Sprintf(`gateway_prompt_tokens_total{source="laptop"} %d`, tokens.Rough{}.PromptTokens(asked)))
 			h.wantMetric(t, `gateway_time_to_first_token_seconds_count{source="laptop"} 1`)
 			if n := h.dead.count(); n != 0 {
 				t.Errorf("a reply that was carried on left %d dead letters, want 0", n)
@@ -193,6 +202,24 @@ func TestCarriedOnReplyKeepsToTheClientsCap(t *testing.T) {
 	}
 }
 
+// The server dies when the client's cap is used up and before it has said
+// so. The next server is asked for one token, never for none: a server
+// refuses a cap of zero, and the client would get an error for a reply it
+// already holds.
+func TestCarriedOnReplyWithItsCapUsedUpAsksForOneTokenNotNone(t *testing.T) {
+	const body = `{"model":"fake-model","stream":true,"max_tokens":2,"messages":[{"role":"user","content":"hello"}]}`
+	h := start(t, retrying, plays(cut, opening, token("tok0 "), token("tok1 ")), healthy(10))
+
+	resp := h.chat(t, context.Background(), body)
+	got := readStream(t, resp.Body)
+	if !got.done || got.failure != nil || got.finish != "length" {
+		t.Errorf("got finish=%q done=%v failure=%+v, want the reply finished by the cap", got.finish, got.done, got.failure)
+	}
+	if asks := h.asks(1); len(asks) != 1 || !strings.Contains(asks[0], `"max_tokens":1,`) {
+		t.Errorf("the second server was asked %v, want one request with max_tokens 1", asks)
+	}
+}
+
 // The token counts at the end of a reply come from the last server, which
 // counts the text it was handed as prompt. The client must be told counts
 // for the whole reply: every token of it under "completion", and the prompt
@@ -220,6 +247,72 @@ func TestCarriedOnReplyReportsTokenCountsForTheWholeReply(t *testing.T) {
 		t.Errorf("the client was told %+v, want 5 reply tokens, %d prompt tokens and their sum", *u, prompt)
 	}
 	h.wantMetric(t, `gateway_output_tokens_total{source="laptop"} 5`)
+}
+
+// thought is one event of reasoning. Some servers send it under the older
+// name, reasoning_content.
+func thought(name, text string) string {
+	return `{"choices":[{"index":0,"delta":{"` + name + `":"` + text + `"},"finish_reason":null}]}`
+}
+
+// The thoughts of a try that died thinking were sent to the client and are
+// handed to no server: the next try thinks again. So they are part of what
+// the reply cost, and no part of what the last server read. Here the first
+// server dies after 2 thoughts, the second thinks 3 and dies after 2 words,
+// and the third is handed those 3 thoughts and 2 words and adds one word.
+// It counts the 5 tokens it was handed as prompt, as a real server does.
+func TestTokenCountsLeaveOutThoughtsThatWereThrownAway(t *testing.T) {
+	const body = `{"model":"fake-model","stream":true,"max_tokens":20,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hello"}]}`
+	counts := func(prompt int) string {
+		return `{"id":"r3","choices":[],"usage":{"prompt_tokens":` + strconv.Itoa(prompt) + `,"completion_tokens":1,"total_tokens":` + strconv.Itoa(prompt+1) + `}}`
+	}
+	diesThinking := plays(cut, opening, thought("reasoning", "a "), thought("reasoning", "b "))
+	diesWriting := plays(cut, opening, thought("reasoning_content", "c "), thought("reasoning_content", "d "), thought("reasoning_content", "e "), token("one "), token("two "))
+	for name, c := range map[string]struct {
+		lastCounts           int // prompt tokens the last server reports
+		prompt, reply, total int // what the client must be told
+	}{
+		"a prompt of 100 tokens": {lastCounts: 105, prompt: 100, reply: 8, total: 108},
+		// A server that counts less than it was handed must not make
+		// the client's prompt count negative.
+		"a server that reports fewer tokens than it was handed": {lastCounts: 3, prompt: 0, reply: 8, total: 6},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := start(t, retrying, diesThinking, diesWriting, plays(finish, opening, token("three "), stopped, counts(c.lastCounts), openai.Done))
+
+			resp := h.chat(t, context.Background(), body)
+			got := readStream(t, resp.Body)
+			if got.text != "one two three " || got.reasoning != "a b c d e " || !got.done || got.failure != nil {
+				t.Fatalf("got reasoning %q text %q done=%v failure=%+v, want both tries' thoughts, the text once and [DONE]", got.reasoning, got.text, got.done, got.failure)
+			}
+			if u := got.usage; u == nil || u.PromptTokens != c.prompt || u.CompletionTokens != c.reply || u.TotalTokens != c.total {
+				t.Errorf("the client was told %+v, want prompt %d, reply %d (2 thoughts thrown away, 3 thoughts, 3 words) and total %d", u, c.prompt, c.reply, c.total)
+			}
+
+			// The third server is handed the thoughts that led to the
+			// text, read under either name, and what is left of the cap
+			// after the 5 tokens handed over. The thoughts thrown away
+			// do not use the cap up.
+			asks := h.asks(2)
+			if len(asks) != 1 {
+				t.Fatalf("the third server was asked %d times, want 1", len(asks))
+			}
+			wantCarriedOn(t, asks[0], "one two ", "c d e ")
+			if !strings.Contains(asks[0], `"max_tokens":15`) {
+				t.Errorf("the third server was asked %s, want max_tokens lowered from 20 to 15", asks[0])
+			}
+			// The waiting line is told the same: the third try reads 5
+			// tokens more than the first and may add 15.
+			tries := h.line.tries()
+			if len(tries) != 3 || tries[1].PromptTokens != tries[0].PromptTokens || tries[1].MaxOutputTokens != 20 ||
+				tries[2].PromptTokens != tries[0].PromptTokens+5 || tries[2].MaxOutputTokens != 15 {
+				t.Errorf("the waiting line was asked for %+v, want the second try like the first, and the third with 5 more prompt tokens and a cap of 15", tries)
+			}
+			h.wantIdle(t)
+			h.wantMetric(t, `gateway_prompt_tokens_total{source="laptop"} `+strconv.Itoa(c.prompt))
+			h.wantMetric(t, `gateway_output_tokens_total{source="laptop"} 8`)
+		})
+	}
 }
 
 // A model that thinks before it answers sends its thoughts first. If the
@@ -388,6 +481,42 @@ func TestServerDyingInTheMiddleOfAToolCallIsCarriedOnFromTheText(t *testing.T) {
 				t.Fatalf("the second server was asked %d times, want 1", len(asks))
 			} else {
 				wantCarriedOn(t, asks[0], fakeserver.Reply(2), "")
+			}
+			h.wantIdle(t)
+			h.wantMetric(t, `gateway_requests_total{outcome="completed",source="laptop"} 1`)
+		})
+	}
+}
+
+// The server that carries the reply on dies inside the tool call as well.
+// Its pieces of the call must be held like the first server's: the client
+// has none of them when it dies, and gets the call once, whole, from the
+// third server.
+func TestServerThatCarriesOnAndDiesInsideTheToolCallShowsTheClientNoneOfIt(t *testing.T) {
+	first := plays(cut, opening, token("I will read it. "), callNamed, callFirst)
+	for how, second := range map[string]http.Handler{
+		"is cut off":                        plays(cut, opening, callNamed, callFirst),
+		"reports a failure and then [DONE]": plays(finish, opening, callNamed, callFirst, engineDied, openai.Done),
+		"goes silent":                       plays(hang, opening, callNamed, callFirst),
+	} {
+		t.Run(how, func(t *testing.T) {
+			h := start(t, retrying, first, second, plays(finish, opening, callNamed, callFirst, callSecond, callDone, openai.Done))
+
+			resp := h.chat(t, context.Background(), streamed)
+			got := readStream(t, resp.Body)
+			if got.text != "I will read it. " || !got.done || got.failure != nil {
+				t.Errorf("got text %q done=%v failure=%+v, want the text once and [DONE]", got.text, got.done, got.failure)
+			}
+			wantOneCall(t, got, "call_1", "read_file", `{"path":"a.go"}`)
+			if got.events != 7 { // opening, text, 3 pieces, finish, [DONE]
+				t.Errorf("the client saw %d events, want the 7 of one clean reply", got.events)
+			}
+			for i := 1; i <= 2; i++ {
+				if asks := h.asks(i); len(asks) != 1 {
+					t.Errorf("server %d was asked %d times, want 1", i+1, len(asks))
+				} else {
+					wantCarriedOn(t, asks[0], "I will read it. ", "")
+				}
 			}
 			h.wantIdle(t)
 			h.wantMetric(t, `gateway_requests_total{outcome="completed",source="laptop"} 1`)
@@ -622,6 +751,66 @@ func TestClientLeavingWhileAReplyWaitsToBeCarriedOnHoldsNothing(t *testing.T) {
 	h.wantMetric(t, `gateway_requests_total{outcome="canceled",source="laptop"} 1`)
 	if n := h.tries(1); n != 0 {
 		t.Errorf("the second server was tried %d times after the client left, want 0", n)
+	}
+	if n := h.dead.count(); n != 0 {
+		t.Errorf("a client going away produced %d dead letters, want 0", n)
+	}
+}
+
+// A server that answers the request to write on with a whole, unstreamed
+// reply has not done what was asked. Its answer must not be written into
+// the stream the client is reading. It counts as a failed try, and the next
+// server carries the reply on.
+func TestUnstreamedAnswerToARequestToWriteOnIsNotPassedToTheClient(t *testing.T) {
+	whole := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"r2","choices":[{"index":0,"message":{"role":"assistant","content":"something else"},"finish_reason":"stop"}]}`))
+	})
+	h := start(t, retrying, fake(fakeserver.Behavior{ReplyTokens: 5, DropAfterTokens: 2}), whole, healthy(5))
+
+	resp := h.chat(t, context.Background(), streamed)
+	got := readStream(t, resp.Body)
+	if got.text != fakeserver.Reply(5) || !got.done || got.failure != nil || got.events != 8 {
+		t.Errorf("got %d events, text %q done=%v failure=%+v, want the 8 events of one clean reply", got.events, got.text, got.done, got.failure)
+	}
+	h.wantIdle(t)
+	h.wantMetric(t, `gateway_server_failures_total{server="s2"} 1`)
+	h.wantMetric(t, `gateway_requests_total{outcome="completed",source="laptop"} 1`)
+}
+
+// The client goes away while another server is carrying its reply on. That
+// is the client's doing, as it is on a first try: the request counts as
+// canceled, and the server that was writing is not counted as failed.
+func TestClientLeavingDuringACarriedOnReplyIsNotHeldAgainstTheServer(t *testing.T) {
+	patient := retrying
+	patient.IdleTimeout = time.Minute
+	h := start(t, patient, fake(fakeserver.Behavior{ReplyTokens: 5, DropAfterTokens: 2}), plays(hang, opening, token("tok2 ")), healthy(5))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	resp := h.chat(t, ctx, streamed)
+	events := openai.NewEventReader(resp.Body)
+	var got stream
+	for range 4 { // the opening, two tokens of the first try and one of the second
+		data, err := events.Next()
+		if err != nil {
+			t.Fatalf("reading the reply: %v", err)
+		}
+		got.add(t, data)
+	}
+	if got.text != fakeserver.Reply(3) {
+		t.Fatalf("got %q, want three tokens, the third from the second server", got.text)
+	}
+
+	cancel()
+
+	h.wantIdle(t)
+	h.wantMetric(t, `gateway_requests_total{outcome="canceled",source="laptop"} 1`)
+	if page, _ := h.get("/metrics"); strings.Contains(page, `gateway_server_failures_total{server="s2"}`) {
+		t.Error("the server that was carrying the reply on was counted as failed when the client left")
+	}
+	if n := h.tries(2); n != 0 {
+		t.Errorf("the third server was tried %d times after the client left, want 0", n)
 	}
 	if n := h.dead.count(); n != 0 {
 		t.Errorf("a client going away produced %d dead letters, want 0", n)

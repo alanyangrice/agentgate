@@ -360,6 +360,7 @@ var retrying = knobs{MaxAttempts: 3, RetryBackoff: 40 * time.Millisecond, IdleTi
 type harness struct {
 	url  string
 	dead *deadLetters
+	line *inOrder // the waiting line, which notes what each try asked it for
 
 	mu     sync.Mutex
 	asked  []int      // requests each server has received
@@ -404,6 +405,7 @@ func start(t *testing.T, k knobs, upstreams ...http.Handler) *harness {
 		}
 		servers = append(servers, core.Server{ID: core.ServerID(fmt.Sprintf("s%d", i+1)), URL: ts.URL, Slots: 1, CacheTokens: 10_000})
 	}
+	h.line = &inOrder{Admitter: admission.NewMemory(registry.Static(servers), admission.Policy{ReplyReserveTokens: 100, Headroom: 0.1}), servers: servers, limit: k.Admits}
 	keys, err := auth.NewKeyring(map[string]core.Source{"key": {Name: "laptop", Priority: core.Interactive}})
 	if err != nil {
 		t.Fatal(err)
@@ -411,7 +413,7 @@ func start(t *testing.T, k knobs, upstreams ...http.Handler) *harness {
 	reg := prometheus.NewRegistry()
 	gw := httptest.NewUnstartedServer(gateway.New(gateway.Deps{
 		Keys:         keys,
-		Admitter:     &inOrder{Admitter: admission.NewMemory(registry.Static(servers), admission.Policy{ReplyReserveTokens: 100, Headroom: 0.1}), servers: servers, limit: k.Admits},
+		Admitter:     h.line,
 		DeadLetters:  h.dead,
 		Estimator:    tokens.Rough{},
 		Metrics:      metrics.New(reg),
@@ -445,10 +447,19 @@ type inOrder struct {
 	limit   int // how many tries get a server, if above 0 (knobs.Admits)
 	mu      sync.Mutex
 	granted int
+	asked   []admission.Request // what each try asked the line for, in order
+}
+
+// tries is what each try of the requests so far asked the line for.
+func (a *inOrder) tries() []admission.Request {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.asked)
 }
 
 func (a *inOrder) Admit(ctx context.Context, req admission.Request) (admission.Lease, error) {
 	a.mu.Lock()
+	a.asked = append(a.asked, req)
 	a.granted++
 	out := a.limit > 0 && a.granted > a.limit
 	a.mu.Unlock()
@@ -613,6 +624,17 @@ func (s *stream) add(t *testing.T, data []byte) {
 	if err := json.Unmarshal(data, &event); err != nil {
 		t.Errorf("stream event is not JSON: %q", data)
 		return
+	}
+	// Reasoning also arrives under an older name, which clients read too.
+	var older struct {
+		Choices []struct {
+			Delta struct {
+				Reasoning string `json:"reasoning_content"`
+			} `json:"delta"`
+		} `json:"choices"`
+	}
+	if json.Unmarshal(data, &older) == nil && len(older.Choices) > 0 {
+		s.reasoning += older.Choices[0].Delta.Reasoning
 	}
 	if event.Error != nil {
 		s.failure = event.Error
