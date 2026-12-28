@@ -87,12 +87,38 @@ func TestParse(t *testing.T) {
 	if got := cfg.Keys["k-swarm"]; got != (core.Source{Name: "swarm", Priority: core.Background}) {
 		t.Errorf("swarm key (from the environment) maps to %+v", got)
 	}
-	// retry_backoff is not in the file, so it gets its default.
-	if cfg.Upstream != (Upstream{MaxAttempts: 5, RetryBackoff: 250 * time.Millisecond, IdleTimeout: 90 * time.Second}) {
-		t.Errorf("upstream: %+v", cfg.Upstream)
+	// Only max_attempts and idle_timeout are in the file. The rest get
+	// their defaults.
+	want := Upstream{
+		MaxAttempts: 5, RetryBackoff: 250 * time.Millisecond, IdleTimeout: 90 * time.Second,
+		StallTimeout: 30 * time.Second, SetAsideAfter: 3, SetAsideFor: 5 * time.Second,
+	}
+	if cfg.Upstream != want {
+		t.Errorf("upstream: %+v, want %+v", cfg.Upstream, want)
 	}
 	if len(cfg.Servers) != 1 || cfg.Servers[0] != (core.Server{ID: "s1", URL: "http://localhost:9001", Slots: 4, CacheTokens: 100000}) {
 		t.Errorf("servers: %+v", cfg.Servers)
+	}
+}
+
+func TestParseFailoverSettings(t *testing.T) {
+	text := strings.Replace(valid, "idle_timeout: 90s", "idle_timeout: 90s, stall_timeout: 10s, set_aside_after: 5, set_aside_for: 30s", 1)
+	cfg, err := Parse([]byte(text), env(map[string]string{"SWARM_KEY": "k-swarm"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if up := cfg.Upstream; up.StallTimeout != 10*time.Second || up.SetAsideAfter != 5 || up.SetAsideFor != 30*time.Second {
+		t.Errorf("upstream: %+v, want the three settings as written", up)
+	}
+
+	// The limit on silence in mid-reply is never the longer of the two:
+	// it exists to be shorter than the one that allows for a long prompt.
+	text = strings.Replace(valid, "idle_timeout: 90s", "idle_timeout: 5s", 1)
+	if cfg, err = Parse([]byte(text), env(map[string]string{"SWARM_KEY": "k-swarm"})); err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Upstream.StallTimeout; got != 5*time.Second {
+		t.Errorf("with idle_timeout 5s and no stall_timeout, stall_timeout is %v, want 5s", got)
 	}
 }
 
@@ -113,6 +139,9 @@ func TestParseRejects(t *testing.T) {
 		{"a misspelled setting", "listen:", "lisen:", swarmKey, "lisen"},
 		{"more tries than makes sense", "max_attempts: 5", "max_attempts: 50", swarmKey, "max_attempts"},
 		{"a time without a unit", "idle_timeout: 90s", "idle_timeout: 90", swarmKey, "time.Duration"},
+		{"a negative limit on silence in mid-reply", "idle_timeout: 90s", "idle_timeout: 90s, stall_timeout: -1s", swarmKey, "stall_timeout"},
+		{"a negative number of failures before a server is set aside", "idle_timeout: 90s", "idle_timeout: 90s, set_aside_after: -1", swarmKey, "set_aside_after"},
+		{"a negative time aside", "idle_timeout: 90s", "idle_timeout: 90s, set_aside_for: -5s", swarmKey, "set_aside_for"},
 		{"no server and no way to register one", `servers:
   - {id: s1, url: "http://localhost:9001", slots: 4, cache_tokens: 100000}`, "", swarmKey, "registration.key"},
 		{"a server key that is also a source's key", "models:", "registration: {key: k-laptop}\nmodels:", swarmKey, "already used by a source"},
