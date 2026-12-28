@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/alanyangrice/agentgate/internal/fakeserver"
+	"github.com/redis/go-redis/v9"
 )
 
 // Scenario 1. A model server dies while replies are streaming from it and
@@ -218,4 +220,170 @@ func TestGatewayToldServersHaveTwiceTheirMemory(t *testing.T) {
 	if stats.Preemptions == 0 {
 		t.Error("with twice the true memory size no request was preempted, so this test shows nothing")
 	}
+}
+
+// Scenario 9. Every model server fails every request.
+//
+// What must hold: the client is plainly told the request failed, and the
+// request is kept as exactly one dead letter that says how many times it
+// was tried.
+func TestRequestThatAlwaysFailsIsKeptAsADeadLetter(t *testing.T) {
+	addr, rdb := testRedis(t)
+	c := start(t, setup{servers: 2, slots: 2, redis: fmt.Sprintf("redis://%s/%d", addr, redisDB), leaseSeconds: 2})
+	c.behaveAll(fakeserver.Behavior{FailStatus: http.StatusInternalServerError})
+
+	r := c.chat(context.Background(), laptopKey, "hello")
+	t.Logf("the client saw: %v", r)
+	if !r.failedCleanly() || r.status != http.StatusBadGateway {
+		t.Errorf("the client saw %v, want a plain 502", r)
+	}
+	tries := c.stats(c.fakes[0]).Refused + c.stats(c.fakes[1]).Refused
+	t.Logf("the model servers were asked %d times", tries)
+
+	var letters []redis.XMessage
+	c.eventually("the request is in the dead-letter stream", func() bool {
+		letters, _ = rdb.XRange(context.Background(), "gateway:dead_letters", "-", "+").Result()
+		return len(letters) > 0
+	})
+	if len(letters) != 1 {
+		t.Fatalf("%d dead letters, want exactly 1: %+v", len(letters), letters)
+	}
+	letter := letters[0].Values
+	t.Logf("the dead letter: %v", letter)
+	if letter["request_id"] != r.id || letter["source"] != "laptop" || letter["attempts"] != fmt.Sprint(tries) {
+		t.Errorf("the dead letter is %v, want request %s from laptop with %d attempts", letter, r.id, tries)
+	}
+	c.wantNothingHeld()
+}
+
+// Scenario 10. Redis stops while requests are running and more keep
+// arriving, and later comes back.
+//
+// What must hold: replies already streaming finish whole, new requests
+// are still served, the operator's view of the line still works, and
+// nothing is left held once the load ends.
+func TestRedisStoppedUnderLoad(t *testing.T) {
+	const replyTokens = 100
+	addr, _ := testRedis(t)
+	redisLink, url := linkTo(t, addr)
+	c := start(t, setup{servers: 2, slots: 2, redis: url, leaseSeconds: 2})
+	c.behaveAll(fakeserver.Behavior{ReplyTokens: replyTokens, TokensPerSecond: 100}) // 1 second a reply
+
+	t.Log("8 clients ask at once: 4 replies stream, 4 requests wait")
+	before := c.chatAll(context.Background(), 8, laptopKey, "before")
+	c.eventually("four replies have started and four requests wait", func() bool {
+		snap, err := c.line()
+		return err == nil && snap.Waiting == 4 && c.counted("gateway_time_to_first_token_seconds_count") == 4
+	})
+
+	t.Log("Redis stops")
+	redisLink.cut()
+	t.Log("8 more clients ask while Redis is down")
+	during := c.chatAll(context.Background(), 8, laptopKey, "during")
+	if _, err := c.line(); err != nil {
+		t.Errorf("the gateway's view of the line while Redis is down: %v, want it to answer", err)
+	}
+	for _, r := range c.collect(before, 8, 30*time.Second) {
+		if !r.whole(replyTokens) {
+			t.Errorf("a request from before Redis stopped: %v, want a whole reply", r)
+		}
+	}
+	for _, r := range c.collect(during, 8, 30*time.Second) {
+		if !r.whole(replyTokens) {
+			t.Errorf("a request sent while Redis was down: %v, want a whole reply", r)
+		}
+	}
+	t.Log("all 16 replies arrived whole")
+	c.wantNothingHeld()
+
+	t.Log("Redis comes back")
+	redisLink.restore()
+	if r := c.chat(context.Background(), laptopKey, "after"); !r.whole(replyTokens) {
+		t.Errorf("a request after Redis came back: %v, want a whole reply", r)
+	}
+	c.wantNothingHeld()
+}
+
+// Scenario 11. A swarm of 20 requests fills every slot it may take, and a
+// person then asks a short question.
+//
+// What must hold: the person does not wait behind the swarm, and the swarm
+// still finishes.
+func TestPersonAsksWhileSwarmFillsTheServers(t *testing.T) {
+	const swarm, swarmTokens = 20, 100
+	c := start(t, setup{servers: 2, slots: 2, interactiveSlots: 1})
+	c.behaveAll(fakeserver.Behavior{ReplyTokens: swarmTokens, TokensPerSecond: 100}) // 1 second a swarm reply
+
+	t.Logf("%d swarm requests arrive at once, each a 1-second reply, for 4 slots", swarm)
+	swarmReplies := c.chatAll(context.Background(), swarm, swarmKey, "a long task")
+	c.eventually("the swarm holds every slot it may take and the rest of it waits", func() bool {
+		snap, err := c.line()
+		return err == nil && snap.Waiting == swarm-3 && c.counted("gateway_time_to_first_token_seconds_count") == 3
+	})
+
+	t.Log("a person asks a question with a short answer")
+	person := c.ask(context.Background(), laptopKey, "a quick question", 5)
+	snap, _ := c.line()
+	t.Logf("the person saw: %v, with %d swarm requests still waiting", person, snap.Waiting)
+	if !person.whole(5) {
+		t.Errorf("the person saw %v, want a whole reply", person)
+	}
+	// Placeholder for "promptly" (docs/open-questions.md): sooner than
+	// one swarm reply takes, so the person waited for no swarm request
+	// to finish.
+	if person.took > time.Second {
+		t.Errorf("the person waited %v, want less than the 1 second one swarm reply takes", person.took)
+	}
+
+	for _, r := range c.collect(swarmReplies, swarm, 60*time.Second) {
+		if !r.whole(swarmTokens) {
+			t.Errorf("a swarm request: %v, want a whole reply", r)
+		}
+	}
+	t.Logf("the swarm finished: all %d replies arrived", swarm)
+	c.wantNothingHeld()
+}
+
+// Scenario 12. The gateway is killed while it holds slots that are
+// recorded in Redis, and is started again.
+//
+// What must hold: the dead gateway's slots stay taken until their lease
+// runs out, so nothing is double-booked, and then free themselves with no
+// one's help. A request that arrives in between waits and is then served.
+func TestGatewayKilledWhileItsSlotsAreInRedis(t *testing.T) {
+	const lease = 2 * time.Second
+	addr, _ := testRedis(t)
+	c := start(t, setup{servers: 2, slots: 2, redis: fmt.Sprintf("redis://%s/%d", addr, redisDB), leaseSeconds: int(lease.Seconds())})
+	c.behaveAll(fakeserver.Behavior{ReplyTokens: 100_000, TokensPerSecond: 100}) // far longer than the test
+
+	t.Log("4 clients fill every slot")
+	c.chatAll(context.Background(), 4, laptopKey, "hello")
+	c.eventually("every slot is taken", func() bool { return c.counted("gateway_time_to_first_token_seconds_count") == 4 })
+
+	c.kill(c.gateway)
+	c.restartGateway()
+	taken := func() int {
+		snap, _ := c.line()
+		n := 0
+		for _, u := range snap.Servers {
+			n += u.SlotsInUse
+		}
+		return n
+	}
+	c.eventually("the restarted gateway sees the dead gateway's 4 slots as taken", func() bool { return taken() == 4 })
+	t.Log("the restarted gateway sees 4 slots taken, though it is running nothing")
+
+	r := c.ask(context.Background(), laptopKey, "hello again", 5)
+	t.Logf("a request sent then: %v", r)
+	if !r.whole(5) {
+		t.Errorf("a request sent after the restart: %v, want a whole reply once a lease runs out", r)
+	}
+	// The lease had more than a second left when the request was sent.
+	if r.took < 300*time.Millisecond {
+		t.Errorf("the request was served after %v, want it to wait for the dead gateway's lease to run out", r.took)
+	}
+	if r.took > lease+3*time.Second {
+		t.Errorf("the request waited %v, want it served soon after the %v lease ran out", r.took, lease)
+	}
+	c.wantNothingHeld()
 }
