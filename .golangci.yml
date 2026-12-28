@@ -1,6 +1,12 @@
 version: "2"
 linters:
   default: standard
+  enable:
+    # A switch over a type with a fixed set of values, such as a priority
+    # or an outcome, must name every value. Adding a value then fails the
+    # build wherever it has not been thought about, and a default branch
+    # does not count as having thought about it.
+    - exhaustive
   settings:
     errcheck:
       exclude-functions:
