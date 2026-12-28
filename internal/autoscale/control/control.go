@@ -62,11 +62,21 @@ type Controller struct {
 	client   *http.Client
 	log      *slog.Logger
 
-	tracker  autoscale.Tracker
-	known    map[autoscale.ConversationID]sighting
-	mem      autoscale.Memory
-	since    map[core.ServerID]stamp
-	idle     map[core.ServerID]time.Time // since when a draining server has shown nothing running
+	tracker autoscale.Tracker
+	known   map[autoscale.ConversationID]sighting
+	mem     autoscale.Memory
+	// What is remembered about each server between looks. A look that
+	// could not see every gateway learns nothing about what a running
+	// server is doing, so it changes none of this except to note a
+	// process the pool says has gone or has appeared. All of it is
+	// dropped while another autoscaler is in charge: what this one last
+	// saw is then out of date, and acting on it could stop a healthy
+	// server.
+	since   map[core.ServerID]stamp     // the state it was last seen in
+	watch   map[core.ServerID]stamp     // see watched
+	started map[core.ServerID]time.Time // when this autoscaler started it, until it is seen ready
+	// startups are how long the last starts took, from the step that
+	// started the server to the look that first saw it ready.
 	startups []time.Duration
 	spent    autoscale.Dollars
 	billed   time.Time // when the bill was last added to
@@ -95,10 +105,11 @@ func New(cfg autoscale.Config, rule autoscale.Rule, opt Options, p *pool.Local, 
 	}
 	return &Controller{
 		cfg: cfg, rule: rule, opt: opt, pool: p, gateways: gateways, lease: lease, log: log,
-		client: &http.Client{Timeout: 3 * time.Second},
-		known:  map[autoscale.ConversationID]sighting{},
-		since:  map[core.ServerID]stamp{},
-		idle:   map[core.ServerID]time.Time{},
+		client:  &http.Client{Timeout: 3 * time.Second},
+		known:   map[autoscale.ConversationID]sighting{},
+		since:   map[core.ServerID]stamp{},
+		watch:   map[core.ServerID]stamp{},
+		started: map[core.ServerID]time.Time{},
 	}, nil
 }
 
@@ -109,15 +120,18 @@ type Status struct {
 	// Redis cannot say who does. Then nothing below is filled in.
 	Acting bool `json:"acting"`
 	// Stale means a gateway did not answer, so nothing was changed.
-	Stale   bool           `json:"stale"`
-	Want    int            `json:"want"`
-	Need    int            `json:"need"`
-	Reason  string         `json:"reason"`
-	Note    string         `json:"note"`
-	Waiting int            `json:"waiting"`
-	Agents  int            `json:"agents"`
-	Spent   float64        `json:"spent_dollars"`
-	Servers []ServerStatus `json:"servers"`
+	Stale   bool    `json:"stale"`
+	Want    int     `json:"want"`
+	Need    int     `json:"need"`
+	Reason  string  `json:"reason"`
+	Note    string  `json:"note"`
+	Waiting int     `json:"waiting"`
+	Agents  int     `json:"agents"`
+	Spent   float64 `json:"spent_dollars"`
+	// StartupSeconds is how long a server is taken to need to start: the
+	// average of the last starts that were timed, or the configured guess.
+	StartupSeconds float64        `json:"startup_seconds"`
+	Servers        []ServerStatus `json:"servers"`
 	// Steps are what this look asked for. A step that failed is asked
 	// for again at the next look.
 	Steps []StepStatus `json:"steps"`
@@ -166,11 +180,16 @@ func (c *Controller) step(ctx context.Context, now time.Time) Status {
 	if c.lease != nil {
 		var err error
 		if until, err = c.lease.Hold(ctx); err != nil || until.IsZero() {
-			// Standing by. What was remembered about the load is
-			// dropped, so that an autoscaler that takes over later
-			// starts as a new one does: it removes nothing until it
-			// has watched a whole quiet period itself.
+			// Standing by. What was remembered about the load and
+			// about each server is dropped, so that an autoscaler that
+			// takes over later starts as a new one does: it removes
+			// nothing until it has watched a whole quiet period itself,
+			// and it stops no server on what it saw before the other
+			// one was in charge.
 			c.mem, c.billed = autoscale.Memory{}, time.Time{}
+			clear(c.since)
+			clear(c.watch)
+			clear(c.started)
 			if err != nil {
 				return Status{Problem: err.Error()}
 			}
@@ -197,6 +216,10 @@ func (c *Controller) step(ctx context.Context, now time.Time) Status {
 		}
 		views = append(views, v)
 	}
+	if st.Stale {
+		// A start cannot be timed across a look that could not see.
+		clear(c.started)
+	}
 
 	servers := combine(machines, views)
 	obs := autoscale.Observation{At: now, Stale: st.Stale, Service: c.opt.Service}
@@ -204,23 +227,39 @@ func (c *Controller) step(ctx context.Context, now time.Time) Status {
 	settling := map[core.ServerID]bool{}
 	for i := range servers {
 		s := &servers[i]
-		old, ok := c.since[s.ID]
-		if !ok || old.state != s.State {
-			if ok && old.state == autoscale.Starting && s.State == autoscale.Ready {
-				c.startups = append(c.startups, now.Sub(old.at))
-			}
+		old, known := c.since[s.ID]
+		if st.Stale && s.State != autoscale.Stopped && known && old.state != autoscale.Stopped {
+			// The pool says the server runs, and no gateway could say
+			// what it is doing. It is taken to be doing what it was last
+			// seen doing. Calling it "starting" would count the outage
+			// against the limit on a start.
+			s.State = old.state
+		}
+		if !known || old.state != s.State {
 			old = stamp{s.State, now}
 			c.since[s.ID] = old
 		}
 		s.Since = old.at
+		if at, ok := c.started[s.ID]; ok && s.State != autoscale.Starting {
+			if s.State == autoscale.Ready {
+				c.startups = append(c.startups, now.Sub(at))
+			}
+			delete(c.started, s.ID)
+		}
+
+		seen, watching := c.watched(*s, st.Stale, now)
 		// A server that has been starting for far too long is not
 		// going to make it. It is stopped, and the next look starts one
-		// again if the load still needs it.
-		if !st.Stale && s.State == autoscale.Starting && now.Sub(s.Since) > c.opt.StartTimeout {
-			c.log.Warn("model server did not start in time; stopping it", "server", s.ID, "seconds", now.Sub(s.Since).Seconds())
+		// again if the load still needs it. The same goes for a server
+		// that was serving and that no gateway has heard from since: it
+		// is running and of no use to anyone.
+		if s.State == autoscale.Starting && watching && now.Sub(seen) > c.opt.StartTimeout {
+			c.log.Warn("no gateway has listed the model server as ready for too long; stopping it", "server", s.ID, "seconds", now.Sub(seen).Seconds())
 			st.Steps = append(st.Steps, c.do(ctx, until, "stop a server that did not start", s.ID, func() error { return c.pool.Stop(s.ID) }))
 			s.State, s.Since = autoscale.Stopped, now
 			c.since[s.ID] = stamp{autoscale.Stopped, now}
+			delete(c.watch, s.ID)
+			delete(c.started, s.ID)
 		}
 		// A draining server is not stopped at the first look that shows
 		// nothing running on it. It has to show that for EmptyFor, with
@@ -228,12 +267,7 @@ func (c *Controller) step(ctx context.Context, now time.Time) Status {
 		// Stopping it too soon would lose no reply, because another
 		// server carries a cut reply on, but it would throw away the
 		// work done so far.
-		if s.State != autoscale.Draining || s.Busy > 0 || st.Stale {
-			delete(c.idle, s.ID)
-		} else if _, ok := c.idle[s.ID]; !ok {
-			c.idle[s.ID] = now
-		}
-		if first, ok := c.idle[s.ID]; s.State == autoscale.Draining && now.Sub(s.Since) < c.cfg.DrainDeadline && (!ok || now.Sub(first) < c.opt.EmptyFor) {
+		if s.State == autoscale.Draining && now.Sub(s.Since) < c.cfg.DrainDeadline && (!watching || now.Sub(seen) < c.opt.EmptyFor) {
 			settling[s.ID] = true
 		}
 		obs.Servers = append(obs.Servers, s.Server)
@@ -249,20 +283,63 @@ func (c *Controller) step(ctx context.Context, now time.Time) Status {
 
 	var decision autoscale.Decision
 	decision, c.mem = autoscale.Decide(c.cfg, c.rule, obs, c.mem)
-	where := urls(servers)
-	for _, a := range autoscale.Reconcile(c.cfg, obs.Servers, decision.Want, now) {
-		if a.Step == autoscale.Stop && settling[a.Server] {
-			continue
+	var actions []autoscale.Action
+	switch {
+	case !st.Stale:
+		for _, a := range autoscale.Reconcile(c.cfg, obs.Servers, decision.Want, now) {
+			if a.Step != autoscale.Stop || !settling[a.Server] {
+				actions = append(actions, a)
+			}
 		}
-		st.Steps = append(st.Steps, c.do(ctx, until, a.Step.String(), a.Server, func() error { return c.act(ctx, a, where[a.Server]) }))
+	case decision.Reason == autoscale.CapReached:
+		// The one thing done without seeing the gateways. The cap is a
+		// promise about money, and a gateway that stays silent must not
+		// keep servers on past it. They cannot be drained and watched,
+		// so they are stopped outright.
+		for _, s := range obs.Servers {
+			if s.State != autoscale.Stopped {
+				actions = append(actions, autoscale.Action{Step: autoscale.Stop, Server: s.ID})
+			}
+		}
+	}
+	where := urls(servers)
+	for _, a := range actions {
+		step := c.do(ctx, until, a.Step.String(), a.Server, func() error { return c.act(ctx, a, where[a.Server]) })
+		if a.Step == autoscale.Start && step.Error == "" {
+			c.started[a.Server] = now
+		}
+		st.Steps = append(st.Steps, step)
 	}
 
 	st.Want, st.Need, st.Reason, st.Note = decision.Want.Int(), decision.Need, decision.Reason.String(), decision.Note
 	st.Waiting, st.Agents, st.Spent = obs.Waiting, len(obs.Agents), float64(c.spent)
+	st.StartupSeconds = obs.Startup.Seconds()
 	for _, s := range obs.Servers {
 		st.Servers = append(st.Servers, ServerStatus{ID: s.ID, State: s.State.String(), SinceSeconds: now.Sub(s.Since).Seconds(), Busy: s.Busy})
 	}
 	return st
+}
+
+// watched reports since when the server has been seen, at every look, in a
+// condition that ends with it being stopped if it lasts: not yet serving,
+// or draining with nothing running. One such reading proves little. A
+// server no gateway lists may only not have been heard yet by a gateway
+// that was itself just started, and a draining server that shows nothing
+// running may have a request on its way. So the reading has to last, and a
+// look that could not see every gateway ends the watch: it starts again at
+// the next look that can.
+func (c *Controller) watched(s seen, stale bool, now time.Time) (since time.Time, ok bool) {
+	lasting := s.State == autoscale.Starting || (s.State == autoscale.Draining && s.Busy == 0)
+	if stale || !lasting {
+		delete(c.watch, s.ID)
+		return time.Time{}, false
+	}
+	w, ok := c.watch[s.ID]
+	if !ok || w.state != s.State {
+		w = stamp{s.State, now}
+		c.watch[s.ID] = w
+	}
+	return w.at, true
 }
 
 // do takes one step, unless the claim to act has run out, and reports how
