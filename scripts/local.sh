@@ -61,6 +61,9 @@ if [ "$mode" = verify ]; then
   # Quick heartbeats and a short limit, so that waiting for a killed server
   # to be dropped does not slow the checks down.
   sed -i "s/drop_after: 3s/drop_after: 2s/" "$work/config.yaml"
+  # Let a request wait for a server when none is listed, for the last check.
+  sed -i "s/# wait_for_server_seconds: 240/wait_for_server_seconds: 30/" "$work/config.yaml"
+  grep -q "^  wait_for_server_seconds: 30" "$work/config.yaml" || { echo "config.example.yaml has no wait_for_server_seconds line to switch on" >&2; exit 1; }
   fake+=(-heartbeat 200ms)
 fi
 if [ "$mode" = load ]; then
@@ -331,5 +334,24 @@ for line in 'outcome="completed",source="laptop"} 6' 'outcome="canceled",source=
     || fail "/metrics has no gateway_requests_total{$line: $(grep ^gateway_requests_total <<<"$metrics")"
 done
 pass "/metrics counts six completed, two canceled and one server_failed request"
+
+# Scaling to zero: every model server is stopped. A request that arrives
+# now waits in line, and the first server to start serves it.
+if [ "$victim" = "$fake1" ]; then last=$fake2; else last=$fake1; fi
+kill -9 "$last" "$fake_pid"; wait "$last" "$fake_pid" 2>/dev/null || true
+none_listed() { ! listed fake-1 && ! listed fake-2; }
+wait_until "no model server is on the gateway's list" none_listed
+chat > "$work/first.txt" & client=$!
+in_line() { local snap; snap="$(snapshot)"; grep -q '"waiting":1' <<<"$snap"; }
+wait_until "the request is counted as waiting" in_line
+sleep 1 # long enough to tell waiting from a slow refusal
+[ ! -s "$work/first.txt" ] || fail "with no model server listed the request was answered at once: $(tail -c 300 "$work/first.txt")"
+start_fake 1 "$f1"
+wait "$client" || true
+out="$(cat "$work/first.txt")"
+grep -q '"content":"tok19 "' <<<"$out" && [ "$(tail -n 1 <<<"$out")" = "data: [DONE]" ] \
+  || fail "a request that waited for the first model server did not get a whole reply; it ends: $(tail -c 300 <<<"$out")"
+wait_until "the slot is free after the reply" idle
+pass "with every model server stopped, a request waits in line and is served whole by the first one to start"
 
 echo "verify: all checks passed"
