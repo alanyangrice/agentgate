@@ -88,6 +88,7 @@ type file struct {
 		PromoteAfterSeconds   int     `yaml:"promote_after_seconds"`
 		SmallPromptTokens     int     `yaml:"small_prompt_tokens"`
 		SmallHeadStartSeconds int     `yaml:"small_head_start_seconds"`
+		WaitForServerSeconds  int     `yaml:"wait_for_server_seconds"`
 	} `yaml:"admission"`
 	Routing struct {
 		PromptTokensPerSecond float64 `yaml:"prompt_tokens_per_second"`
@@ -135,6 +136,7 @@ func Parse(raw []byte, getenv func(string) string) (Config, error) {
 			PromoteAfter:       time.Duration(f.Admission.PromoteAfterSeconds) * time.Second,
 			SmallTokens:        f.Admission.SmallPromptTokens,
 			SmallHeadStart:     time.Duration(f.Admission.SmallHeadStartSeconds) * time.Second,
+			WaitForServer:      time.Duration(f.Admission.WaitForServerSeconds) * time.Second,
 
 			PromptTokensPerSecond: f.Routing.PromptTokensPerSecond,
 			MoveMargin:            f.Routing.MoveMargin,
@@ -166,8 +168,8 @@ func Parse(raw []byte, getenv func(string) string) (Config, error) {
 	if cfg.Admission.ReplyReserveTokens < 0 || cfg.Admission.Headroom < 0 || cfg.Admission.Headroom >= 1 {
 		return Config{}, errors.New("admission: reply_reserve_tokens must be 0 or more and headroom from 0 up to 1")
 	}
-	if a := f.Admission; a.InteractiveSlots < 0 || a.PromoteAfterSeconds < 0 || a.SmallPromptTokens < 0 || a.SmallHeadStartSeconds < 0 {
-		return Config{}, errors.New("admission: interactive_slots, promote_after_seconds, small_prompt_tokens and small_head_start_seconds must be 0 or more")
+	if a := f.Admission; a.InteractiveSlots < 0 || a.PromoteAfterSeconds < 0 || a.SmallPromptTokens < 0 || a.SmallHeadStartSeconds < 0 || a.WaitForServerSeconds < 0 {
+		return Config{}, errors.New("admission: interactive_slots, promote_after_seconds, small_prompt_tokens, small_head_start_seconds and wait_for_server_seconds must be 0 or more")
 	}
 	if f.Routing.PromptTokensPerSecond < 0 || f.Routing.MoveMargin < 0 {
 		return Config{}, errors.New("routing: prompt_tokens_per_second and move_margin must be 0 or more")

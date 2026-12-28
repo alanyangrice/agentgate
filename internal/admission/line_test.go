@@ -232,3 +232,108 @@ func TestARequestCountsThoseAlreadyWaitingForABusyServer(t *testing.T) {
 		t.Errorf("the second request waited behind the first for a, though reading on b was quicker: %v", l)
 	}
 }
+
+// The first request of the day arrives when every server is stopped. It is
+// what makes the autoscaler start one, so it has to still be in line when
+// that server registers.
+func TestARequestThatArrivesBeforeAnyServerIsServedWhenOneRegisters(t *testing.T) {
+	reg := &listing{}
+	line := admission.NewMemory(reg, admission.Policy{ReplyReserveTokens: 100, Headroom: 0.1, WaitForServer: time.Minute})
+	defer func() { _ = line.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	type result struct {
+		id  admission.RequestID
+		on  core.ServerID
+		err error
+	}
+	results := make(chan result, 3)
+	send := func(r admission.Request) {
+		go func() {
+			l, err := line.Admit(ctx, r)
+			if err != nil {
+				results <- result{id: r.ID, err: err}
+				return
+			}
+			results <- result{id: r.ID, on: l.Server().ID}
+			time.Sleep(50 * time.Millisecond) // long enough for the order to show
+			l.Release(admission.Result{Outcome: admission.Completed})
+		}()
+	}
+	waiting := func(n int) {
+		t.Helper()
+		for {
+			s, err := line.Snapshot(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s.Waiting == n {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("%d waiting, want %d", s.Waiting, n)
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+	}
+	swarm := core.Source{Name: "swarm", Priority: core.Background}
+	person := core.Source{Name: "laptop", Priority: core.Interactive}
+
+	// The swarm's request is first in line, a person's is second, and a
+	// third is larger than the server that is about to appear.
+	send(admission.Request{ID: "swarm", Attempt: 1, PromptTokens: 10, Source: swarm})
+	waiting(1)
+	send(admission.Request{ID: "person", Attempt: 1, PromptTokens: 10, Source: person})
+	waiting(2)
+	send(admission.Request{ID: "huge", Attempt: 1, PromptTokens: 5_000, Source: swarm})
+	waiting(3)
+
+	reg.set(core.Server{ID: "a", URL: "http://a", Slots: 1, CacheTokens: 1_000})
+
+	got := map[admission.RequestID]result{}
+	var order []admission.RequestID
+	for range 3 {
+		select {
+		case r := <-results:
+			got[r.id] = r
+			if r.err == nil {
+				order = append(order, r.id)
+			}
+		case <-ctx.Done():
+			t.Fatalf("only %d of 3 requests were answered: %v", len(got), got)
+		}
+	}
+	if !errors.Is(got["huge"].err, admission.ErrTooLarge) {
+		t.Errorf("the request no server can hold got %v, want ErrTooLarge once a server is listed", got["huge"].err)
+	}
+	if got["swarm"].on != "a" || got["person"].on != "a" {
+		t.Fatalf("swarm: %+v, person: %+v; want both served on a", got["swarm"], got["person"])
+	}
+	// The line's order held while there was no server: a person first.
+	if len(order) != 2 || order[0] != "person" {
+		t.Errorf("served in the order %v, want the person first", order)
+	}
+	waiting(0)
+}
+
+// A retry is a new try in the line. If the only server died under the
+// request, the retry finds no server listed, and it is given the whole wait
+// again, though its request is older than that.
+func TestARetryWithNoServerListedWaitsTheFullTime(t *testing.T) {
+	reg := &listing{}
+	line := admission.NewMemory(reg, admission.Policy{ReplyReserveTokens: 100, Headroom: 0.1, WaitForServer: 300 * time.Millisecond})
+	defer func() { _ = line.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err := line.Admit(ctx, admission.Request{ID: "r", Attempt: 2, PromptTokens: 10, Enqueued: start.Add(-time.Hour)})
+	if !errors.Is(err, admission.ErrNoServers) {
+		t.Fatalf("got %v, want ErrNoServers", err)
+	}
+	if waited := time.Since(start); waited < 300*time.Millisecond {
+		t.Errorf("refused after %v, want the full 300ms", waited)
+	}
+}
