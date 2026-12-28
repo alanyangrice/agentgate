@@ -3,6 +3,7 @@ package admission_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
 	"sync"
@@ -634,4 +635,114 @@ func TestTheWaitStartsAgainWhenTheOnlyServerLargeEnoughComesBack(t *testing.T) {
 	// 250 ms were spent the first time. They do not count now.
 	refused(t, "after the large server left again", large, gone, 400*time.Millisecond)
 	running.Release(admission.Result{Outcome: admission.ServerFailed})
+}
+
+// ask is queueSized for a request from the given source. With waiting
+// below zero it does not wait for the request to be counted as in line.
+func ask(t *testing.T, line *admission.Line, id string, tokens int, src core.Source, waiting int) <-chan answer {
+	t.Helper()
+	out := make(chan answer, 1)
+	start := time.Now()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		l, err := line.Admit(ctx, admission.Request{ID: admission.RequestID(id), Attempt: 1, PromptTokens: tokens, Source: src})
+		if err == nil {
+			defer l.Release(admission.Result{Outcome: admission.Completed})
+			time.Sleep(50 * time.Millisecond)
+		}
+		out <- answer{err, time.Since(start)}
+	}()
+	if waiting >= 0 {
+		inLine(t, line, waiting)
+	}
+	return out
+}
+
+// The rule is for every priority. A swarm's requests are background ones,
+// and a stranded one at their head must not hold the swarm back either.
+// This test came from the review of the change.
+func TestAStrandedRequestOfOnePriorityHoldsNobodyOfAnotherBack(t *testing.T) {
+	swarm := core.Source{Name: "swarm", Priority: core.Background}
+	person := core.Source{Name: "laptop", Priority: core.Interactive}
+	for _, c := range []struct{ stranded, behind core.Source }{{swarm, swarm}, {swarm, person}, {person, swarm}, {person, person}} {
+		for _, smallBusy := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s stranded, %s behind, small server busy=%v", c.stranded.Name, c.behind.Name, smallBusy), func(t *testing.T) {
+				reg := &listing{}
+				reg.set(largeServer, smallServer)
+				line := admission.NewMemory(reg, admission.Policy{ReplyReserveTokens: 100, Headroom: 0.1})
+				t.Cleanup(func() { _ = line.Close() })
+				running, err := line.Admit(context.Background(), admission.Request{ID: "running", Attempt: 1, PromptTokens: 5_000, Source: c.stranded})
+				if err != nil || running.Server().ID != largeServer.ID {
+					t.Fatalf("the first large request: lease %v, error %v; want it on the large server", running, err)
+				}
+				var onSmall admission.Lease
+				if smallBusy {
+					if onSmall, err = line.Admit(context.Background(), admission.Request{ID: "on-small", Attempt: 1, PromptTokens: 50, Source: c.behind}); err != nil || onSmall.Server().ID != smallServer.ID {
+						t.Fatalf("the request to fill the small server: lease %v, error %v", onSmall, err)
+					}
+				}
+				large := ask(t, line, "large", 5_000, c.stranded, 1)
+				reg.set(smallServer)
+				time.Sleep(150 * time.Millisecond) // the line has looked at the list
+				// With the small server free they are served at once and
+				// never counted as waiting.
+				n := -1
+				if smallBusy {
+					n = 2
+				}
+				first := ask(t, line, "behind-1", 50, c.behind, n)
+				if smallBusy {
+					n = 3
+				}
+				second := ask(t, line, "behind-2", 50, c.behind, n)
+				if smallBusy {
+					unanswered(t, "behind the busy small server", first, 200*time.Millisecond)
+					onSmall.Release(admission.Result{Outcome: admission.Completed})
+				}
+				served(t, "the first request behind the stranded one", first, time.Second)
+				served(t, "the second request behind the stranded one", second, time.Second)
+				unanswered(t, "the stranded request", large, 300*time.Millisecond)
+				reg.set(largeServer, smallServer)
+				running.Release(admission.Result{Outcome: admission.Completed})
+				served(t, "the large request, once its server is back and free", large, 2*time.Second)
+			})
+		}
+	}
+}
+
+// A request that arrived with nothing listed is checked against the first
+// server to register. Once it has been found to fit, it is a request like
+// any other: if that server leaves, it is given the wait, not refused as
+// too large on the spot.
+func TestARequestThatArrivedWithNoServerIsGivenTheWaitWhenItsServerLeaves(t *testing.T) {
+	reg := &listing{}
+	line := admission.NewMemory(reg, admission.Policy{ReplyReserveTokens: 100, Headroom: 0.1, WaitForServer: 400 * time.Millisecond})
+	t.Cleanup(func() { _ = line.Close() })
+	src := core.Source{Name: "laptop", Priority: core.Interactive}
+	// The first takes the large server's one slot and holds it for the
+	// whole test. The second is found to fit and waits its turn.
+	type held struct {
+		lease admission.Lease
+		err   error
+	}
+	first := make(chan held, 1)
+	go func() {
+		l, err := line.Admit(context.Background(), admission.Request{ID: "first", Attempt: 1, PromptTokens: 5_000, Source: src})
+		first <- held{l, err}
+	}()
+	inLine(t, line, 1)
+	second := ask(t, line, "second", 5_000, src, 2)
+	reg.set(largeServer, smallServer)
+	got := <-first
+	if got.err != nil {
+		t.Fatalf("the first request: %v, want it served by the server that registered", got.err)
+	}
+	defer got.lease.Release(admission.Result{Outcome: admission.Completed})
+	inLine(t, line, 1)
+	time.Sleep(150 * time.Millisecond) // the line has looked again, and found that the second fits
+
+	reg.set(smallServer)
+	gone := time.Now()
+	refused(t, "after the large server left", second, gone, 400*time.Millisecond)
 }
