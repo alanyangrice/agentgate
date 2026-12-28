@@ -46,6 +46,9 @@ type Config struct {
 	// LeaseTTL is how long a gateway's slots stay held in Redis after
 	// the gateway stops renewing them, which is what a crash looks like.
 	LeaseTTL time.Duration
+	// ShutdownTimeout is how long a gateway that is told to stop may take
+	// to finish the requests it has. After it, the ones left are cut.
+	ShutdownTimeout time.Duration
 }
 
 // Upstream says what the gateway does when a model server fails.
@@ -103,9 +106,10 @@ type file struct {
 		PromptTokensPerSecond float64 `yaml:"prompt_tokens_per_second"`
 		MoveMargin            float64 `yaml:"move_margin"`
 	} `yaml:"routing"`
-	MaxBodyBytes int64    `yaml:"max_body_bytes"`
-	Upstream     Upstream `yaml:"upstream"`
-	Redis        struct {
+	MaxBodyBytes    int64         `yaml:"max_body_bytes"`
+	ShutdownTimeout time.Duration `yaml:"shutdown_timeout"`
+	Upstream        Upstream      `yaml:"upstream"`
+	Redis           struct {
 		URL             string `yaml:"url"`
 		LeaseTTLSeconds int    `yaml:"lease_ttl_seconds"`
 	} `yaml:"redis"`
@@ -150,14 +154,21 @@ func Parse(raw []byte, getenv func(string) string) (Config, error) {
 			PromptTokensPerSecond: f.Routing.PromptTokensPerSecond,
 			MoveMargin:            f.Routing.MoveMargin,
 		},
-		RedisURL: f.Redis.URL,
-		LeaseTTL: time.Duration(f.Redis.LeaseTTLSeconds) * time.Second,
+		RedisURL:        f.Redis.URL,
+		LeaseTTL:        time.Duration(f.Redis.LeaseTTLSeconds) * time.Second,
+		ShutdownTimeout: f.ShutdownTimeout,
 	}
 	if cfg.Listen == "" {
 		cfg.Listen = ":8080"
 	}
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = 32 << 20
+	}
+	if cfg.ShutdownTimeout < 0 {
+		return Config{}, errors.New("shutdown_timeout must not be negative")
+	}
+	if cfg.ShutdownTimeout == 0 {
+		cfg.ShutdownTimeout = 30 * time.Second
 	}
 	// The numbers below are placeholders until Alan decides them
 	// (docs/open-questions.md, questions 2 and 9).

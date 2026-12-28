@@ -101,6 +101,23 @@ func TestParse(t *testing.T) {
 	}
 }
 
+func TestParseShutdownTimeout(t *testing.T) {
+	cfg, err := Parse([]byte(valid), env(map[string]string{"SWARM_KEY": "k-swarm"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ShutdownTimeout != 30*time.Second {
+		t.Errorf("with no shutdown_timeout it is %v, want 30s", cfg.ShutdownTimeout)
+	}
+	text := strings.Replace(valid, "models:", "shutdown_timeout: 10m\nmodels:", 1)
+	if cfg, err = Parse([]byte(text), env(map[string]string{"SWARM_KEY": "k-swarm"})); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ShutdownTimeout != 10*time.Minute {
+		t.Errorf("shutdown_timeout is %v, want the 10m that was written", cfg.ShutdownTimeout)
+	}
+}
+
 func TestParseFailoverSettings(t *testing.T) {
 	text := strings.Replace(valid, "idle_timeout: 90s", "idle_timeout: 90s, stall_timeout: 10s, set_aside_after: 5, set_aside_for: 30s", 1)
 	cfg, err := Parse([]byte(text), env(map[string]string{"SWARM_KEY": "k-swarm"}))
@@ -151,6 +168,7 @@ func TestParseRejects(t *testing.T) {
 		{"a negative reading speed", "models:", "routing: {prompt_tokens_per_second: -1}\nmodels:", swarmKey, "prompt_tokens_per_second"},
 		{"a negative number of kept slots", "headroom: 0.1", "headroom: 0.1, interactive_slots: -1", swarmKey, "interactive_slots"},
 		{"a negative wait for a server", "headroom: 0.1", "headroom: 0.1, wait_for_server_seconds: -1", swarmKey, "wait_for_server_seconds"},
+		{"a negative time to stop in", "models:", "shutdown_timeout: -1s\nmodels:", swarmKey, "shutdown_timeout"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

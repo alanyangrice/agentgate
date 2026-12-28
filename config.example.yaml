@@ -3,6 +3,11 @@
 
 listen: ":8080"
 
+# A gateway that is told to stop (Ctrl-C, or a process manager's SIGTERM)
+# first finishes the requests it has, waiting ones included. This is how
+# long that may take. Requests still running after it are cut.
+# shutdown_timeout: 30s
+
 # One gateway key per source. The key says who is asking, and the priority
 # says how urgent that source's requests are: interactive or background.
 # These are the gateway's own keys, not OpenAI or Anthropic keys.
