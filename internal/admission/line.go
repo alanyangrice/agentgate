@@ -150,6 +150,7 @@ type Line struct {
 	turns    map[core.SourceName]uint64 // by source name: the value of turn when it last got a slot
 	turn     uint64
 	caches   map[core.ServerID]*cache // by server ID: what that server is believed to have cached
+	seen     map[uint64]sighting      // by conversation: its latest request
 	// hold is a running average of how many seconds a request holds its
 	// slot, from grant to release. 0 until the first reply has finished.
 	hold float64
@@ -163,6 +164,18 @@ type Line struct {
 	probing bool
 	probes  sync.WaitGroup
 }
+
+// sighting is the latest request of one conversation.
+type sighting struct {
+	prompt int
+	at     time.Time
+}
+
+// rememberFor is how long a conversation is reported after its last
+// request. An autoscaler decides for itself how long a quiet agent still
+// counts, so this only has to be longer than any such time. Half an hour
+// also bounds what the line keeps.
+const rememberFor = 30 * time.Minute
 
 type waiter struct {
 	req     Request
@@ -219,6 +232,7 @@ func newLine(reg registry.Registry, policy Policy, ledger Ledger, every time.Dur
 		held:    make(map[LeaseID]*lease),
 		turns:   make(map[core.SourceName]uint64),
 		caches:  make(map[core.ServerID]*cache),
+		seen:    make(map[uint64]sighting),
 	}
 	go m.run()
 	return m
@@ -231,11 +245,15 @@ func (m *Line) Admit(ctx context.Context, req Request) (Lease, error) {
 		return nil, fmt.Errorf("admission: list servers: %w", err)
 	}
 	need := m.need(req)
-	switch {
-	case len(servers) == 0 && m.policy.WaitForServer <= 0:
-		return nil, ErrNoServers
-	case len(servers) > 0 && !m.fits(servers, need):
+	if len(servers) > 0 && !m.fits(servers, need) {
 		return nil, ErrTooLarge
+	}
+	// The conversation is noted before anything can refuse it for want
+	// of a server. With every server stopped, this note is the only sign
+	// an autoscaler gets that someone is asking.
+	m.note(req, time.Now())
+	if len(servers) == 0 && m.policy.WaitForServer <= 0 {
+		return nil, ErrNoServers
 	}
 	if req.Enqueued.IsZero() {
 		req.Enqueued = time.Now()
@@ -271,6 +289,22 @@ func (m *Line) Admit(ctx context.Context, req Request) (Lease, error) {
 		m.wake()
 	}
 	return nil, err
+}
+
+// note records the latest request of a conversation, and forgets the
+// conversations that have been silent for rememberFor.
+func (m *Line) note(req Request, now time.Time) {
+	if req.Conversation == 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.seen[req.Conversation] = sighting{prompt: req.PromptTokens, at: now}
+	for id, s := range m.seen {
+		if now.Sub(s.at) > rememberFor {
+			delete(m.seen, id)
+		}
+	}
 }
 
 // fits reports whether any of the servers could ever hold a request that
@@ -550,7 +584,21 @@ func (m *Line) Snapshot(ctx context.Context) (Snapshot, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	use := m.usage()
-	snap := Snapshot{Waiting: len(m.waiters), Servers: make([]ServerUsage, 0, len(servers))}
+	now := time.Now()
+	snap := Snapshot{
+		Waiting:       len(m.waiters),
+		Servers:       make([]ServerUsage, 0, len(servers)),
+		Conversations: make([]ConversationSeen, 0, len(m.seen)),
+	}
+	for _, w := range m.waiters {
+		snap.LongestWaitSeconds = max(snap.LongestWaitSeconds, now.Sub(w.joined).Seconds())
+	}
+	for id, s := range m.seen {
+		if age := now.Sub(s.at); age <= rememberFor {
+			snap.Conversations = append(snap.Conversations, ConversationSeen{ID: id, PromptTokens: s.prompt, SecondsSinceSeen: age.Seconds()})
+		}
+	}
+	sort.Slice(snap.Conversations, func(i, j int) bool { return snap.Conversations[i].ID < snap.Conversations[j].ID })
 	for _, s := range servers {
 		snap.Servers = append(snap.Servers, ServerUsage{
 			ID:             s.ID,

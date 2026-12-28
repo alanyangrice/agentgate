@@ -512,6 +512,106 @@ func Run(t *testing.T, newAdmitter Factory) {
 		on(t, next, "b", "a can no longer be holding x, so there is nothing to wait for")
 	})
 
+	t.Run("the snapshot lists each conversation once, with the size of its latest prompt", func(t *testing.T) {
+		a := build(t, one, policy)
+		talk := func(id admission.RequestID, conversation uint64, prompt int) {
+			r := req(id, prompt)
+			r.Conversation = conversation
+			admit(t, a, r).Release(admission.Result{Outcome: admission.Completed})
+		}
+		talk("r1", 7, 50)
+		talk("r2", 3, 20)
+		talk("r3", 7, 80)
+		// A request that names no conversation is not listed.
+		talk("r4", 0, 10)
+
+		s := snapshot(t, a)
+		if len(s.Conversations) != 2 || s.Conversations[0].ID != 3 || s.Conversations[1].ID != 7 {
+			t.Fatalf("conversations are %+v, want 3 and 7 in that order", s.Conversations)
+		}
+		if s.Conversations[0].PromptTokens != 20 || s.Conversations[1].PromptTokens != 80 {
+			t.Errorf("sizes are %+v, want 20 for conversation 3 and 80, its latest, for conversation 7", s.Conversations)
+		}
+		for _, c := range s.Conversations {
+			if c.SecondsSinceSeen < 0 || c.SecondsSinceSeen > 5 {
+				t.Errorf("conversation %d was seen %.1f s ago, want just now", c.ID, c.SecondsSinceSeen)
+			}
+		}
+	})
+
+	t.Run("a conversation is still listed while it sends nothing, and the time since it was seen grows", func(t *testing.T) {
+		a := build(t, one, policy)
+		r := req("r1", 50)
+		r.Conversation = 7
+		admit(t, a, r).Release(admission.Result{Outcome: admission.Completed})
+		time.Sleep(300 * time.Millisecond)
+		s := snapshot(t, a)
+		if len(s.Conversations) != 1 || s.Conversations[0].SecondsSinceSeen < 0.3 {
+			t.Fatalf("conversations are %+v, want conversation 7 seen at least 0.3 s ago", s.Conversations)
+		}
+	})
+
+	t.Run("a request refused for want of a server is still listed as a conversation", func(t *testing.T) {
+		// With every server stopped, this is the only sign that someone
+		// is asking, and an autoscaler starts a server on it.
+		a := build(t, nil, policy)
+		r := req("r1", 50)
+		r.Conversation = 7
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := a.Admit(ctx, r); !errors.Is(err, admission.ErrNoServers) {
+			t.Fatalf("Admit with no servers: %v, want ErrNoServers", err)
+		}
+		if s := snapshot(t, a); len(s.Conversations) != 1 || s.Conversations[0].ID != 7 || s.Conversations[0].PromptTokens != 50 {
+			t.Fatalf("conversations are %+v, want conversation 7 with 50 tokens", s.Conversations)
+		}
+	})
+
+	t.Run("a request too large for every server is not listed as a conversation", func(t *testing.T) {
+		a := build(t, one, policy)
+		r := req("r1", 5000)
+		r.Conversation = 7
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := a.Admit(ctx, r); !errors.Is(err, admission.ErrTooLarge) {
+			t.Fatalf("Admit: %v, want ErrTooLarge", err)
+		}
+		if s := snapshot(t, a); len(s.Conversations) != 0 {
+			t.Fatalf("conversations are %+v, want none: no server could ever hold it", s.Conversations)
+		}
+	})
+
+	t.Run("the longest wait is that of the request in line longest, and zero when nobody waits", func(t *testing.T) {
+		a := build(t, one, policy)
+		if s := snapshot(t, a); s.LongestWaitSeconds != 0 {
+			t.Fatalf("the longest wait is %.2f s with nobody in line, want 0", s.LongestWaitSeconds)
+		}
+		l1 := admit(t, a, req("r1", 10))
+		l2 := admit(t, a, req("r2", 10))
+		// Running requests are not waiting.
+		if s := snapshot(t, a); s.LongestWaitSeconds != 0 {
+			t.Fatalf("the longest wait is %.2f s while both requests run, want 0", s.LongestWaitSeconds)
+		}
+		first := admitAsync(a, req("r3", 10))
+		waitFor(t, a, func(s admission.Snapshot) bool { return s.Waiting == 1 })
+		time.Sleep(300 * time.Millisecond)
+		second := admitAsync(a, req("r4", 10))
+		waitFor(t, a, func(s admission.Snapshot) bool { return s.Waiting == 2 })
+		if s := snapshot(t, a); s.LongestWaitSeconds < 0.3 || s.LongestWaitSeconds > 5 {
+			t.Fatalf("the longest wait is %.2f s, want that of the first in line: at least 0.3 s", s.LongestWaitSeconds)
+		}
+		l1.Release(admission.Result{})
+		l2.Release(admission.Result{})
+		for _, pending := range []<-chan admitted{first, second} {
+			got := <-pending
+			if got.err != nil {
+				t.Fatalf("waiting request: %v", got.err)
+			}
+			got.lease.Release(admission.Result{})
+		}
+		waitFor(t, a, func(s admission.Snapshot) bool { return s.Waiting == 0 && s.LongestWaitSeconds == 0 })
+	})
+
 	t.Run("random load never overfills a server and ends empty", func(t *testing.T) {
 		servers := []core.Server{
 			{ID: "a", URL: "http://a", Slots: 3, CacheTokens: 2000},
@@ -683,6 +783,16 @@ func admitAsyncCtx(ctx context.Context, a admission.Admitter, r admission.Reques
 		ch <- admitted{l, err}
 	}()
 	return ch
+}
+
+// snapshot reads the line's state once.
+func snapshot(t *testing.T, a admission.Admitter) admission.Snapshot {
+	t.Helper()
+	s, err := a.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	return s
 }
 
 // want checks the line's state once it has settled.

@@ -189,8 +189,30 @@ type Result struct {
 type Snapshot struct {
 	// Waiting is how many requests are in line without a slot.
 	Waiting int `json:"waiting"`
+	// LongestWaitSeconds is how long the request that has been in line
+	// longest has waited, and 0 when nobody waits. An autoscaler reads
+	// it: a long wait means the servers that are on are not enough.
+	LongestWaitSeconds float64 `json:"longest_wait_seconds"`
+	// Conversations has one entry per conversation that sent a request
+	// through this line in the last half hour, sorted by ID. An
+	// autoscaler adds up their sizes to see how much memory the agents
+	// need, including agents that are quiet because they are running a
+	// tool. With two gateways each reports only what it saw itself.
+	Conversations []ConversationSeen `json:"conversations"`
 	// Servers has one entry per known server, sorted by ID.
 	Servers []ServerUsage `json:"servers"`
+}
+
+// ConversationSeen is the latest that is known about one conversation.
+type ConversationSeen struct {
+	// ID is Request.Conversation. It is written as a string in JSON,
+	// because a 64-bit number does not survive readers that keep numbers
+	// as floating point.
+	ID uint64 `json:"id,string"`
+	// PromptTokens is the size of the prompt on its latest request.
+	PromptTokens int `json:"prompt_tokens"`
+	// SecondsSinceSeen is how long ago that request joined the line.
+	SecondsSinceSeen float64 `json:"seconds_since_seen"`
 }
 
 // ServerUsage is how full one server is.
