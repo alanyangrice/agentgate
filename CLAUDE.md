@@ -12,6 +12,7 @@ AgentGate is a Go gateway in front of GPU model servers. Read `README.md` for wh
 - `make lint`: gofmt, `go vet`, golangci-lint.
 - `make check`: all of the above. Run it before opening a pull request.
 - `make model`: checks the model of two gateways sharing slots through Redis (`formal/Slots.tla`), in every order of events. Needs Java. Run it after a change to `internal/admission/line.go` or `internal/admission/redisstore`. The `check-slot-model` skill has the steps.
+- `make k8s-verify`: runs everything on a local Kubernetes cluster and checks it from outside (`docs/kubernetes.md`). Needs Docker, kind, kubectl and helm. Run it after a change to `deploy/`, to how a program starts or stops, or to the heartbeat. In a Claude cloud session, set `KIND_CONFIG=deploy/kind-restricted.yaml`.
 - `make redis`, then `make test-redis`: also run the tests that need Redis.
 - `make redis`, then `make verify-redis`: `make verify` through the Redis-backed waiting line.
 

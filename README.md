@@ -23,6 +23,7 @@ This is the skeleton. One request can travel the whole path, and the seams where
 - Prometheus metrics from the first request: queue wait, time to first token, tokens, outcomes.
 - A fake model server whose speed, reply length, memory and failures can be changed while it runs.
 - A k6 load test, and tests that kill the real programs in mid-request.
+- A gateway or a fake model server that is told to stop finishes the requests it has first. With that, the whole thing runs on a local Kubernetes cluster from one Helm chart, the gateway can be replaced under load without dropping a request, and KEDA can scale the model servers down to zero and back ([docs/kubernetes.md](docs/kubernetes.md)).
 
 Not built yet: dashboards. [docs/design.md](docs/design.md) says where each one plugs in.
 
@@ -57,6 +58,7 @@ The keys in `config.example.yaml` are for local use only. For real keys, copy th
 | `make lint` | Formatting, `go vet` and golangci-lint |
 | `make check` | All of the above, as CI runs them |
 | `make model` | Checks the model of two gateways sharing slots, in every order of events. Needs Java, and downloads the TLA+ checker once. About half a minute |
+| `make k8s-verify` | Runs the gateway, Redis and the fake model servers on a Kubernetes cluster on this machine and checks them from outside: probes, config, a pod killed, the gateway replaced under load, KEDA scaling the servers. Needs Docker, kind, kubectl and helm. About six minutes. `make k8s-up` leaves it running, `make k8s-down` deletes it |
 | `make redis` then `make test-redis` | Also runs the tests that need a real Redis (needs Docker) |
 | `make redis` then `make verify-redis` | `make verify` through the Redis-backed waiting line, plus a gateway killed with `kill -9` |
 
@@ -80,8 +82,11 @@ The keys in `config.example.yaml` are for local use only. For real keys, copy th
 | `test/load` | The k6 load test |
 | `scripts/local.sh` | `make run`, `make verify` and `make load` |
 | `scripts/model.sh` | `make model` |
+| `deploy` | The Helm chart, the image and the cluster config for running on Kubernetes |
+| `scripts/k8s.sh` | `make k8s-up`, `make k8s-verify` and `make k8s-down` |
 | `docs/design.md` | How a request flows, the design choices, and who owns what |
 | `docs/autoscaling.md` | The scaling decision, the rules that were compared and what was measured |
+| `docs/kubernetes.md` | What each Kubernetes part does here and what it replaces, how the gateway is replaced without dropping a request, and what `make k8s-verify` checks |
 | `docs/open-questions.md` | Design decisions that are still open |
 | `docs/failures` | Failure scenarios to predict before running them, and what was observed |
 
