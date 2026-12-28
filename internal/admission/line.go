@@ -1,0 +1,479 @@
+package admission
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"slices"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/alanyangrice/agentgate/internal/core"
+	"github.com/alanyangrice/agentgate/internal/registry"
+)
+
+// Policy holds the numbers the admission and ordering rules work from. They
+// are the plan's proposed defaults and are set in the config file. The
+// ordering numbers are all optional: left at zero, that part of the rule is
+// off.
+type Policy struct {
+	// ReplyReserveTokens is the guess of how long a reply will be. Each
+	// request reserves its prompt plus this many tokens.
+	ReplyReserveTokens int
+	// Headroom is the share of each server's cache that is never
+	// reserved, from 0 to 1. It absorbs replies that outgrow the guess.
+	Headroom float64
+	// InteractiveSlots is how many slots, counted across all servers,
+	// are kept free for interactive sources. Background work never takes
+	// them, so a person's question does not wait behind a full swarm.
+	InteractiveSlots int
+	// PromoteAfter is how long a background request waits before it is
+	// ordered like an interactive one, so that nothing waits forever.
+	PromoteAfter time.Duration
+	// SmallTokens is the longest prompt that still counts as small.
+	SmallTokens int
+	// SmallHeadStart is how much earlier a small request is treated as
+	// having arrived.
+	SmallHeadStart time.Duration
+}
+
+// Held is one slot a gateway holds on a server.
+type Held struct {
+	// ID is the lease's ID.
+	ID string `json:"id"`
+	// Server is the ID of the server the slot is on.
+	Server string `json:"server"`
+	// Tokens is how many tokens the lease reserves there.
+	Tokens int `json:"tokens"`
+}
+
+// Take is a slot a gateway wants, with the server's limits, so that a
+// ledger can refuse it when other gateways have already filled the server.
+type Take struct {
+	Held
+	// SlotLimit is how many requests the server runs at once.
+	SlotLimit int `json:"slot_limit"`
+	// TokenLimit is how many of the server's tokens may be reserved.
+	TokenLimit int `json:"token_limit"`
+}
+
+// Usage is how much of one server is in use.
+type Usage struct {
+	Slots  int `json:"slots"`
+	Tokens int `json:"tokens"`
+}
+
+// Ledger is a record of slots that every gateway shares, so that two
+// gateways never fill the same server twice over. The Redis one is in
+// package redisstore.
+//
+// Each gateway is the authority on the slots it holds itself. The ledger is
+// where gateways see each other's slots, and where taking one more is a
+// single step that nothing can interleave with.
+type Ledger interface {
+	// Sync does three things as one step. It replaces what the ledger
+	// has for this gateway with held, which also renews this gateway's
+	// claim on those slots: a gateway that stops calling Sync loses them
+	// after a while. If take is not nil, it adds that slot when the
+	// server still has room, counting every gateway, and reports whether
+	// it did. It returns what the other gateways hold, by server ID.
+	Sync(ctx context.Context, gateway string, held []Held, take *Take) (others map[string]Usage, granted bool, err error)
+}
+
+// errClosed is what a waiting Admit returns when the line is closed.
+var errClosed = errors.New("admission: the waiting line is closed")
+
+// ledgerTimeout bounds one call to the ledger. A ledger that hangs must not
+// hold up the line for long: after this the gateway serves from its own
+// counts.
+const ledgerTimeout = time.Second
+
+// Line is the waiting line. It decides the order requests are served in
+// (see order.go) and keeps count of the slots this gateway holds.
+//
+// The line of waiting requests lives in the gateway's memory, because a
+// waiting request is an open connection to this gateway and cannot move to
+// another one. What can be shared is the count of slots in use. NewMemory
+// gives a line that knows only its own slots, which is correct for a single
+// gateway. NewShared also records them in a Ledger.
+type Line struct {
+	id     string // names this gateway in the ledger and in lease IDs
+	reg    registry.Registry
+	policy Policy
+	ledger Ledger // nil for a line that is alone
+	every  time.Duration
+	log    *slog.Logger
+
+	kick    chan struct{} // wakes run; holds at most one pending wake
+	done    chan struct{} // closed by Close
+	stopped chan struct{} // closed when run has returned
+	closing sync.Once
+
+	mu       sync.Mutex
+	waiters  []*waiter
+	arrivals uint64            // counts waiters, to break ties in arrival order
+	held     map[string]*lease // this gateway's leases, by ID
+	leases   uint64            // counts leases, to number them
+	others   map[string]Usage  // what other gateways hold, as last seen in the ledger
+	turns    map[string]uint64 // by source name: the value of turn when it last got a slot
+	turn     uint64
+	// unpublished is true when held has changed in a way the ledger has
+	// not been told about.
+	unpublished bool
+	// alone is true while the ledger cannot be reached. The line then
+	// serves from its own counts and ignores other gateways.
+	alone bool
+}
+
+type waiter struct {
+	req     Request
+	need    int
+	arrival uint64
+	grant   chan *lease // buffered, so handing over a lease never blocks
+	// gone is set, under Line.mu, when the caller stopped waiting.
+	gone bool
+}
+
+// NewMemory returns a waiting line for a gateway that is alone. It keeps
+// everything in the gateway process: nothing survives a restart, and
+// nothing is shared with a second gateway.
+func NewMemory(reg registry.Registry, policy Policy) *Line {
+	return newLine(reg, policy, nil, 0, slog.New(slog.DiscardHandler))
+}
+
+// NewShared returns a waiting line that records its slots in ledger, so
+// that other gateways see them and so that they free themselves if this
+// gateway crashes. It talks to the ledger at least once every interval.
+//
+// When the ledger cannot be reached the line carries on from its own
+// counts, exactly as a NewMemory line would, and tells the ledger what it
+// holds as soon as the ledger is back.
+func NewShared(reg registry.Registry, policy Policy, ledger Ledger, every time.Duration, log *slog.Logger) *Line {
+	return newLine(reg, policy, ledger, every, log)
+}
+
+func newLine(reg registry.Registry, policy Policy, ledger Ledger, every time.Duration, log *slog.Logger) *Line {
+	var id [6]byte
+	_, _ = rand.Read(id[:])
+	m := &Line{
+		id:      "gw-" + hex.EncodeToString(id[:]),
+		reg:     reg,
+		policy:  policy,
+		ledger:  ledger,
+		every:   every,
+		log:     log,
+		kick:    make(chan struct{}, 1),
+		done:    make(chan struct{}),
+		stopped: make(chan struct{}),
+		held:    make(map[string]*lease),
+		turns:   make(map[string]uint64),
+	}
+	go m.run()
+	return m
+}
+
+// Admit implements Admitter.
+func (m *Line) Admit(ctx context.Context, req Request) (Lease, error) {
+	servers, err := m.reg.Servers(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("admission: list servers: %w", err)
+	}
+	if len(servers) == 0 {
+		return nil, ErrNoServers
+	}
+	need := m.need(req)
+	if !slices.ContainsFunc(servers, func(s core.Server) bool { return s.Slots > 0 && m.budget(s) >= need }) {
+		return nil, ErrTooLarge
+	}
+	if req.Enqueued.IsZero() {
+		req.Enqueued = time.Now()
+	}
+
+	w := &waiter{req: req, need: need, grant: make(chan *lease, 1)}
+	m.mu.Lock()
+	m.arrivals++
+	w.arrival = m.arrivals
+	m.waiters = append(m.waiters, w)
+	m.mu.Unlock()
+	m.wake()
+
+	select {
+	case l := <-w.grant:
+		return l, nil
+	case <-ctx.Done():
+		err = ctx.Err()
+	case <-m.done:
+		err = errClosed
+	}
+	m.mu.Lock()
+	w.gone = true // from here on, dispatch will not hand w a lease
+	m.waiters = slices.DeleteFunc(m.waiters, func(o *waiter) bool { return o == w })
+	m.mu.Unlock()
+	select {
+	case l := <-w.grant:
+		// Granted in the same instant the caller gave up.
+		l.Release(Result{Outcome: Canceled})
+	default:
+		// The waiter may have been holding up the ones behind it.
+		m.wake()
+	}
+	return nil, err
+}
+
+// need is how many tokens a request reserves: its prompt plus the guessed
+// reply, never guessing more than the client's own cap.
+func (m *Line) need(req Request) int {
+	reply := m.policy.ReplyReserveTokens
+	if req.MaxOutputTokens > 0 && req.MaxOutputTokens < reply {
+		reply = req.MaxOutputTokens
+	}
+	return req.PromptTokens + reply
+}
+
+// budget is how many tokens of a server may be reserved.
+func (m *Line) budget(s core.Server) int {
+	return int(float64(s.CacheTokens) * (1 - m.policy.Headroom))
+}
+
+// wake asks run to look at the line again. It never blocks: one pending
+// wake is enough, however many callers ask.
+func (m *Line) wake() {
+	select {
+	case m.kick <- struct{}{}:
+	default:
+	}
+}
+
+// run is the one goroutine that hands out slots and talks to the ledger.
+// Doing both in one place means ledger calls happen one at a time and in
+// order, so an older list of slots can never overwrite a newer one.
+func (m *Line) run() {
+	defer close(m.stopped)
+	var tick <-chan time.Time
+	if m.ledger != nil {
+		t := time.NewTicker(m.every)
+		defer t.Stop()
+		tick = t.C
+	}
+	for {
+		renew := false
+		select {
+		case <-m.done:
+			return
+		case <-m.kick:
+		case <-tick:
+			// Time to renew this gateway's claim on its slots, and to
+			// look at what the other gateways hold now.
+			renew = true
+		}
+		m.dispatch(renew)
+	}
+}
+
+// dispatch hands slots to waiting requests, in the order next gives, until
+// the next one has no room. With renew it talks to the ledger even when
+// nothing has changed.
+func (m *Line) dispatch(renew bool) {
+	servers, err := m.reg.Servers(context.Background())
+	if err != nil {
+		// Nobody can be placed without the list. The slots held are
+		// still renewed below, and the next wake tries again.
+		m.log.Warn("waiting line cannot list model servers", "error", err)
+	}
+	refused := 0
+	for {
+		m.mu.Lock()
+		var l *lease
+		w, server := m.next(servers, time.Now())
+		if w != nil {
+			// Count the slot as taken at once, so that Snapshot never
+			// shows this gateway's own waiters and slots out of step.
+			// It is given to the caller only after the ledger agrees.
+			m.waiters = slices.DeleteFunc(m.waiters, func(o *waiter) bool { return o == w })
+			m.leases++
+			l = &lease{
+				line:     m,
+				id:       fmt.Sprintf("%s-%d", m.id, m.leases),
+				server:   server,
+				prompt:   w.req.PromptTokens,
+				reserved: w.need,
+			}
+		}
+		if l == nil && !m.unpublished && !renew {
+			m.mu.Unlock()
+			return
+		}
+		// While the ledger is unreachable, only a renewal tries it
+		// again. Otherwise every request would wait for a timeout.
+		ask := m.ledger != nil && (!m.alone || renew)
+		var held []Held
+		var take *Take
+		if ask {
+			held = make([]Held, 0, len(m.held))
+			for _, h := range m.held {
+				held = append(held, Held{ID: h.id, Server: h.server.ID, Tokens: h.reserved})
+			}
+			if l != nil {
+				take = &Take{
+					Held:       Held{ID: l.id, Server: server.ID, Tokens: l.reserved},
+					SlotLimit:  server.Slots,
+					TokenLimit: m.budget(server),
+				}
+			}
+		}
+		if l != nil {
+			m.held[l.id] = l
+		}
+		m.unpublished = false
+		m.mu.Unlock()
+
+		granted := true
+		var others map[string]Usage
+		if ask {
+			ctx, cancel := context.WithTimeout(context.Background(), ledgerTimeout)
+			others, granted, err = m.ledger.Sync(ctx, m.id, held, take)
+			cancel()
+		}
+
+		m.mu.Lock()
+		switch {
+		case !ask:
+		case err != nil:
+			// The plan's rule for a Redis outage: keep serving from
+			// this gateway's own slot counts.
+			if !m.alone {
+				m.log.Warn("cannot reach the shared slot ledger; serving from this gateway's own slot counts", "error", err)
+			}
+			m.alone, m.others, granted = true, nil, true
+		default:
+			if m.alone {
+				m.log.Info("the shared slot ledger is back; it now has this gateway's slots again")
+			}
+			m.alone, m.others = false, others
+		}
+		if l != nil {
+			switch {
+			case !granted:
+				// Another gateway filled the server first. The waiter
+				// goes back in line, and others now says why.
+				delete(m.held, l.id)
+				if !w.gone {
+					m.waiters = append(m.waiters, w)
+				}
+				refused++
+			case w.gone:
+				// The caller gave up while the ledger was being asked.
+				delete(m.held, l.id)
+				m.unpublished = true
+			default:
+				m.turn++
+				m.turns[w.req.Source.Name] = m.turn
+				w.grant <- l
+			}
+		}
+		m.mu.Unlock()
+		if refused == 2 {
+			// The ledger keeps saying no to what this gateway thinks
+			// fits. Wait for the next wake instead of asking in a loop.
+			return
+		}
+		renew = false
+	}
+}
+
+// usage is how full each server is: this gateway's own slots plus what the
+// other gateways were last seen to hold. The caller holds m.mu.
+func (m *Line) usage() map[string]Usage {
+	use := make(map[string]Usage, len(m.others))
+	for id, u := range m.others {
+		use[id] = u
+	}
+	for _, l := range m.held {
+		u := use[l.server.ID]
+		u.Slots++
+		u.Tokens += l.reserved
+		use[l.server.ID] = u
+	}
+	return use
+}
+
+// Snapshot implements Admitter.
+func (m *Line) Snapshot(ctx context.Context) (Snapshot, error) {
+	servers, err := m.reg.Servers(ctx)
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("admission: list servers: %w", err)
+	}
+	sort.Slice(servers, func(i, j int) bool { return servers[i].ID < servers[j].ID })
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	use := m.usage()
+	snap := Snapshot{Waiting: len(m.waiters), Servers: make([]ServerUsage, 0, len(servers))}
+	for _, s := range servers {
+		snap.Servers = append(snap.Servers, ServerUsage{
+			ID:             s.ID,
+			Slots:          s.Slots,
+			SlotsInUse:     use[s.ID].Slots,
+			CacheTokens:    s.CacheTokens,
+			TokensReserved: use[s.ID].Tokens,
+		})
+	}
+	return snap, nil
+}
+
+// Close implements Admitter. It stops the goroutine that hands out slots.
+// Slots still held are not released: in a ledger they run out by
+// themselves, as they would if the gateway had crashed.
+func (m *Line) Close() error {
+	m.closing.Do(func() { close(m.done) })
+	<-m.stopped
+	return nil
+}
+
+type lease struct {
+	line   *Line
+	id     string
+	server core.Server
+	prompt int
+
+	// Guarded by line.mu.
+	reserved int
+	released bool
+}
+
+func (l *lease) ID() string          { return l.id }
+func (l *lease) Server() core.Server { return l.server }
+
+// Grow only changes this gateway's own count, so it stays cheap enough to
+// call for every piece of a reply. The ledger hears of the larger
+// reservation the next time the line talks to it.
+func (l *lease) Grow(outputTokens int) {
+	l.line.mu.Lock()
+	defer l.line.mu.Unlock()
+	if l.released {
+		return
+	}
+	if extra := l.prompt + outputTokens - l.reserved; extra > 0 {
+		l.reserved += extra
+		l.line.unpublished = true
+	}
+}
+
+func (l *lease) Release(Result) {
+	l.line.mu.Lock()
+	if l.released {
+		l.line.mu.Unlock()
+		return
+	}
+	l.released = true
+	delete(l.line.held, l.id)
+	l.line.unpublished = true
+	l.line.mu.Unlock()
+	// The slot is free for this gateway from this moment. run tells the
+	// ledger and gives the slot to whoever is next.
+	l.line.wake()
+}
