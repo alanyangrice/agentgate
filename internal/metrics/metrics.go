@@ -29,9 +29,9 @@ type Metrics struct {
 	// can fail on several servers before it succeeds or is given up, so
 	// this shows a sick server even when retries hide it from clients.
 	ServerFailures *prometheus.CounterVec
-	// Resumes counts replies that were cut off after part of them had
-	// reached the client and were carried on by another try. The client
-	// saw one whole reply, so this is the only place such a save shows.
+	// Resumes counts the times a try began with part of the reply already
+	// sent to the client: the try before it failed mid-way, and this one
+	// carries the reply on. A reply that is cut off twice counts twice.
 	Resumes *prometheus.CounterVec
 }
 
@@ -82,7 +82,7 @@ func New(reg prometheus.Registerer) *Metrics {
 		}, []string{"server"}),
 		Resumes: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "gateway_reply_resumes_total",
-			Help: "Times a reply that was cut off mid-way was carried on by another try, by source.",
+			Help: "Times a try began with part of the reply already sent to the client, to carry it on, by source.",
 		}, []string{"source"}),
 	}
 	reg.MustRegister(m.Requests, m.QueueWait, m.FirstToken, m.Duration,
