@@ -88,6 +88,10 @@ type setup struct {
 	// begins and in the middle of it. 0 takes the gateway's own defaults,
 	// which are far longer than a test.
 	silenceLimit time.Duration
+	// readingLimit, if set, is how long a model server may send nothing
+	// before its reply begins, when it may be reading a long prompt.
+	// silenceLimit then covers only silence in the middle of a reply.
+	readingLimit time.Duration
 }
 
 // cluster is one gateway in front of some fake model servers, each a
@@ -137,7 +141,10 @@ admission: {reply_reserve_tokens: %d, headroom: 0.1, interactive_slots: %d}
 	if s.redis != "" {
 		config += fmt.Sprintf("redis: {url: %q, lease_ttl_seconds: %d}\n", s.redis, s.leaseSeconds)
 	}
-	if s.silenceLimit > 0 {
+	switch {
+	case s.readingLimit > 0:
+		config += fmt.Sprintf("upstream: {idle_timeout: %s, stall_timeout: %s}\n", s.readingLimit, s.silenceLimit)
+	case s.silenceLimit > 0:
 		config += fmt.Sprintf("upstream: {idle_timeout: %s}\n", s.silenceLimit)
 	}
 	config += "servers:\n"

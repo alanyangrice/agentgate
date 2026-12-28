@@ -480,9 +480,14 @@ func TestModelServerFailsMidReplyTheWayVLLMDoes(t *testing.T) {
 // What must hold: the client is not left waiting. Each silence is noticed
 // after the limit, the silent server is told to stop, and the reply is
 // carried on. The client gets the whole reply, late by about two limits.
+//
+// The limit that must catch it is the short one for silence in mid-reply.
+// The limit for a server that has not begun to answer is set far longer
+// than the test waits, as it is in real use, where it has to allow for the
+// reading of a long prompt.
 func TestModelServerGoesSilentMidReply(t *testing.T) {
 	const silenceLimit = 500 * time.Millisecond
-	c := start(t, setup{servers: 2, slots: 2, silenceLimit: silenceLimit})
+	c := start(t, setup{servers: 2, slots: 2, silenceLimit: silenceLimit, readingLimit: time.Minute})
 	c.behaveAll(fakeserver.Behavior{ReplyTokens: 12, StallAfterTokens: 5})
 
 	replies := c.chatAll(context.Background(), 1, laptopKey, "hello")
