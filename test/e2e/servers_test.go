@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alanyangrice/agentgate/internal/admission"
 	"github.com/alanyangrice/agentgate/internal/core"
 	"github.com/alanyangrice/agentgate/internal/fakeserver"
 	"github.com/alanyangrice/agentgate/internal/registry"
@@ -284,5 +285,70 @@ func TestModelServerThatReportsANewSizeIsListedWithIt(t *testing.T) {
 	report(3)
 	if got := slots(); got != 3 {
 		t.Fatalf("listed with %d slots after it reported 3", got)
+	}
+}
+
+// With every server stopped, the first request is what makes an autoscaler
+// start one. The request has to wait for that server and then be answered,
+// as if it had arrived a little later.
+func TestRequestSentBeforeAnyServerIsUpIsAnsweredOnceOneIsReady(t *testing.T) {
+	c := startCluster(t, setup{
+		behavior: fakeserver.Behavior{ReplyTokens: 5},
+		policy:   admission.Policy{ReplyReserveTokens: 100, Headroom: 0.1, WaitForServer: 10 * time.Second},
+	})
+
+	type answer struct {
+		status int
+		got    stream
+		err    error
+	}
+	answered := make(chan answer, 1)
+	go func() {
+		resp, err := c.do(context.Background(), laptopKey, hello)
+		if err != nil {
+			answered <- answer{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		a := answer{status: resp.StatusCode}
+		if resp.StatusCode == http.StatusOK {
+			a.got = readStream(t, resp.Body)
+		}
+		answered <- a
+	}()
+	eventually(t, "the request is waiting in line", func() bool { return c.snapshot(t).Waiting == 1 })
+
+	// The server takes a while to load, as a real one does.
+	fake, _ := c.announce(t, "fake-1", 300*time.Millisecond)
+	select {
+	case a := <-answered:
+		if a.err != nil || a.status != http.StatusOK || a.got.text != fakeserver.Reply(5) || !a.got.done {
+			t.Fatalf("got %d %q done=%v err=%v, want the whole reply", a.status, a.got.text, a.got.done, a.err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the request was not answered after a server became ready")
+	}
+	eventually(t, "the server has completed one request", func() bool { return fake.Stats().Completed == 1 })
+	c.wantIdle(t)
+}
+
+func TestRequestIsRefusedWhenNoServerComesInTime(t *testing.T) {
+	c := startCluster(t, setup{
+		behavior: fakeserver.Behavior{ReplyTokens: 5},
+		policy:   admission.Policy{ReplyReserveTokens: 100, Headroom: 0.1, WaitForServer: 300 * time.Millisecond},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	resp := c.chat(t, ctx, laptopKey, hello)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("got %d with Retry-After %q, want 503 and a time to retry after", resp.StatusCode, resp.Header.Get("Retry-After"))
+	}
+	if waited := time.Since(start); waited < 300*time.Millisecond {
+		t.Errorf("refused after %v, want the request to have waited 300ms for a server", waited)
+	}
+	if got := c.snapshot(t).Waiting; got != 0 {
+		t.Errorf("%d requests still waiting after the refusal, want 0", got)
 	}
 }

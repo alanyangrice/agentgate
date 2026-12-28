@@ -176,6 +176,12 @@ A plain string becomes one of these in one place, where it enters the program: t
 
 Token counts and slot counts are still plain numbers. They are mixed in arithmetic with speeds and times all through the routing rule, and typing them would cost more conversions than it prevents mistakes. Lint also checks that a switch over a type with a fixed set of values, such as a priority or an outcome, names every value, so that a new value cannot be forgotten somewhere.
 
+**18. A request may wait for the first server.** With `admission.wait_for_server_seconds` set, a request that arrives while no server is listed joins the line like any other. It keeps its place in the line's order, and `/debug/admission` counts it as waiting. When the first server registers, the request is checked as it would have been on arrival: one that no server can ever hold is refused, and the rest are served in the line's order. If no server appears in the time set, it is refused with the same `503` as before. A retry that finds no server gets the whole time again, because the server that just died under it is the likeliest reason the list is empty.
+
+This is for scaling to zero. When every server is stopped, the first request is what tells an autoscaler to start one, like a customer who rings the bell at an empty counter. If the bell answered "closed", nobody would come to the counter and nobody would ever be served. The setting is off by default, so a gateway with no autoscaler still refuses at once, and a client is not left waiting for a server that nothing will start.
+
+What is not changed: a request already in line when the last server leaves the list waits as it did before, with no limit of its own.
+
 ## What the skeleton does not do
 
 These are deliberate gaps, each owned by one of the next pieces.
@@ -193,7 +199,7 @@ These are deliberate gaps, each owned by one of the next pieces.
 | One list of servers for two gateways | The list is in one gateway's memory, and a server sends heartbeats to one gateway | Phase 3, with the second gateway (open question 10) |
 | What two gateways believe about the caches | Each gateway knows only what it sent itself. The hash makes both pick the same server for a new conversation | Phase 3, with the second gateway (open question 11) |
 | A real vLLM server on the list | vLLM sends no heartbeats. Something beside it has to: watch its `/health` and send them | Phase 2 |
-| A request that arrives while no server is listed | Refused with `503` and `Retry-After`. A gateway that has just started has an empty list until the first heartbeats, up to a second | Open question 10 |
+| A request that arrives while no server is listed | Refused with `503` and `Retry-After`, at once by default, or after `wait_for_server_seconds` when that is set (note 18). A gateway that has just started has an empty list until the first heartbeats, up to a second | Open question 10 |
 | The reading speed of a server | One number in the config for all servers | Phase 2 benchmarks (open question 11) |
 | Idempotency keys | No key is read. The gateway's own retries never run twice (note 13) | Open question 4 |
 | A server that just failed is avoided by other requests | Only the request it failed avoids it. Other requests still try it and pay one failed try, until it has been silent for `drop_after` and leaves the list. A server that keeps sending heartbeats and fails every request stays listed | Phase 3 failover (health checks and circuit breakers) |

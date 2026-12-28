@@ -33,8 +33,8 @@ var (
 	// ErrTooLarge means the request can never fit on any server, however
 	// long it waits.
 	ErrTooLarge = errors.New("admission: request is larger than any server can hold")
-	// ErrNoServers means there is no server that could ever take the
-	// request, for example because the registry is empty.
+	// ErrNoServers means no server is listed to take the request. With
+	// Policy.WaitForServer set, it means none appeared in that time.
 	ErrNoServers = errors.New("admission: no model servers available")
 )
 

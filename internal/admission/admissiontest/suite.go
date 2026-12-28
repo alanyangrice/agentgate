@@ -158,6 +158,41 @@ func Run(t *testing.T, newAdmitter Factory) {
 		}
 	})
 
+	t.Run("with a wait for a server allowed, a request stays in line that long and is then refused", func(t *testing.T) {
+		p := policy
+		p.WaitForServer = 400 * time.Millisecond
+		a := build(t, nil, p)
+		// The deadline is only so that a line which never refuses fails
+		// this test, and does not hang it.
+		ctx, cancel := context.WithTimeout(context.Background(), 10*p.WaitForServer)
+		defer cancel()
+		start := time.Now()
+		pending := admitAsyncCtx(ctx, a, req("r1", 10))
+		waitFor(t, a, func(s admission.Snapshot) bool { return s.Waiting == 1 })
+		got := <-pending
+		if !errors.Is(got.err, admission.ErrNoServers) {
+			t.Fatalf("got %v, want ErrNoServers", got.err)
+		}
+		if waited := time.Since(start); waited < p.WaitForServer || waited > 5*p.WaitForServer {
+			t.Fatalf("refused after %v, want about %v", waited, p.WaitForServer)
+		}
+		waitFor(t, a, func(s admission.Snapshot) bool { return s.Waiting == 0 })
+	})
+
+	t.Run("a caller that gives up while waiting for a server leaves the line", func(t *testing.T) {
+		p := policy
+		p.WaitForServer = time.Minute
+		a := build(t, nil, p)
+		ctx, cancel := context.WithCancel(context.Background())
+		pending := admitAsyncCtx(ctx, a, req("r1", 10))
+		waitFor(t, a, func(s admission.Snapshot) bool { return s.Waiting == 1 })
+		cancel()
+		if got := <-pending; !errors.Is(got.err, context.Canceled) {
+			t.Fatalf("got %v, want context.Canceled", got.err)
+		}
+		waitFor(t, a, func(s admission.Snapshot) bool { return s.Waiting == 0 })
+	})
+
 	t.Run("a server that just failed the request is avoided", func(t *testing.T) {
 		a := build(t, two, policy)
 		for range 5 {

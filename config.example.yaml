@@ -72,6 +72,14 @@ admission:
   small_prompt_tokens: 2000
   small_head_start_seconds: 10
 
+  # A request that arrives while no model server is listed is refused with
+  # 503 at once. With an autoscaler that stops every server when nothing
+  # runs, set this so that the request waits in line for the server it
+  # caused to start, and is refused only if none appears in this time. Keep
+  # it under the time a client waits for the start of a reply (OpenCode: 5
+  # minutes).
+  # wait_for_server_seconds: 240
+
 # Which model server a request goes to. For each server the gateway
 # estimates the time to the first token: the wait for a free slot, plus the
 # time to read the part of the prompt that server has not already read. It

@@ -53,6 +53,13 @@ type Policy struct {
 	// a conversation that costs little to read again never waits long
 	// (route.go). At 0 a conversation moves for any gain.
 	MoveMargin float64
+	// WaitForServer is how long a request that arrives while no server
+	// is listed stays in line for one to appear. An autoscaler that
+	// stops every server when nothing runs needs it: the first request
+	// of the day is what makes a server start, and it has to still be
+	// there when the server is ready. At 0 such a request is refused at
+	// once.
+	WaitForServer time.Duration
 }
 
 // Held is one slot a gateway holds on a server.
@@ -168,6 +175,14 @@ type waiter struct {
 	declined time.Time
 	// gone is set, under Line.mu, when the caller stopped waiting.
 	gone bool
+	// unjudged means it arrived while no server was listed, so nobody
+	// has yet checked that some server could ever hold it. refuse is how
+	// the line tells it, later, that none can or that none came.
+	unjudged bool
+	refuse   chan error // buffered, like grant
+	// joined is when this try joined the line. A retry keeps its
+	// request's Enqueued, and gets the full wait for a server again.
+	joined time.Time
 }
 
 // NewMemory returns a waiting line for a gateway that is alone. It keeps
@@ -215,18 +230,18 @@ func (m *Line) Admit(ctx context.Context, req Request) (Lease, error) {
 	if err != nil {
 		return nil, fmt.Errorf("admission: list servers: %w", err)
 	}
-	if len(servers) == 0 {
-		return nil, ErrNoServers
-	}
 	need := m.need(req)
-	if !slices.ContainsFunc(servers, func(s core.Server) bool { return s.Slots > 0 && m.budget(s) >= need }) {
+	switch {
+	case len(servers) == 0 && m.policy.WaitForServer <= 0:
+		return nil, ErrNoServers
+	case len(servers) > 0 && !m.fits(servers, need):
 		return nil, ErrTooLarge
 	}
 	if req.Enqueued.IsZero() {
 		req.Enqueued = time.Now()
 	}
 
-	w := &waiter{req: req, need: need, grant: make(chan *lease, 1)}
+	w := &waiter{req: req, need: need, grant: make(chan *lease, 1), refuse: make(chan error, 1), unjudged: len(servers) == 0, joined: time.Now()}
 	m.mu.Lock()
 	m.arrivals++
 	w.arrival = m.arrivals
@@ -237,6 +252,7 @@ func (m *Line) Admit(ctx context.Context, req Request) (Lease, error) {
 	select {
 	case l := <-w.grant:
 		return l, nil
+	case err = <-w.refuse:
 	case <-ctx.Done():
 		err = ctx.Err()
 	case <-m.done:
@@ -255,6 +271,36 @@ func (m *Line) Admit(ctx context.Context, req Request) (Lease, error) {
 		m.wake()
 	}
 	return nil, err
+}
+
+// fits reports whether any of the servers could ever hold a request that
+// reserves need tokens.
+func (m *Line) fits(servers []core.Server, need int) bool {
+	return slices.ContainsFunc(servers, func(s core.Server) bool { return s.Slots > 0 && m.budget(s) >= need })
+}
+
+// judge settles the requests that arrived while no server was listed. Once
+// a server is listed, each is checked as it would have been on arrival, and
+// one that no server can ever hold is refused. While none is listed, one
+// that has waited WaitForServer is refused. The caller holds m.mu.
+func (m *Line) judge(servers []core.Server, now time.Time) {
+	m.waiters = slices.DeleteFunc(m.waiters, func(w *waiter) bool {
+		switch {
+		case !w.unjudged:
+			return false
+		case len(servers) == 0:
+			if now.Sub(w.joined) < m.policy.WaitForServer {
+				return false
+			}
+			w.refuse <- ErrNoServers
+		case m.fits(servers, w.need):
+			w.unjudged = false
+			return false
+		default:
+			w.refuse <- ErrTooLarge
+		}
+		return true
+	})
 }
 
 // need is how many tokens a request reserves: its prompt plus the guessed
@@ -376,6 +422,7 @@ func (m *Line) dispatch(renew bool) {
 		// longer than that is noticed whatever else is going on.
 		m.mu.Lock()
 		m.forget(servers)
+		m.judge(servers, time.Now())
 		m.mu.Unlock()
 	}
 	refused := 0
