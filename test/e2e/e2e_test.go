@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -191,6 +192,25 @@ func TestServerFailingBeforeTheReplyGivesACleanError(t *testing.T) {
 	eventually(t, "the failure is recorded as a dead letter", func() bool { return c.dead.count() == 1 })
 }
 
+// A bug that makes the gateway's own code panic in the middle of a request
+// must not cost a slot. Go's HTTP server survives the panic, so a slot lost
+// here would stay lost until the gateway restarts.
+func TestPanicInsideARequestStillFreesTheSlot(t *testing.T) {
+	c := startWith(t, 1, fakeserver.Behavior{}, &http.Client{Transport: panicking{}})
+
+	resp, err := c.do(context.Background(), laptopKey, `{"model":"fake-model","stream":true,"messages":[{"role":"user","content":"hello"}]}`)
+	if err == nil {
+		resp.Body.Close()
+		t.Fatalf("got %s, want the connection dropped by the panic", resp.Status)
+	}
+	c.wantIdle(t)
+	c.wantMetric(t, `gateway_inflight_requests{server="fake-1"} 0`)
+}
+
+type panicking struct{}
+
+func (panicking) RoundTrip(*http.Request) (*http.Response, error) { panic("bug in the request path") }
+
 func TestRequestTheServerRefusesIsPassedBackUnchanged(t *testing.T) {
 	c := start(t, 1, fakeserver.Behavior{})
 
@@ -307,6 +327,13 @@ type cluster struct {
 // start runs n fake model servers and a gateway in front of them.
 func start(t *testing.T, n int, b fakeserver.Behavior) *cluster {
 	t.Helper()
+	return startWith(t, n, b, &http.Client{})
+}
+
+// startWith is start with a chosen HTTP client between the gateway and the
+// model servers.
+func startWith(t *testing.T, n int, b fakeserver.Behavior, upstream *http.Client) *cluster {
+	t.Helper()
 	c := &cluster{dead: &deadLetters{}}
 	var servers []core.Server
 	var running []*httptest.Server
@@ -334,7 +361,7 @@ func start(t *testing.T, n int, b fakeserver.Behavior) *cluster {
 	}
 	reg := prometheus.NewRegistry()
 	c.admitter = admission.NewMemory(registry.Static(servers), admission.Policy{ReplyReserveTokens: 100, Headroom: 0.1})
-	c.gateway = httptest.NewServer(gateway.New(gateway.Deps{
+	c.gateway = httptest.NewUnstartedServer(gateway.New(gateway.Deps{
 		Keys:         keys,
 		Admitter:     c.admitter,
 		DeadLetters:  c.dead,
@@ -343,9 +370,11 @@ func start(t *testing.T, n int, b fakeserver.Behavior) *cluster {
 		Gatherer:     reg,
 		Models:       []string{model},
 		MaxBodyBytes: 1 << 20,
-		Upstream:     &http.Client{},
+		Upstream:     upstream,
 		Log:          slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}))
+	c.gateway.Config.ErrorLog = log.New(io.Discard, "", 0)
+	c.gateway.Start()
 	running = append(running, c.gateway)
 	return c
 }
