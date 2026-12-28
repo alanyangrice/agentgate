@@ -36,17 +36,17 @@ It works like the host at a restaurant. You give your party size, you wait, you 
 
 **3. Admission counts tokens, not only requests.** A server has a number of slots and a number of tokens it can hold. Each request reserves its prompt plus a guessed reply length, and a share of each server stays unreserved. `Grow` raises a reservation when a reply runs past the guess. The guess is bookkeeping only. It is never sent to the model server as a limit, because that would cut replies short. These numbers are the plan's proposed defaults and live in the config file.
 
-**4. A slot is freed in one place, and freeing twice is harmless.** Every way a request can end, finished, canceled, failed or refused, comes back to the single `Release` call in `handleChat`. `Release` takes no context on purpose: a slot must be freed even when the request's own context is already dead.
+**4. A slot is freed in one place, and freeing twice is harmless.** Every way a request can end, finished, canceled, failed or refused, comes back to the single release in `handleChat`. It is also deferred, so a bug that makes the gateway's own code panic mid-request still gives the slot back. `Release` takes no context on purpose: a slot must be freed even when the request's own context is already dead.
 
 **5. One wire carries a cancel everywhere.** The request's context ties the steps together. When the client disconnects, a waiting request leaves the line, the call to the model server is dropped, the model server sees its caller go away and stops generating, and the slot is released. This is decision 1 in the plan (stop at once and free the slot).
 
 **6. Bodies pass through as the bytes received.** The gateway reads a few fields, such as the model name and the reply cap, and forwards the original bytes. Fields it has never heard of survive. A gateway that decoded and re-encoded requests would silently drop whatever a new client or a new vLLM version added.
 
-**7. A failure after the reply has started travels inside the stream.** Once the client has been sent `200`, the status cannot be changed. So a model server dying mid-reply becomes an error event, and the stream ends without its closing `[DONE]`. A client can tell a cut-off reply from a complete one. Before any text is sent, the same failure is an ordinary `502`.
+**7. A failure after the reply has started travels inside the stream.** Once the client has been sent `200`, the status cannot be changed. So a model server dying mid-reply becomes an error event, and the stream ends without its closing `[DONE]`. A client can tell a cut-off reply from a complete one. Before any text is sent, the same failure is an ordinary `502`. This covers a cut connection only. A server that reports its own failure inside the stream is a known gap, listed below.
 
 **8. Every waiting line must pass the same tests.** `internal/admission/admissiontest` is a test suite written against the interface only. The in-memory line passes it today. The Redis line has to pass it too, so "works like the in-memory one" is checked by a machine and not by reading code. It includes a random-load test that hammers the line from 16 goroutines and checks that no server is ever over its limits.
 
-**9. The in-memory line is a real line, not a mock.** It is correct for one gateway. The plan's decision for a Redis outage is that a single gateway keeps serving from its own slot counts, and this is that bookkeeping. Whether the Redis line falls back to it is for the piece that builds the Redis line.
+**9. The in-memory line is a real line, not a mock.** It is correct for one gateway. The plan's decision for a Redis outage is that a single gateway keeps serving from its own slot counts, and this is that bookkeeping. Whether the Redis line falls back to it is for the piece that builds the Redis line. One thing to watch: if the ordering rule (priorities, turns, aging) is written only as Redis scripts, a Redis outage quietly falls back to first come, first served. Writing the ordering once in Go, for both lines to use, avoids that.
 
 **10. The fake model server can be changed while it runs.** Speed, reply length, failing with an error, and dying after N tokens can be set from Go or over HTTP. Tests do not need a special build of the server to break it at a chosen moment, and neither will load tests.
 
@@ -63,6 +63,9 @@ These are deliberate gaps, each owned by one of the next pieces.
 | Dead-letter store | Written to the log | Redis waiting line |
 | Retries with backoff | One attempt, then an error to the client | Gateway streaming |
 | Timeouts between gateway and model server | None | Gateway streaming |
+| A server that reports a failure inside the stream and still ends with `[DONE]`, as vLLM does | Passed through and counted as completed | Gateway streaming. The fake server needs this way of failing too |
+| Exact token counts when the client does not ask for usage | Estimates: bytes divided by 4 for the prompt, one per event for the reply, no cache count | Open question 5 |
+| A request's conversation, and how much of its prompt is probably cached | Not on `admission.Request` | Redis waiting line, as a contract change ("small" is judged by the uncached part) |
 | Idempotency keys | None | Open question 4 |
 | A server that just failed is avoided next time | It is tried again | Gateway streaming (`Avoid`), then phase 3 health checks |
 | Memory pressure and prefix cache in the fake server | Not modelled | Fake servers |
