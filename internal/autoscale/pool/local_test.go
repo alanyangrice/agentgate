@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -208,9 +209,24 @@ func TestARecordThatPointsAtAnotherProgramIsNotTakenForTheServerOrStopped(t *tes
 	go func() { ended <- stranger.Wait() }()
 	t.Cleanup(func() { _ = stranger.Process.Kill() })
 
+	// The server ends without the pool being told, so its record stays,
+	// and the system hands its number to another program.
 	dir := t.TempDir()
 	p := newPool(t, dir, sleeper)
-	if err := os.WriteFile(filepath.Join(dir, "gpu-1.pid"), []byte(strconv.Itoa(stranger.Process.Pid)), 0o644); err != nil {
+	if err := p.Start("gpu-1"); err != nil {
+		t.Fatal(err)
+	}
+	server := list(t, p)["gpu-1"].PID
+	if server <= 0 {
+		t.Fatalf("gpu-1 was started and is listed as process %d", server)
+	}
+	_ = syscall.Kill(server, syscall.SIGKILL)
+	record, err := os.ReadFile(filepath.Join(dir, "gpu-1.pid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reused := strings.Replace(string(record), strconv.Itoa(server), strconv.Itoa(stranger.Process.Pid), 1)
+	if err := os.WriteFile(filepath.Join(dir, "gpu-1.pid"), []byte(reused), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if list(t, p)["gpu-1"].Running {
@@ -229,6 +245,61 @@ func TestARecordThatPointsAtAnotherProgramIsNotTakenForTheServerOrStopped(t *tes
 	case err := <-ended:
 		t.Fatalf("the other program was stopped (%v), and the pool had no business with it", err)
 	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+// An autoscaler is often stopped and started again to change a setting of
+// the servers. The servers it started before still run, with the old
+// setting. They must still be counted and stopped.
+func TestAPoolWhoseServerCommandHasChangedStillFindsAndStopsTheServersStartedBefore(t *testing.T) {
+	dir := t.TempDir()
+	before := newPool(t, dir, sleeper)
+	if err := before.Start("gpu-1"); err != nil {
+		t.Fatal(err)
+	}
+	pid := list(t, before)["gpu-1"].PID
+	t.Cleanup(func() {
+		if pid > 0 {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	})
+
+	after := newPool(t, dir, func(core.ServerID) *exec.Cmd { return exec.Command("sleep", "301") })
+	if got := list(t, after)["gpu-1"]; !got.Running || got.PID != pid {
+		t.Fatalf("the pool with the new command lists gpu-1 as %+v while its process %d still runs", got, pid)
+	}
+	if err := after.Start("gpu-1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := list(t, after)["gpu-1"].PID; got != pid {
+		t.Errorf("a start of the running server gave process %d beside process %d, want no second one", got, pid)
+	}
+	if err := after.Stop("gpu-1"); err != nil {
+		t.Fatal(err)
+	}
+	if exists(pid) {
+		t.Errorf("after the stop the server's process %d still runs, and nothing will ever stop it", pid)
+	}
+}
+
+// "ps" cannot be run for a moment. That says nothing about the servers, so
+// the look fails, and the running server is still known afterwards.
+func TestALookInWhichPsCannotBeRunFailsAndForgetsNoServer(t *testing.T) {
+	p := newPool(t, t.TempDir(), sleeper)
+	if err := p.Start("gpu-1"); err != nil {
+		t.Fatal(err)
+	}
+	pid := list(t, p)["gpu-1"].PID
+
+	path := os.Getenv("PATH")
+	t.Setenv("PATH", "/nowhere")
+	machines, err := p.List()
+	t.Setenv("PATH", path)
+	if err == nil {
+		t.Errorf("a look without ps reported %+v and no error", machines)
+	}
+	if got := list(t, p)["gpu-1"]; !got.Running || got.PID != pid {
+		t.Errorf("after one look in which ps could not be run, gpu-1 is listed as %+v while its process %d still runs", got, pid)
 	}
 }
 

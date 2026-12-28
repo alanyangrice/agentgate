@@ -12,6 +12,7 @@
 package pool
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -40,8 +41,8 @@ type Machine struct {
 // Local runs a fixed set of servers as processes on this machine.
 //
 // The record of what is running is one file per server in a directory,
-// holding the process ID. A file whose process has gone is removed the next
-// time anyone looks.
+// holding the process ID and the command line the server was started with.
+// A file whose process has gone is removed the next time anyone looks.
 type Local struct {
 	dir     string
 	ids     []core.ServerID
@@ -107,7 +108,14 @@ func (p *Local) Start(id core.ServerID) error {
 	// Collect the process when it ends. Until it is collected the system
 	// still shows it, and List would report a dead server as running.
 	go func() { _ = cmd.Wait() }()
-	if err := os.WriteFile(p.file(id), []byte(strconv.Itoa(cmd.Process.Pid)), 0o644); err != nil {
+	// The record is written whole under another name and then renamed,
+	// so that nobody reads half of it and takes the server for a stranger.
+	record := strconv.Itoa(cmd.Process.Pid) + "\n" + strings.Join(cmd.Args, " ") + "\n"
+	err := os.WriteFile(p.file(id)+".new", []byte(record), 0o644)
+	if err == nil {
+		err = os.Rename(p.file(id)+".new", p.file(id))
+	}
+	if err != nil {
 		_ = cmd.Process.Kill()
 		return fmt.Errorf("pool: record %s: %w", id, err)
 	}
@@ -142,6 +150,17 @@ func (p *Local) Stop(id core.ServerID) error {
 }
 
 // running returns the server's process ID, or 0 when it is not running.
+//
+// The number in the record is not enough to go by. Once a server has ended,
+// the system hands its number to some other program, and a record left
+// behind would then point at a stranger, which Stop would kill. So the
+// process must also show the command line the server was started with.
+//
+// That command line is read from the record, and not built from this
+// pool's settings. An autoscaler is often stopped and started again to
+// change a setting of the servers, and the servers it started before still
+// run with the old one. They are still its servers, to be counted and
+// stopped.
 func (p *Local) running(id core.ServerID) (int, error) {
 	text, err := os.ReadFile(p.file(id))
 	if errors.Is(err, os.ErrNotExist) {
@@ -150,25 +169,42 @@ func (p *Local) running(id core.ServerID) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("pool: %w", err)
 	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(text)))
-	if err != nil || pid <= 0 || !p.ours(id, pid) {
-		// The server ended by itself, or the file is not one of ours.
+	number, started, _ := strings.Cut(string(text), "\n")
+	pid, err := strconv.Atoi(strings.TrimSpace(number))
+	if err != nil || pid <= 0 {
+		return 0, p.forget(id)
+	}
+	shown, err := commandLine(pid)
+	if err != nil {
+		return 0, err
+	}
+	if shown == "" || shown != strings.TrimSpace(started) {
+		// The server ended by itself, or its number now belongs to
+		// another program.
 		return 0, p.forget(id)
 	}
 	return pid, nil
 }
 
-// ours reports whether the process with that number is the server this
-// pool starts under that ID. The number alone is not enough. Once a server
-// has ended, the system hands its number to some other program, and a
-// record left by an earlier run would then point at a stranger, which Stop
-// would kill. So the process must also have been started with the server's
-// command line. "ps" is asked because it answers the same way on Linux and
-// macOS. A process that has ended and not been collected yet shows no such
-// command line, so it is not counted either.
-func (p *Local) ours(id core.ServerID, pid int) bool {
+// commandLine returns the command line of the process with that number, or
+// "" when there is no such process. "ps" is asked because it answers the
+// same way on Linux and macOS. A process that has ended and not been
+// collected yet shows something else than its command line, so it is not
+// taken for a running server.
+//
+// When "ps" itself cannot be run, that is an error and says nothing about
+// the process. Reading it as "gone" would forget a server that runs.
+func commandLine(pid int) (string, error) {
 	out, err := exec.Command("ps", "-ww", "-o", "command=", "-p", strconv.Itoa(pid)).Output()
-	return err == nil && strings.TrimSpace(string(out)) == strings.Join(p.command(id).Args, " ")
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 1 && len(bytes.TrimSpace(out)) == 0 {
+		// How ps says that no process has this number.
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("pool: cannot ask ps about process %d: %w", pid, err)
+	}
+	return strings.TrimSpace(string(out)), nil
 }
 
 func (p *Local) forget(id core.ServerID) error {
