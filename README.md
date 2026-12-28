@@ -13,12 +13,13 @@ This is the skeleton. One request can travel the whole path, and the seams where
 - A waiting line that admits by tokens and by slots. Interactive sources go first, sources take turns, and one slot is kept free for interactive requests.
 - With a Redis address in the config, slots are recorded in Redis: a crashed gateway's slots free themselves, and dead letters are kept in a Redis Stream. If Redis goes down, the gateway keeps serving from its own counts.
 - A client that disconnects stops generation on the model server and frees its slot.
-- A model server that fails or dies mid-reply produces a clear error, never a hung request.
+- A model server that fails before any of its reply reached the client is retried on another server, with backoff. The client sees one normal reply.
+- A model server that fails, dies or goes silent mid-reply produces a clear error, never a hung request.
 - Prometheus metrics from the first request: queue wait, time to first token, tokens, outcomes.
 - A fake model server whose speed, reply length, memory and failures can be changed while it runs.
 - A k6 load test, and tests that kill the real programs in mid-request.
 
-Not built yet: retries with backoff, timeouts and dashboards. [docs/design.md](docs/design.md) says where each one plugs in.
+Not built yet: dashboards. [docs/design.md](docs/design.md) says where each one plugs in.
 
 ## Try it
 

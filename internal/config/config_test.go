@@ -19,6 +19,7 @@ servers:
   - {id: s1, url: "http://localhost:9001", slots: 4, cache_tokens: 100000}
 models: [m]
 admission: {reply_reserve_tokens: 1024, headroom: 0.1}
+upstream: {max_attempts: 5, idle_timeout: 90s}
 `
 
 func TestParseOrderingAndRedisSettings(t *testing.T) {
@@ -69,6 +70,10 @@ func TestParse(t *testing.T) {
 	if got := cfg.Keys["k-swarm"]; got != (core.Source{Name: "swarm", Priority: core.Background}) {
 		t.Errorf("swarm key (from the environment) maps to %+v", got)
 	}
+	// retry_backoff is not in the file, so it gets its default.
+	if cfg.Upstream != (Upstream{MaxAttempts: 5, RetryBackoff: 250 * time.Millisecond, IdleTimeout: 90 * time.Second}) {
+		t.Errorf("upstream: %+v", cfg.Upstream)
+	}
 	if len(cfg.Servers) != 1 || cfg.Servers[0] != (core.Server{ID: "s1", URL: "http://localhost:9001", Slots: 4, CacheTokens: 100000}) {
 		t.Errorf("servers: %+v", cfg.Servers)
 	}
@@ -89,6 +94,8 @@ func TestParseRejects(t *testing.T) {
 		{"a server with no slots", "slots: 4", "slots: 0", swarmKey, "above 0"},
 		{"headroom of the whole cache", "headroom: 0.1", "headroom: 1", swarmKey, "headroom"},
 		{"a misspelled setting", "listen:", "lisen:", swarmKey, "lisen"},
+		{"more tries than makes sense", "max_attempts: 5", "max_attempts: 50", swarmKey, "max_attempts"},
+		{"a time without a unit", "idle_timeout: 90s", "idle_timeout: 90", swarmKey, "time.Duration"},
 		{"a negative number of kept slots", "headroom: 0.1", "headroom: 0.1, interactive_slots: -1", swarmKey, "interactive_slots"},
 	}
 	for _, tt := range tests {

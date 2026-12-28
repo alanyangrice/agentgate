@@ -186,6 +186,10 @@ fi
 chat > "$work/cut.txt" & client=$!
 busy() { local st; st="$(stats "$1")"; grep -q '"in_flight":1' <<<"$st"; }
 wait_until "a model server is generating" eval "busy $f1 || busy $f2"
+# Wait for reply text to reach the client. A server killed before that is
+# retried on the other one and the client sees nothing wrong (checked
+# below). Killed after it, the client must be told the reply is cut off.
+wait_until "reply text has reached the client" grep -q '"content":"tok' "$work/cut.txt"
 if busy "$f1"; then victim=$fake1; else victim=$fake2; fi
 kill -9 "$victim"; wait "$victim" 2>/dev/null || true
 wait "$client" || true # returning at all shows the request did not hang
@@ -194,11 +198,28 @@ grep -q '"type":"upstream_error"' "$work/cut.txt" || fail "no error event after 
 wait_until "the slot is free after the model server died" idle
 pass "killing a model server mid-reply ends the stream with an error event, no hang, slot freed"
 
-metrics="$(curl -s "$url/metrics")"
-for outcome in completed canceled server_failed; do
-  grep -q "^gateway_requests_total{outcome=\"$outcome\",source=\"laptop\"} 1$" <<<"$metrics" \
-    || fail "/metrics does not count one $outcome request: $(grep ^gateway_requests_total <<<"$metrics")"
+# One model server is now dead. Two requests at once cannot both land on
+# the live one first, so at least one is refused by the dead server and has
+# to be retried on the other.
+if [ "$victim" = "$fake1" ]; then dead=fake-1; alive=$f2; else dead=fake-2; alive=$f1; fi
+curl -sf -X PUT "http://127.0.0.1:$alive/fake/behavior" -d '{"reply_tokens":20,"tokens_per_second":100}'
+chat > "$work/retry-1.txt" & first=$!
+chat > "$work/retry-2.txt" & second=$!
+wait "$first" "$second" || true
+for file in "$work/retry-1.txt" "$work/retry-2.txt"; do
+  out="$(cat "$file")"
+  grep -q '"content":"tok19 "' <<<"$out" && [ "$(tail -n 1 <<<"$out")" = "data: [DONE]" ] \
+    || fail "with one model server dead, a reply is not whole; it ends: $(tail -c 300 <<<"$out")"
 done
-pass "/metrics counts one completed, one canceled and one server_failed request"
+failures="$(curl -s "$url/metrics" | sed -n "s/^gateway_server_failures_total{server=\"$dead\"} //p")"
+[ "${failures:-0}" -ge 2 ] || fail "/metrics counts ${failures:-0} failed tries on $dead, want the killed reply and at least one refused retry"
+pass "with one model server dead, new requests are retried on the other and arrive whole"
+
+metrics="$(curl -s "$url/metrics")"
+for line in 'outcome="completed",source="laptop"} 3' 'outcome="canceled",source="laptop"} 1' 'outcome="server_failed",source="laptop"} 1'; do
+  grep -q "^gateway_requests_total{$line$" <<<"$metrics" \
+    || fail "/metrics has no gateway_requests_total{$line: $(grep ^gateway_requests_total <<<"$metrics")"
+done
+pass "/metrics counts three completed, one canceled and one server_failed request"
 
 echo "verify: all checks passed"

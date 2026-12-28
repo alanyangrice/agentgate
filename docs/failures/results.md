@@ -2,7 +2,7 @@
 
 > **Stop.** This file says what happened in each scenario of [predictions.md](predictions.md). Write your prediction first.
 
-Observed on 28 Dec 2026 on the skeleton plus this piece: one gateway, the in-memory waiting line, one try per request, no timeouts. Results will change as retries, timeouts and the Redis line are merged, and this file is updated then. Times are from one laptop-sized machine and will differ on yours.
+Observed on 28 Dec 2026 with one gateway and the in-memory waiting line. Scenario 1 was run again after the gateway learned to retry (three tries per request, and a model server may be silent for two minutes). Scenarios 2 to 5 were observed before that and not run again; no model server fails in them, so retries should not change them. Results will change again with the Redis line, and this file is updated then. Times are from one laptop-sized machine and will differ on yours.
 
 <br><br><br><br><br><br><br><br><br><br><br><br><br><br><br><br><br><br><br><br>
 
@@ -12,13 +12,15 @@ Observed on 28 Dec 2026 on the skeleton plus this piece: one gateway, the in-mem
 | --- | --- |
 | The two on the killed server | `200`, the first tokens of the reply, then an `upstream_error` event and the end of the stream with no `[DONE]`, within a few milliseconds of the kill |
 | The two on the other server | Their whole replies, three seconds after they asked, as if nothing had happened |
-| The two waiting in line | `502 upstream_error`, "connection refused", within a few milliseconds of the kill |
+| The two waiting in line | Their whole replies, six seconds after they asked. They never saw an error |
 
 Afterwards the gateway held no slot and no tokens. No client hung.
 
-**The surprise is the two that were waiting.** They had not started, a healthy server was running, and they still failed at once. When the killed server's two replies ended, its two slots were freed. The line gave them to the next two requests, and it picks the server with the most free room. A dead server always has the most free room. Until something marks it as dead, it swallows every request sent its way, faster than a healthy server could, because failing is quick. This is why the review found that one dead server takes the whole gateway down (six of six requests failed).
+**The two that were waiting were sent to the dead server first.** When the killed server's two replies ended, its two slots were freed. The line gave them to the next two requests, and it picks the server with the most free room. A dead server always has the most free room. Both were refused at once ("connection refused"). Neither had been sent any of its reply, so the gateway put each one back in line and told the line to avoid the dead server. They waited three seconds for the two replies on the live server to finish, then ran there for three more.
 
-What changes this: retries that avoid the server that just failed (the gateway streaming piece), then health checks that drop a dead server from the list (phase 3). The two replies that had already begun cannot be retried without the client noticing, because their first tokens were already sent. Hiding that is the failover work of phase 3.
+**Before the gateway retried, those two failed.** They got `502 upstream_error` within a few milliseconds of the kill, although a healthy server was running. Until something marks a dead server as dead, it swallows every request sent its way, faster than a healthy server could, because failing is quick. This is why the review of the skeleton found that one dead server took the whole gateway down (six of six requests failed).
+
+**Retries hide the dead server. They do not remove it.** Every new request is still sent there first and pays one refused try, which shows as `gateway_server_failures_total` climbing while clients see nothing. Health checks that drop a dead server from the list are phase 3. The two replies that had already begun cannot be retried without the client noticing, because their first tokens were already sent. Hiding that is the failover work of phase 3.
 
 ## 2. The gateway is killed while replies stream through it
 

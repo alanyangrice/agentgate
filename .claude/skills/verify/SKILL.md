@@ -20,7 +20,7 @@ make redis && make test-redis      # the tests that need a real Redis
 make verify-redis                  # make verify through the Redis-backed waiting line
 ```
 
-`make verify` builds both programs, starts a gateway and two fake model servers on ports 18080, 19001 and 19002, and checks from outside with `curl`: a streamed reply, a refused key, a client that disconnects, a model server killed with `kill -9` mid-reply, and the metrics page. It prints one `ok` line per check and stops everything.
+`make verify` builds both programs, starts a gateway and two fake model servers on ports 18080, 19001 and 19002, and checks from outside with `curl`: a streamed reply, a refused key, a client that disconnects, a model server killed with `kill -9` mid-reply, new requests retried on the server that is left, and the metrics page. It prints one `ok` line per check and stops everything.
 
 `make load` does the same on ports 28080, 29001 and 29002 and runs the k6 script `test/load/chat.js`: 20 agents and one person for 20 seconds. It passes when no request fails, every reply is whole, nothing is held afterwards and no fake server ran out of memory (no request waited inside one, none preempted).
 
