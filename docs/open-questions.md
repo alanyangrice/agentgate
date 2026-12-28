@@ -1,6 +1,6 @@
 # Open design questions
 
-Building and reviewing the skeleton and the pieces after it turned up six decisions the plan leaves open. Each one is Alan's to make. The skeleton does something simple for each so that it runs, and that placeholder is named here so it is not mistaken for a decision. The options and trade-offs are listed without a recommendation, as the plan's design loop asks.
+Building and reviewing the skeleton and the pieces after it turned up decisions the plan leaves open. Each one is Alan's to make. The skeleton does something simple for each so that it runs, and that placeholder is named here so it is not mistaken for a decision. The options and trade-offs are listed without a recommendation, as the plan's design loop asks.
 
 ## 1. What is the waiting line made of in Redis?
 
@@ -69,7 +69,9 @@ A second part of the question: who makes the key? The client, if OpenCode sends 
 
 **Placeholder in the skeleton.** Option A.
 
-## 6. What must the load test measure to pass, and how fast is "promptly"?
+## 8. What must the load test measure to pass, and how fast is "promptly"?
+
+Questions 6 and 7 come with the Redis waiting line.
 
 **Why it comes up.** The phase 1 exit test says "a k6 load test passes" and "a quick interactive request starts promptly" while a 20-agent swarm fills the servers. Neither says what number makes the test pass or fail. A load test with no limit on waiting passes even when a person's question sits behind the whole swarm, and a limit picked by whoever writes the test is a design decision made by accident.
 
