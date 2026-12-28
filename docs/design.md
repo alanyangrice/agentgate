@@ -22,10 +22,10 @@ sequenceDiagram
         G->>L: Grow(tokens so far)
     end
     G->>L: Release(result)
-    Note over G,L: if the server failed before any reply text reached the client, wait a moment and Admit again, avoiding that server
+    Note over G,L: if the server failed, wait a moment and Admit again, avoiding that server. A reply the client already has part of is carried on from that part (note 19)
 ```
 
-All of it is in `handleChat` and `attempt` in `internal/gateway/gateway.go`, read top to bottom. `handleChat` is the loop over tries, and `attempt` is one try on one server.
+All of it is in `handleChat` and `attempt` in `internal/gateway/gateway.go`, read top to bottom. `handleChat` is the loop over tries, and `attempt` is one try on one server. `stream` in `failover.go` copies a streamed reply to the client and keeps note of what the client holds.
 
 ## The design choices
 
@@ -43,9 +43,9 @@ It works like the host at a restaurant. You give your party size, you wait, you 
 
 **6. Bodies pass through as the bytes received.** The gateway reads a few fields, such as the model name and the reply cap, and forwards the original bytes. Fields it has never heard of survive. A gateway that decoded and re-encoded requests would silently drop whatever a new client or a new vLLM version added.
 
-**7. A failure after the reply has started travels inside the stream.** Once the client has been sent `200`, the status cannot be changed. So a model server failing mid-reply becomes an error event, and the stream ends without its closing `[DONE]`. A client can tell a cut-off reply from a complete one. Before any text is sent, the same failure is retried (note 13), and if every try fails it is an ordinary `502`.
+**7. A failure the gateway cannot hide travels inside the stream.** Once the client has been sent `200`, the status cannot be changed. So when a reply that has started cannot be finished, the client gets an error event, and the stream ends without its closing `[DONE]`. A client can tell a cut-off reply from a complete one. That is now the last resort: a server failing mid-reply is first answered by carrying the reply on elsewhere (note 19). Before anything is sent, a failure is retried (note 13), and if every try fails it is an ordinary `502`.
 
-A server can fail mid-reply in three ways, and the client sees the same thing for each: the connection is cut, the server goes silent, or the server reports its own failure as an error event. vLLM does the last one and then still sends `[DONE]`, so the gateway reads every event for an `error` field and never passes that `[DONE]` on. The error's `code` is an HTTP status. In the 400s the server is refusing the request itself, so the event is passed on unchanged and nothing is retried, the same as a `4xx` answer.
+A server can fail mid-reply in three ways, and the gateway treats them alike: the connection is cut, the server goes silent, or the server reports its own failure as an error event. vLLM does the last one and then still sends `[DONE]`, so the gateway reads every event for an `error` field and never passes that `[DONE]` on. The error's `code` is an HTTP status. In the 400s the server is refusing the request itself, so the event is passed on unchanged and nothing is retried, the same as a `4xx` answer.
 
 Not yet checked: that OpenCode retries by itself when it sees the gateway's error event (`type: upstream_error`, `code: 502`). The plan relies on that, and it needs a test against real OpenCode in phase 2.
 
@@ -92,13 +92,15 @@ The request this picks is the head of the line. If it has no room yet, nobody be
 
 The split with Redis is: Redis guards the hard limit, that no server is overfilled, and Go decides the order. A gateway picks who is next and where, then asks Redis for exactly that slot.
 
-**13. A try leaves no trace until its first reply text.** A reply opens with an event that names the role and carries no text. The gateway holds such events back, and sends the client nothing, not even the `200`, until the first event that carries something arrives. "Something" is anything in the event besides the role and empty values, so reasoning, tool calls, and kinds of output the gateway has never heard of all count, and none is delayed. Until then the client cannot tell which server is answering, so a server that fails can be swapped for another without the client noticing. It is like a waiter who finds the kitchen has dropped your plate before it left the kitchen: you get a fresh plate a little later and never hear about it. Once part of the plate is on the table, that stops being possible, and carrying a half-sent reply on to another server is phase 3.
+**13. A try leaves no trace until its first reply text.** A reply opens with an event that names the role and carries no text. The gateway holds such events back, and sends the client nothing, not even the `200`, until the first event that carries something arrives. "Something" is anything in the event besides the role and empty values, so reasoning, tool calls, and kinds of output the gateway has never heard of all count, and none is delayed. Until then the client cannot tell which server is answering, so a server that fails can be swapped for another without the client noticing. It is like a waiter who finds the kitchen has dropped your plate before it left the kitchen: you get a fresh plate a little later and never hear about it. Once part of the plate is on the table, a fresh plate will not do, and the kitchen has to finish the one you have (note 19).
 
 The retry rule, all in `handleChat`: a try that fails before any reply text is followed by a short wait, then the request joins the line again with the failed server in `Request.Avoid`. The wait doubles each time and a random part of it is cut off, so that twenty requests that failed together do not return together. After the last try the client gets `502` and the request is recorded as one dead letter.
 
 Giving up on a try ends that try's context, which drops the call to the model server, which makes it stop generating. That is the same wire as a client disconnect (note 5), so a retry never runs beside the try it replaces. The gateway does not wait for proof that the old server stopped.
 
-**14. Silence is a failure, slowness is not.** A server that is switched off refuses the connection at once. A server that hangs says nothing, forever. So during a streamed reply the gateway runs a clock that restarts before each read from the server. If the server sends nothing for `idle_timeout`, the try has failed, in the same way as a cut connection. The clock measures gaps, not the length of the reply, and time spent writing to a slow client is not counted. An unstreamed reply is silent until it is complete, so no clock runs there.
+**14. Silence is a failure, slowness is not.** A server that is switched off refuses the connection at once. A server that hangs says nothing, forever. So during a streamed reply the gateway runs a clock that restarts before each read from the server. If the server sends nothing for the limit, the try has failed, in the same way as a cut connection. The clock measures gaps, not the length of the reply, and time spent writing to a slow client is not counted. An unstreamed reply is silent until it is complete, so no clock runs there.
+
+There are two limits, because silence means two different things. Before a reply begins, the server is reading the prompt, and a long conversation that is not in its cache takes a long time to read: `idle_timeout`, 2 minutes. Once the server has sent the first piece of a reply, the pieces follow each other in a fraction of a second, so a long gap is a hang: `stall_timeout`, 30 seconds. The second one matters more since note 19, because noticing the hang is now followed by finishing the reply elsewhere, and the client waits for exactly that long. Both numbers are placeholders (open question 9).
 
 **15. Model servers put themselves on the list, and silence takes them off.** The gateway's config file no longer has to name the model servers. A server tells the gateway "I am here, at this address, with this many slots and this much memory", and repeats it every second. That repeat is the heartbeat. A server that has said nothing for `drop_after` (3 seconds) is taken off the list. It is the way a hotel front desk treats a guest who checks in and must wave at the desk every day: nobody has to report that the guest left.
 
@@ -109,14 +111,14 @@ This is the interface the next pieces build on:
 | What | Where |
 | --- | --- |
 | The list of servers that are alive now | `registry.Registry.Servers(ctx)`. The waiting line asks it every time it places a request, so a change takes effect at the next request. Sorted by ID |
-| The kind used by the gateway | `registry.Live`, made by `registry.NewLive(fixed, dropAfter, log)`. Servers named in the config file are `fixed`: always listed, never dropped |
-| A heartbeat | `PUT /servers/{id}` with `Authorization: Bearer <server key>` and the body `{"url": "http://host:port", "slots": 2, "cache_tokens": 200000}`. `204` when taken, `401` for a wrong key, `400` for a bad body or the ID of a fixed server. Sending the same one again is harmless, and a changed address or size replaces the old one |
-| The sender | `registry.Announce`, which `cmd/fakeserver` runs with `-register <gateway url>`. It sends nothing until the server is ready, so a server that is still loading its model is not listed |
-| Seeing the list | `servers` in `/debug/admission`, and the log lines `model server registered` and `model server dropped: no heartbeat` |
+| The kind used by the gateway | `registry.Live`, made by `registry.NewLive(fixed, limits, log)`. Servers named in the config file are `fixed`: always listed, never dropped |
+| A heartbeat | `PUT /servers/{id}` with `Authorization: Bearer <server key>` and the body `{"url": "http://host:port", "slots": 2, "cache_tokens": 200000, "state": "serving"}`. `state` is `starting`, `serving` or `draining`, and left out it means `serving` (note 22). `204` when taken, `401` for a wrong key, `400` for a bad body, an unknown state or the ID of a fixed server. Sending the same one again is harmless, and a changed address, size or state replaces the old one |
+| The sender | `registry.Announce`, which `cmd/fakeserver` runs with `-register <gateway url>`. It sends heartbeats from the moment the process is up, and each says what state the server is in |
+| Seeing the list | `GET /debug/servers` for every server the gateway knows of and its state (note 22). `servers` in `/debug/admission` for the ones that are given requests. The log lines `model server registered`, `model server changed state`, `model server set aside` and `model server dropped: no heartbeat` |
 
 What dropping does, each line a test in `test/e2e/servers_test.go`: no new request is sent there, a reply already running there is left to finish, a request waiting in line is served by a server that registers while it waits, and a server that is heard from again is listed again. The gateway also forgets what it believed was in that server's cache, because a server that comes back is a new process with an empty one.
 
-What it does not do, on purpose, is in the table of gaps below: the list is in one gateway's memory, a heartbeat proves only that the server's process can reach the gateway, and a real vLLM server sends no heartbeats by itself.
+What it does not do, on purpose, is in the table of gaps below: the list is in one gateway's memory, and a real vLLM server sends no heartbeats by itself. A heartbeat proves only that the server's process can reach the gateway. A server that sends them and fails its requests is caught by what the gateway sees of those requests (note 21).
 
 **16. A request goes to the server expected to start its reply soonest.** A model server keeps the conversations it has read in its cache. An agent's next turn repeats everything before it, so the server that read the earlier turns only has to read the new part. Any other server reads all of it. For each server the line estimates
 
@@ -182,6 +184,62 @@ This is for scaling to zero. When every server is stopped, the first request is 
 
 What is not changed: a request already in line when the last server leaves the list waits as it did before, with no limit of its own.
 
+**19. A server that dies in mid-reply is not the client's problem.** A client such as OpenCode takes a cut-off reply as final, and an agent working alone then stops until a person types "continue". So the gateway finishes the reply on another server, and the client holds one whole reply that arrived a little late. All of it is in `internal/gateway/failover.go`.
+
+What the next try is asked depends on what the client already holds:
+
+| The client holds | The next try | What the client sees |
+| --- | --- | --- |
+| Nothing | The same request again (note 13) | One clean reply |
+| Only the model's thinking | The same request again. The model thinks again from the start | The thinking starts over, then one answer |
+| Reply text | The request with that text attached as the start of the answer, and the server is asked to write on from it | One reply, each token once |
+| Text, and the server died inside a tool call | The same as for text: the client was sent nothing of the call (note 20) | The text, then the call, whole |
+| The reply's finish event, and only the closing `[DONE]` is missing | None. The reply is whole, and the gateway sends `[DONE]` itself | One clean reply |
+| Output the gateway cannot hand over: a kind it does not know, or a second alternative reply | None | An error event and no `[DONE]` (note 7) |
+
+Writing on is a feature of vLLM, checked in its source on 28 Dec 2026. The request's messages end with the partial answer as an assistant message, `continue_final_message` is true, and `add_generation_prompt` must be sent as false, or vLLM refuses the request. The server then sends only what comes after the part it was given. It is like a relay race: the second runner is handed the baton where the first one fell, and does not go back to the start. The request is the client's own bytes with those three things added, so fields the gateway does not know still reach the server, and the earlier messages are the same bytes, which is how a server finds the conversation in its cache.
+
+Three more things keep the join invisible. Events of a later try carry the first try's reply ID. The token counts at the end are for the whole reply: the last server counts the text it was handed as prompt, and the gateway moves it back to the reply's side. And the client's own cap on the reply (`max_tokens`) is lowered by what it already has, so the two parts together stay within it.
+
+A half-finished thought cannot be handed over the way text can. vLLM takes the reasoning of an earlier message as a finished thought, so a model given half of one would answer from half a thought. Thinking again costs time and shows the client its thinking twice, and it keeps the answer sound. Once text has begun, the thinking is over, and it is handed over with the text.
+
+Each try counts toward `max_attempts`, the same as before. If the tries run out, or the next server refuses to write on, the client gets the error event. A refusal is not held against that server, and no third server is tried: every server like it would refuse too. `gateway_reply_resumes_total` counts each time a next try starts with part of the reply already sent.
+
+The plan proposed all of this, and it was built as proposed, with one thing the plan left open decided here: what to do while the model is only thinking. Open question 15 has the alternatives.
+
+Proven on the fake model servers only, which now write on from a partial reply, and refuse the request where vLLM would. Three things can only be checked on a real model, in phase 2: that the model's chat template writes on cleanly, that it does so after thinking, and that it goes on to a tool call from text. They are in open question 15.
+
+**20. A tool call reaches the client whole or not at all.** A model streams a tool call in pieces: first its name, then its arguments a few characters at a time. The arguments are JSON only when the last piece is there. An agent that held half a call when the server died could not use it, and no server can be asked to finish half a call. So from the first piece of a call, the gateway holds the events back and sends them together when the reply's finish event arrives. If the server dies in between, the client has seen none of the call, and the next server writes it again.
+
+The cost is that a client no longer sees a call being typed. It gets it in one burst, later by the time the model took to write it. An agent does nothing with a call until it is complete, so nothing is lost. Text before the call is not held.
+
+**21. A server that keeps failing is set aside.** The list drops a server that goes quiet (note 15). It did nothing about a server that sends heartbeats and fails every request, or about a server named in the config file, which is never dropped: every request sent there paid for a failed try, for as long as it stayed broken. Now the gateway counts what it sees. After three failed tries in a row on a server (`set_aside_after`), the server is given no requests for 5 seconds (`set_aside_for`). Then one request is allowed to try it: the server is offered with a single slot. If that works, it is back in full. If not, it is set aside for twice as long, up to 40 seconds.
+
+This is a circuit breaker, named after the switch in a house that cuts the power when a wire shorts, so that one fault does not burn through everything plugged in. The code is `internal/registry/health.go`, and the gateway reports each try in `tried` in `internal/gateway/gateway.go`.
+
+- *A try that works clears the count*, so only failures in a row add up. A client that hangs up says nothing about the server and is not counted. A server that refuses a request as invalid is working.
+- *Three, because one bad request must not take a server out.* A request that fails wherever it is sent says something about the request. Its three tries over two servers put at most two on the same one. With a limit of one or two, a single such request set a healthy server aside (measured, in open question 16).
+- *A server on trial that begins a reply gets its other slots back at once*, because a reply can run for minutes. It stays on probation until a reply has ended well: a server can begin every reply and finish none, and then one more failure sets it aside again.
+- *If every server is set aside, all are offered.* Leaving them all out would refuse every request for certain, and trying one may work.
+- *The gateway learns of a failure before the slot is free*, so the request that takes the slot next is not sent to a server that has just been found failing.
+
+Measured with `make load` and one of two servers answering 500 to everything: without this, 432 tries failed in 20 seconds and a person's reply took 196 ms to start. With it, 9 tries failed and it took 25 ms (`LOAD_BROKEN=1 make load`, and `SET_ASIDE_AFTER` to compare limits).
+
+**22. A server says what state it is in, and only a serving one gets requests.** A heartbeat used to mean "send me requests". Now it means "I am running", and carries a state:
+
+| State | Who says so | Given new requests | Shown in `GET /debug/servers` |
+| --- | --- | --- | --- |
+| `starting` | The server, while it loads its model | No | Yes, so that capacity on its way can be counted |
+| `serving` | The server | Yes | Yes |
+| `draining` | The server, after it was told to wind down | No. Replies it is writing are left to finish | Yes, with how many are still running |
+| `set_aside` | The gateway, about a serving server whose requests keep failing (note 21) | No | Yes |
+
+Draining is how a server is taken out of service without a client noticing, which is what scaling down needs. Whoever wants a server gone tells that server: for the fake, `PUT /fake/drain` with `{"draining": true}`, and `false` calls it off. The server's next heartbeat says `draining`, and the gateway stops sending it requests. A conversation that lived there moves at its next turn, by the ordinary routing rule. The server is empty when `GET /debug/servers` shows it draining with `running` at 0, and its own count of running requests agrees. Then it can be stopped.
+
+`GET /debug/servers` needs a gateway key and answers `{"servers": [{"id", "url", "slots", "cache_tokens", "state", "running"}]}`. `running` is the tries this gateway has in flight on that server. The state names are fixed: the autoscaler reads them.
+
+The state travels in the heartbeat, and not in a call to the gateway, because the heartbeat already reaches every gateway there is, and it repeats: a gateway that restarts learns the state within a second, and nothing has to be told twice. Open question 17 has the alternative.
+
 ## What the skeleton does not do
 
 These are deliberate gaps, each owned by one of the next pieces.
@@ -193,7 +251,11 @@ These are deliberate gaps, each owned by one of the next pieces.
 | The reply-length guess learns from recent replies | A fixed number from the config. The plan's "about the 90th percentile of recent replies" is not built | Not assigned yet |
 | Reading dead letters without `redis-cli` | A Redis Stream and the log | Not assigned yet |
 | A limit on an unstreamed reply, and on connecting to a server | No limit on an unstreamed reply. Connecting uses Go's default of 30 seconds | Open question 9 |
-| Carrying a half-sent reply on to another server | The stream ends with an error event | Phase 3 failover |
+| Carrying a reply on, on a real model | Proven on the fake servers only. Whether a real model writes on cleanly from a partial reply, after thinking, and into a tool call, is not known | Phase 2 (open question 15) |
+| A reply cut off while the model is thinking | The next server thinks again from the start, and the client sees the thinking twice | Open question 15 |
+| An unstreamed reply that fails part way | Sent again from the start, which the client cannot see. No part of it is reused | Not assigned yet |
+| What two gateways know of a failing server | Each gateway counts the failures it sees itself and sets a server aside for itself | Phase 3, with the second gateway (open question 16) |
+| Stopping a drained server | The gateway shows when a draining server is idle. Nothing stops it yet | Phase 4 autoscaling |
 | Exact token counts when the client does not ask for usage | Estimates: bytes divided by 4 for the prompt, one per event for the reply, no cache count | Open question 5 |
 | "Small" judged by the part of the prompt that is not cached | The line now knows what is cached where (note 16), and the order of the line still judges "small" by the whole prompt | Open question 6 |
 | One list of servers for two gateways | The list is in one gateway's memory, and a server sends heartbeats to one gateway | Phase 3, with the second gateway (open question 10) |
@@ -202,7 +264,6 @@ These are deliberate gaps, each owned by one of the next pieces.
 | A request that arrives while no server is listed | Refused with `503` and `Retry-After`, at once by default, or after `wait_for_server_seconds` when that is set (note 18). A gateway that has just started has an empty list until the first heartbeats, up to a second | Open question 10 |
 | The reading speed of a server | One number in the config for all servers | Phase 2 benchmarks (open question 11) |
 | Idempotency keys | No key is read. The gateway's own retries never run twice (note 13) | Open question 4 |
-| A server that just failed is avoided by other requests | Only the request it failed avoids it. Other requests still try it and pay one failed try, until it has been silent for `drop_after` and leaves the list. A server that keeps sending heartbeats and fails every request stays listed | Phase 3 failover (health checks and circuit breakers) |
 | A model server whose machine vanishes without closing its connections | Cannot be staged on one laptop. `kill -9` still lets the kernel close them | Phase 2 |
 | Prometheus and Grafana containers, dashboards | `/metrics` only | Not assigned yet |
 
@@ -216,6 +277,7 @@ Three pieces are built next, in parallel. Each has its own folders, so they shou
 | Gateway streaming, cancels and retries | `internal/gateway` | The marked retry point in `handleChat`, using `Request.Attempt` and `Request.Avoid` |
 | Fake servers and failure tests | `internal/fakeserver`, `test/`, `scripts/` | `fakeserver.Behavior` and the `/fake/` endpoints |
 | The list of servers and routing (phase 3) | `internal/registry`, `internal/admission/route.go`, `internal/gateway/fingerprint.go` | `registry.Registry` for who is alive, `Request.Prefixes` and `Request.Conversation` for what a prompt is, `place` in `route.go` for where it goes |
+| Failover, the circuit breaker and draining (phase 3) | `internal/gateway/failover.go`, `internal/registry/health.go` | `stream` and `carryOn` for a reply that is cut off, `registry.Live.Tried` for how a try went, the heartbeat's `state` and `GET /debug/servers` for taking a server out of service |
 | Autoscaling (phase 4) | `internal/autoscale`, `cmd/scalesim` | `autoscale.Decide` and `autoscale.Reconcile` for the decision, `sim.Run` to try a rule on simulated load. `docs/autoscaling.md` has the design and the measurements |
 
 Shared contracts. A change to any of these changes what the other pieces rely on, so it goes in its own small pull request first:
