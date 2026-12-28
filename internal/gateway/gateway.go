@@ -286,15 +286,18 @@ func (g *gateway) attempt(w http.ResponseWriter, r *http.Request, lease admissio
 	// never left running beside its retry.
 	ctx, cancel := context.WithCancelCause(r.Context())
 	defer cancel(nil)
-	// listen starts the clock on the server's silence again. It runs
-	// before each read, so time spent writing to a slow client is not
-	// held against the server. An unstreamed reply is silent until it is
-	// complete, so silence says nothing there and no clock runs.
-	listen := func() {}
+	// The clock on the server's silence runs only while the gateway is
+	// waiting to hear from it: listen starts it before each wait and heard
+	// stops it after. In between the gateway is writing to the client,
+	// and a client that reads slowly must not be held against the server.
+	// An unstreamed reply is silent until it is complete, so silence says
+	// nothing there and no clock runs.
+	listen, heard := func() {}, func() {}
 	if streamed && g.IdleTimeout > 0 {
 		quiet := time.AfterFunc(g.IdleTimeout, func() { cancel(errQuiet) })
 		defer quiet.Stop()
 		listen = func() { quiet.Reset(g.IdleTimeout) }
+		heard = func() { quiet.Stop() }
 	}
 	// broke names what went wrong when talking to the server failed.
 	broke := func(what string, err error) string {
@@ -316,8 +319,11 @@ func (g *gateway) attempt(w http.ResponseWriter, r *http.Request, lease admissio
 	up.Header.Set("Content-Type", "application/json")
 	up.Header.Set("X-Request-Id", areq.ID)
 	resp, err := g.Upstream.Do(up)
+	heard()
 	if err != nil {
-		return res, broke("", err), false
+		// broke may change res, so it is called before res is returned.
+		cause = broke("", err)
+		return res, cause, false
 	}
 	defer resp.Body.Close()
 
@@ -337,6 +343,7 @@ func (g *gateway) attempt(w http.ResponseWriter, r *http.Request, lease admissio
 		events := openai.NewEventReader(resp.Body)
 		next := func() ([]byte, error) {
 			listen()
+			defer heard()
 			return events.Next()
 		}
 		cause, sent = g.stream(w, next, broke, lease, &res, areq.Source.Name, start)
@@ -346,7 +353,8 @@ func (g *gateway) attempt(w http.ResponseWriter, r *http.Request, lease admissio
 	// A whole, unstreamed reply.
 	reply, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return res, broke("its reply was cut off: ", err), false
+		cause = broke("its reply was cut off: ", err)
+		return res, cause, false
 	}
 	var whole openai.Chunk
 	if json.Unmarshal(reply, &whole) == nil {
@@ -381,10 +389,10 @@ func (g *gateway) stream(w http.ResponseWriter, next func() ([]byte, error), bro
 		return nil
 	}
 
-	// A reply opens with events that carry no text yet, such as the one
-	// that only names the role. They are held back until the first text
-	// arrives. A server that fails before then has shown the client
-	// nothing, so the request can still be retried elsewhere.
+	// A reply opens with events that carry nothing yet, such as the one
+	// that only names the role. They are held back until the first event
+	// that carries something. A server that fails before then has shown
+	// the client nothing, so the request can still be retried elsewhere.
 	var held [][]byte
 	sawOutput, refused := false, false
 	for {
@@ -395,7 +403,10 @@ func (g *gateway) stream(w http.ResponseWriter, next func() ([]byte, error), bro
 
 		done := string(data) == openai.Done
 		var event struct {
-			openai.Chunk
+			Choices []struct {
+				Delta map[string]json.RawMessage `json:"delta"`
+			} `json:"choices"`
+			Usage *openai.Usage `json:"usage"`
 			Error *openai.Error `json:"error"`
 		}
 		readable := json.Unmarshal(data, &event) == nil
@@ -411,7 +422,18 @@ func (g *gateway) stream(w http.ResponseWriter, next func() ([]byte, error), bro
 			}
 			refused = true
 		}
-		hasOutput := len(event.Choices) > 0 && event.Choices[0].Delta.HasOutput()
+		// An event has output if its delta holds anything besides the
+		// role and empty values. The gateway does not need to know the
+		// field's name, so a kind of output it has never heard of, such
+		// as a new name for reasoning, is passed on at once like text.
+		hasOutput := false
+		for _, choice := range event.Choices {
+			for field, value := range choice.Delta {
+				if v := string(value); field != "role" && v != `""` && v != "null" {
+					hasOutput = true
+				}
+			}
+		}
 		useServerCount(res, event.Usage)
 
 		if !sent && readable && !hasOutput && event.Error == nil {
@@ -435,7 +457,7 @@ func (g *gateway) stream(w http.ResponseWriter, next func() ([]byte, error), bro
 		}
 		if hasOutput {
 			if event.Usage == nil {
-				// Without the server's own count, one event with text
+				// Without the server's own count, one event with output
 				// counts as one token.
 				res.OutputTokens++
 			}

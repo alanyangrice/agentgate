@@ -243,6 +243,65 @@ func TestSlowReplyIsNotMistakenForSilence(t *testing.T) {
 	}
 }
 
+// The limit is on the server's silence. A client that stops reading for a
+// while, with a reply too big to sit in the buffers between them, makes the
+// gateway stop reading too. That pause must not be held against the server.
+func TestSlowClientIsNotMistakenForASilentServer(t *testing.T) {
+	const events = 60
+	big := token(strings.Repeat("x", 200_000)) // 12 MB in all
+	server := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_ = openai.WriteEvent(w, []byte(opening))
+		for range events {
+			if openai.WriteEvent(w, []byte(big)) != nil {
+				return
+			}
+		}
+		_ = openai.WriteEvent(w, []byte(openai.Done))
+	})
+	h := start(t, retrying, server)
+
+	resp := h.chat(t, context.Background(), streamed)
+	time.Sleep(3 * retrying.IdleTimeout) // the client pauses; the server does not
+	got := readStream(t, resp.Body)
+	if got.events != events+2 || !got.done || got.failure != nil {
+		t.Errorf("got %d events done=%v failure=%+v, want all %d and [DONE]", got.events, got.done, got.failure, events+2)
+	}
+	h.wantMetric(t, `gateway_requests_total{outcome="completed",source="laptop"} 1`)
+}
+
+// Events are held back only while they are known to be empty. Output under
+// a name the gateway has never heard of, here an older name for reasoning,
+// must reach the client as it is produced, not wait for the first text.
+func TestOutputUnderAnUnknownNameIsPassedOnAtOnce(t *testing.T) {
+	answer := make(chan struct{})
+	server := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_ = openai.WriteEvent(w, []byte(opening))
+		_ = openai.WriteEvent(w, []byte(`{"choices":[{"index":0,"delta":{"reasoning_content":"thinking "},"finish_reason":null}]}`))
+		_ = http.NewResponseController(w).Flush()
+		select {
+		case <-answer:
+		case <-r.Context().Done():
+		}
+		_ = openai.WriteEvent(w, []byte(token("answer")))
+		_ = openai.WriteEvent(w, []byte(openai.Done))
+	})
+	h := start(t, knobs{MaxAttempts: 1}, server)
+
+	resp := h.chat(t, context.Background(), streamed)
+	events := openai.NewEventReader(resp.Body)
+	for range 2 { // the opening and the reasoning, while the server has not answered yet
+		if data, err := events.Next(); err != nil || strings.Contains(string(data), "answer") {
+			t.Fatalf("got %q (%v), want the reasoning before the server sends its answer", data, err)
+		}
+	}
+	close(answer)
+	if got := readStream(t, resp.Body); got.text != "answer" || !got.done {
+		t.Errorf("got %q done=%v, want the answer and [DONE]", got.text, got.done)
+	}
+}
+
 func TestClientLeavingBetweenTriesHoldsNothing(t *testing.T) {
 	patient := retrying
 	patient.RetryBackoff = time.Minute
