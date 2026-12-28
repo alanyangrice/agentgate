@@ -29,6 +29,10 @@ type Metrics struct {
 	// can fail on several servers before it succeeds or is given up, so
 	// this shows a sick server even when retries hide it from clients.
 	ServerFailures *prometheus.CounterVec
+	// Resumes counts replies that were cut off after part of them had
+	// reached the client and were carried on by another try. The client
+	// saw one whole reply, so this is the only place such a save shows.
+	Resumes *prometheus.CounterVec
 }
 
 // New creates the collectors and registers them with reg.
@@ -76,8 +80,12 @@ func New(reg prometheus.Registerer) *Metrics {
 			Name: "gateway_server_failures_total",
 			Help: "Tries that failed on each model server, whether or not a retry then succeeded.",
 		}, []string{"server"}),
+		Resumes: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gateway_reply_resumes_total",
+			Help: "Times a reply that was cut off mid-way was carried on by another try, by source.",
+		}, []string{"source"}),
 	}
 	reg.MustRegister(m.Requests, m.QueueWait, m.FirstToken, m.Duration,
-		m.PromptTokens, m.CachedTokens, m.OutputTokens, m.InFlight, m.ServerFailures)
+		m.PromptTokens, m.CachedTokens, m.OutputTokens, m.InFlight, m.ServerFailures, m.Resumes)
 	return m
 }
