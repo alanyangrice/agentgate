@@ -677,6 +677,13 @@ func TestFrontDoorRefusesLimitsThatCannotBeMeant(t *testing.T) {
 	if _, err := frontdoor.New(good); err != nil {
 		t.Fatalf("the usual limits were refused: %v", err)
 	}
+	// The edge of the rule: running replies may be ended at the same
+	// check that takes the gateway out of use, only not before it.
+	edge := good
+	edge.GiveUp = edge.Fall
+	if _, err := frontdoor.New(edge); err != nil {
+		t.Fatalf("give-up equal to fall was refused: %v", err)
+	}
 	for name, change := range map[string]func(*frontdoor.Config){
 		"give-up left out":       func(c *frontdoor.Config) { c.GiveUp = 0 },
 		"give-up below fall":     func(c *frontdoor.Config) { c.GiveUp = 1 },
