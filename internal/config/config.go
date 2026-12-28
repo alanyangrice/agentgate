@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"time"
 
 	"go.yaml.in/yaml/v3"
 
@@ -29,6 +30,13 @@ type Config struct {
 	Admission admission.Policy
 	// MaxBodyBytes caps the size of a request body.
 	MaxBodyBytes int64
+	// RedisURL is the address of the Redis that records the slots in use
+	// and the dead letters. Empty means no Redis: the gateway then keeps
+	// both in its own memory and log.
+	RedisURL string
+	// LeaseTTL is how long a gateway's slots stay held in Redis after
+	// the gateway stops renewing them, which is what a crash looks like.
+	LeaseTTL time.Duration
 }
 
 type file struct {
@@ -47,10 +55,18 @@ type file struct {
 	} `yaml:"servers"`
 	Models    []string `yaml:"models"`
 	Admission struct {
-		ReplyReserveTokens int     `yaml:"reply_reserve_tokens"`
-		Headroom           float64 `yaml:"headroom"`
+		ReplyReserveTokens    int     `yaml:"reply_reserve_tokens"`
+		Headroom              float64 `yaml:"headroom"`
+		InteractiveSlots      int     `yaml:"interactive_slots"`
+		PromoteAfterSeconds   int     `yaml:"promote_after_seconds"`
+		SmallPromptTokens     int     `yaml:"small_prompt_tokens"`
+		SmallHeadStartSeconds int     `yaml:"small_head_start_seconds"`
 	} `yaml:"admission"`
 	MaxBodyBytes int64 `yaml:"max_body_bytes"`
+	Redis        struct {
+		URL             string `yaml:"url"`
+		LeaseTTLSeconds int    `yaml:"lease_ttl_seconds"`
+	} `yaml:"redis"`
 }
 
 // Load reads and checks the config file at path.
@@ -82,7 +98,13 @@ func Parse(raw []byte, getenv func(string) string) (Config, error) {
 		Admission: admission.Policy{
 			ReplyReserveTokens: f.Admission.ReplyReserveTokens,
 			Headroom:           f.Admission.Headroom,
+			InteractiveSlots:   f.Admission.InteractiveSlots,
+			PromoteAfter:       time.Duration(f.Admission.PromoteAfterSeconds) * time.Second,
+			SmallTokens:        f.Admission.SmallPromptTokens,
+			SmallHeadStart:     time.Duration(f.Admission.SmallHeadStartSeconds) * time.Second,
 		},
+		RedisURL: f.Redis.URL,
+		LeaseTTL: time.Duration(f.Redis.LeaseTTLSeconds) * time.Second,
 	}
 	if cfg.Listen == "" {
 		cfg.Listen = ":8080"
@@ -92,6 +114,15 @@ func Parse(raw []byte, getenv func(string) string) (Config, error) {
 	}
 	if cfg.Admission.ReplyReserveTokens < 0 || cfg.Admission.Headroom < 0 || cfg.Admission.Headroom >= 1 {
 		return Config{}, errors.New("admission: reply_reserve_tokens must be 0 or more and headroom from 0 up to 1")
+	}
+	if a := f.Admission; a.InteractiveSlots < 0 || a.PromoteAfterSeconds < 0 || a.SmallPromptTokens < 0 || a.SmallHeadStartSeconds < 0 {
+		return Config{}, errors.New("admission: interactive_slots, promote_after_seconds, small_prompt_tokens and small_head_start_seconds must be 0 or more")
+	}
+	if cfg.LeaseTTL < 0 {
+		return Config{}, errors.New("redis: lease_ttl_seconds must be 0 or more")
+	}
+	if cfg.LeaseTTL == 0 {
+		cfg.LeaseTTL = 15 * time.Second
 	}
 
 	if len(f.Sources) == 0 {

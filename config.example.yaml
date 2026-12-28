@@ -43,3 +43,30 @@ models:
 admission:
   reply_reserve_tokens: 1024
   headroom: 0.10
+
+  # The order of the waiting line. Interactive sources go before background
+  # ones and sources take turns; the numbers below tune the rest. They are
+  # placeholders (docs/open-questions.md, question 6). Leaving one out, or
+  # setting it to 0, turns that part of the rule off.
+  #   interactive_slots:        slots, across all servers, that background
+  #                             sources never take, so a person's question
+  #                             does not wait behind a full swarm
+  #   promote_after_seconds:    a background request that has waited this
+  #                             long is ordered like an interactive one
+  #   small_prompt_tokens:      a prompt this short or shorter is "small"
+  #   small_head_start_seconds: a small request is ordered as if it had
+  #                             arrived this much earlier
+  interactive_slots: 1
+  promote_after_seconds: 60
+  small_prompt_tokens: 2000
+  small_head_start_seconds: 10
+
+# Redis records which slots are in use, so that they free themselves if the
+# gateway crashes and so that a second gateway would see them. It also keeps
+# the dead letters. Leave this out to run with no Redis: the gateway then
+# keeps its slot counts in memory and writes dead letters to its log only.
+# "make redis" starts a local one.
+#   lease_ttl_seconds: how long a crashed gateway's slots stay held
+# redis:
+#   url: redis://localhost:6379/0
+#   lease_ttl_seconds: 15

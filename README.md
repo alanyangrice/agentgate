@@ -10,14 +10,15 @@ This is the skeleton. One request can travel the whole path, and the seams where
 
 - `POST /v1/chat/completions`, streamed or whole, passed through to a model server.
 - One gateway key per source (laptop, phone, swarm), each mapped to a priority.
-- A waiting line that admits by tokens and by slots, kept in memory for now.
+- A waiting line that admits by tokens and by slots. Interactive sources go first, sources take turns, and one slot is kept free for interactive requests.
+- With a Redis address in the config, slots are recorded in Redis: a crashed gateway's slots free themselves, and dead letters are kept in a Redis Stream. If Redis goes down, the gateway keeps serving from its own counts.
 - A client that disconnects stops generation on the model server and frees its slot.
 - A model server that fails or dies mid-reply produces a clear error, never a hung request.
 - Prometheus metrics from the first request: queue wait, time to first token, tokens, outcomes.
 - A fake model server whose speed, reply length, memory and failures can be changed while it runs.
 - A k6 load test, and tests that kill the real programs in mid-request.
 
-Not built yet: the Redis waiting line with priorities and fairness, retries with backoff, timeouts, the dead-letter store and dashboards. [docs/design.md](docs/design.md) says where each one plugs in.
+Not built yet: retries with backoff, timeouts and dashboards. [docs/design.md](docs/design.md) says where each one plugs in.
 
 ## Try it
 
@@ -47,6 +48,7 @@ The keys in `config.example.yaml` are for local use only. For real keys, copy th
 | `make lint` | Formatting, `go vet` and golangci-lint |
 | `make check` | All of the above, as CI runs them |
 | `make redis` then `make test-redis` | Also runs the tests that need a real Redis (needs Docker) |
+| `make redis` then `make verify-redis` | `make verify` through the Redis-backed waiting line, plus a gateway killed with `kill -9` |
 
 ## Where things are
 
@@ -54,7 +56,7 @@ The keys in `config.example.yaml` are for local use only. For real keys, copy th
 | --- | --- |
 | `cmd/gateway`, `cmd/fakeserver` | The two programs |
 | `internal/gateway` | The HTTP front door and the path of one request |
-| `internal/admission` | The waiting line: its interface, the in-memory version, and the test suite every version must pass |
+| `internal/admission` | The waiting line: its interface, the line and its ordering rule, the Redis store, and the test suite every version must pass |
 | `internal/fakeserver` | The stand-in for a vLLM model server |
 | `internal/openai` | The part of the OpenAI chat API both sides agree on |
 | `internal/core`, `internal/registry`, `internal/auth`, `internal/config`, `internal/tokens`, `internal/metrics` | Shared types, the server list, keys, config, token estimates, metric names |

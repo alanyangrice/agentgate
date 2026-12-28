@@ -21,6 +21,17 @@ import (
 // share one database.
 func Client(t *testing.T) *redis.Client {
 	t.Helper()
+	return ClientDB(t, -1)
+}
+
+// ClientDB is Client for one numbered database of the test Redis instead of
+// the one REDIS_URL names. "go test ./..." runs packages at the same time,
+// and emptying a database another package is using breaks its tests, so
+// each package that keeps state in Redis takes a number of its own:
+//
+//	2  internal/admission/redisstore
+func ClientDB(t *testing.T, db int) *redis.Client {
+	t.Helper()
 	url := os.Getenv("REDIS_URL")
 	if url == "" {
 		if os.Getenv("CI") != "" {
@@ -31,6 +42,9 @@ func Client(t *testing.T) *redis.Client {
 	opts, err := redis.ParseURL(url)
 	if err != nil {
 		t.Fatalf("REDIS_URL: %v", err)
+	}
+	if db >= 0 {
+		opts.DB = db
 	}
 	c := redis.NewClient(opts)
 	t.Cleanup(func() { _ = c.Close() })

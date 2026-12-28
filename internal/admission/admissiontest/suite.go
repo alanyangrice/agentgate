@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -176,6 +177,86 @@ func Run(t *testing.T, newAdmitter Factory) {
 		admit(t, a, r)
 	})
 
+	// The ordering promises. Each of these uses a server with one slot, so
+	// requests are served one at a time and the order can be read off.
+	interactive := core.Source{Name: "laptop", Priority: core.Interactive}
+	swarm := core.Source{Name: "swarm", Priority: core.Background}
+	batch := core.Source{Name: "batch", Priority: core.Background}
+	oneSlot := two[:1]
+
+	t.Run("an interactive request goes ahead of background requests that arrived first", func(t *testing.T) {
+		a := build(t, oneSlot, policy)
+		got := served(t, a, admit(t, a, req("r0", 10)),
+			from(swarm, "bg1", 10), from(swarm, "bg2", 10), from(interactive, "person", 10))
+		wantOrder(t, got, "person", "bg1", "bg2")
+	})
+
+	t.Run("sources take turns, however many requests each has waiting", func(t *testing.T) {
+		a := build(t, oneSlot, policy)
+		got := served(t, a, admit(t, a, req("r0", 10)),
+			from(swarm, "s1", 10), from(swarm, "s2", 10), from(swarm, "s3", 10), from(batch, "b1", 10))
+		wantOrder(t, got, "s1", "b1", "s2", "s3")
+	})
+
+	t.Run("a background request that has waited long enough is ordered like an interactive one", func(t *testing.T) {
+		p := policy
+		p.PromoteAfter = time.Minute
+		a := build(t, oneSlot, p)
+		old := from(swarm, "old", 10)
+		old.Enqueued = time.Now().Add(-2 * time.Minute)
+		got := served(t, a, admit(t, a, req("r0", 10)),
+			from(swarm, "fresh", 10), from(interactive, "person", 10), old)
+		wantOrder(t, got, "old", "person", "fresh")
+	})
+
+	t.Run("a small request gets a head start over larger ones from its own source", func(t *testing.T) {
+		p := policy
+		p.SmallTokens, p.SmallHeadStart = 50, time.Minute
+		a := build(t, oneSlot, p)
+		longAgo := from(swarm, "large-long-ago", 400)
+		longAgo.Enqueued = time.Now().Add(-2 * time.Minute)
+		got := served(t, a, admit(t, a, req("r0", 10)),
+			from(swarm, "large", 400), from(swarm, "small", 10), longAgo)
+		wantOrder(t, got, "large-long-ago", "small", "large")
+	})
+
+	t.Run("one slot is kept free for interactive sources", func(t *testing.T) {
+		p := policy
+		p.InteractiveSlots = 1
+		a := build(t, one, p) // two slots
+		bg1 := admit(t, a, from(swarm, "bg1", 10))
+		bg2 := admitAsync(a, from(swarm, "bg2", 10))
+		waitFor(t, a, func(s admission.Snapshot) bool { return s.Waiting == 1 })
+		person := admit(t, a, from(interactive, "person", 10)) // takes the slot bg2 may not have
+		bg1.Release(admission.Result{})
+		want(t, a, 1, usage{"a", 1, 110}) // one slot is free again, and it is still not for bg2
+		person.Release(admission.Result{})
+		if got := <-bg2; got.err != nil {
+			t.Fatalf("background request: %v", got.err)
+		}
+		want(t, a, 0, usage{"a", 1, 110})
+	})
+
+	t.Run("keeping a slot free never shuts background work out of a one-slot cluster", func(t *testing.T) {
+		p := policy
+		p.InteractiveSlots = 1
+		a := build(t, oneSlot, p)
+		admit(t, a, from(swarm, "bg1", 10))
+	})
+
+	t.Run("an interactive request goes around a background request stuck at the head", func(t *testing.T) {
+		p := policy
+		p.PromoteAfter = time.Minute
+		a := build(t, one, p)       // two slots, 900 tokens may be reserved
+		admit(t, a, req("r0", 400)) // 500 reserved, so 400 are left
+		stuck := from(swarm, "stuck", 700)
+		stuck.Enqueued = time.Now().Add(-2 * time.Minute) // promoted, and the oldest: it is the head
+		admitAsync(a, stuck)
+		waitFor(t, a, func(s admission.Snapshot) bool { return s.Waiting == 1 })
+		admit(t, a, from(interactive, "person", 10))
+		want(t, a, 1, usage{"a", 2, 610})
+	})
+
 	t.Run("random load never overfills a server and ends empty", func(t *testing.T) {
 		servers := []core.Server{
 			{ID: "a", URL: "http://a", Slots: 3, CacheTokens: 2000},
@@ -251,6 +332,49 @@ func req(id string, promptTokens int) admission.Request {
 		Model:        "m",
 		PromptTokens: promptTokens,
 		Enqueued:     time.Now(),
+	}
+}
+
+// from is a request of promptTokens from the given source.
+func from(source core.Source, id string, promptTokens int) admission.Request {
+	r := req(id, promptTokens)
+	r.Source = source
+	return r
+}
+
+// served reports the order in which the line serves reqs. The caller holds
+// the line's only slot as blocker, so every request has to wait. Each one
+// joins the line before the next is sent, then the slot is freed and
+// passed from one request to the next.
+func served(t *testing.T, a admission.Admitter, blocker admission.Lease, reqs ...admission.Request) []string {
+	t.Helper()
+	type result struct {
+		id string
+		admitted
+	}
+	results := make(chan result, len(reqs))
+	for i, r := range reqs {
+		pending := admitAsync(a, r)
+		go func() { results <- result{r.ID, <-pending} }()
+		waitFor(t, a, func(s admission.Snapshot) bool { return s.Waiting == i+1 })
+	}
+	blocker.Release(admission.Result{})
+	var order []string
+	for range reqs {
+		got := <-results
+		if got.err != nil {
+			t.Fatalf("Admit(%s): %v", got.id, got.err)
+		}
+		order = append(order, got.id)
+		got.lease.Release(admission.Result{})
+	}
+	return order
+}
+
+func wantOrder(t *testing.T, got []string, want ...string) {
+	t.Helper()
+	if !slices.Equal(got, want) {
+		t.Fatalf("served in the order %v, want %v", got, want)
 	}
 }
 

@@ -16,7 +16,8 @@ make check          # lint, tests with the race detector, then the real programs
 If the change touches Redis, also run:
 
 ```sh
-make redis && make test-redis
+make redis && make test-redis      # the tests that need a real Redis
+make verify-redis                  # make verify through the Redis-backed waiting line
 ```
 
 `make verify` builds both programs, starts a gateway and two fake model servers on ports 18080, 19001 and 19002, and checks from outside with `curl`: a streamed reply, a refused key, a client that disconnects, a model server killed with `kill -9` mid-reply, and the metrics page. It prints one `ok` line per check and stops everything.
@@ -35,6 +36,8 @@ make redis && make test-redis
 | Slots and tokens held, requests waiting | `curl -s localhost:8080/debug/admission -H "Authorization: Bearer dev-laptop-key"` |
 | Counters and timings | `curl -s localhost:8080/metrics \| grep ^gateway_` |
 | What a fake server saw | `curl -s localhost:9001/fake/stats` |
+| The slots each gateway holds in Redis | `redis-cli HGETALL gateway:slots` |
+| Requests that failed for good | `redis-cli XRANGE gateway:dead_letters - +` |
 | Make a fake server slow, failing, dying, failing like vLLM or silent | `curl -X PUT localhost:9001/fake/behavior -d '{"reply_tokens":100000,"tokens_per_second":50,"drop_after_tokens":0,"fail_status":0,"error_after_tokens":0,"stall_after_tokens":0}'` |
 
 After any failure you cause, `/debug/admission` must go back to zero slots in use, zero tokens reserved and nobody waiting. A slot that stays held is the bug this project exists to prevent.
