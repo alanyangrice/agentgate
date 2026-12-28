@@ -22,6 +22,16 @@ type ChatRequest struct {
 	MaxTokens           int            `json:"max_tokens,omitempty"`
 	MaxCompletionTokens int            `json:"max_completion_tokens,omitempty"`
 	StreamOptions       *StreamOptions `json:"stream_options,omitempty"`
+	// ContinueFinalMessage and AddGenerationPrompt are vLLM's way to carry
+	// on a reply that was cut off. The messages then end with the part of
+	// the reply that exists, as an assistant message, and the server
+	// writes on from there, sending only what is new. vLLM refuses the
+	// request unless AddGenerationPrompt is also sent as false, because
+	// it defaults to true and the two cannot both be on. No client sends
+	// these. The gateway adds them when it moves a half-sent reply to
+	// another server.
+	ContinueFinalMessage bool  `json:"continue_final_message,omitempty"`
+	AddGenerationPrompt  *bool `json:"add_generation_prompt,omitempty"`
 }
 
 // MaxOutputTokens is the client's cap on the reply, or 0 if it set none.
