@@ -344,6 +344,15 @@ func plan(req openai.ChatRequest, b Behavior) (pieces []openai.Message, finish s
 		var written string
 		_ = json.Unmarshal(messages[len(messages)-1].Content, &written)
 		from = len(strings.Fields(written)) // each token of the text is one word
+		// A real model writes on from whatever it is handed. The fake's
+		// reply is fixed, so it can only write on from a start of that
+		// reply, and it refuses anything else. This refusal is the
+		// fake's own: it is what makes a test fail when a gateway hands
+		// over text that is not exactly what the client holds, a space
+		// short for example.
+		if written != Reply(from) {
+			return nil, "", fmt.Errorf("the fake server can only write on from a start of its own reply, and was handed %q", written)
+		}
 	} else {
 		for i := range b.ReasoningTokens {
 			pieces = append(pieces, openai.Message{Reasoning: thought(i)})
