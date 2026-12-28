@@ -1,0 +1,281 @@
+package sim_test
+
+import (
+	"fmt"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/alanyangrice/agentgate/internal/autoscale"
+	"github.com/alanyangrice/agentgate/internal/autoscale/sim"
+	"github.com/alanyangrice/agentgate/internal/core"
+)
+
+var scaling = []autoscale.Rule{
+	autoscale.React{},
+	autoscale.React{Dial: true},
+	autoscale.Forecast{},
+	autoscale.Forecast{Spare: true},
+	autoscale.WhatIf{},
+}
+
+// load returns the load whose name starts with that number.
+func load(t *testing.T, number string) sim.Load {
+	t.Helper()
+	for _, l := range sim.Loads(1) {
+		if len(l.Name) > len(number) && l.Name[:len(number)+1] == number+" " {
+			return l
+		}
+	}
+	t.Fatalf("there is no load %s", number)
+	return sim.Load{}
+}
+
+func run(rule autoscale.Rule, l sim.Load) sim.Result {
+	m := sim.Default()
+	return sim.Run(m, m.Config(autoscale.Balanced), rule, l)
+}
+
+// replay walks a run's events and reports the most servers billed at once
+// and the state each server ended in. It fails on a move a server's life
+// does not allow.
+func replay(t *testing.T, events []sim.Event) (most int, end map[core.ServerID]autoscale.State) {
+	t.Helper()
+	end = map[core.ServerID]autoscale.State{}
+	for _, e := range events {
+		if !end[e.Server].CanBecome(e.State) {
+			t.Fatalf("at %v %s went from %v to %v", e.At, e.Server, end[e.Server], e.State)
+		}
+		end[e.Server] = e.State
+		billed := 0
+		for _, s := range end {
+			if s.Billed() {
+				billed++
+			}
+		}
+		most = max(most, billed)
+	}
+	return most, end
+}
+
+// The promises that hold for every rule on every load: all the work is
+// done, no reply is cut by a server being removed, never more than three
+// servers are paid for, and no server is left on when the work is over.
+func TestEveryRuleOnEveryLoad(t *testing.T) {
+	for _, l := range sim.Loads(1) {
+		for _, rule := range scaling {
+			t.Run(l.Name+"/"+rule.Name(), func(t *testing.T) {
+				t.Parallel()
+				res := run(rule, l)
+				if res.Unfinished != 0 {
+					t.Errorf("%d requests were not finished", res.Unfinished)
+				}
+				if res.Cut != 0 {
+					t.Errorf("%d replies were cut by a server being stopped", res.Cut)
+				}
+				most, end := replay(t, res.Events)
+				if most > autoscale.HardMax {
+					t.Errorf("%d servers were billed at once, and the limit is %d", most, autoscale.HardMax)
+				}
+				for id, state := range end {
+					if state != autoscale.Stopped {
+						t.Errorf("%s was left %v after the work was over", id, state)
+					}
+				}
+				if res.Starts != res.Stops {
+					t.Errorf("%d starts and %d stops", res.Starts, res.Stops)
+				}
+			})
+		}
+	}
+}
+
+func TestTheSameSeedGivesTheSameRun(t *testing.T) {
+	l := load(t, "4")
+	a, b := run(autoscale.Forecast{}, l), run(autoscale.Forecast{}, l)
+	if !reflect.DeepEqual(a, b) {
+		t.Error("two runs of the same load and rule differ")
+	}
+	other := sim.Loads(2)[3]
+	if c := run(autoscale.Forecast{}, other); reflect.DeepEqual(a.Swarm, c.Swarm) {
+		t.Error("another seed gave exactly the same waits, so the seed is not used")
+	}
+}
+
+func TestAFixedFleetNeverChangesAndIsPaidForThroughout(t *testing.T) {
+	l := load(t, "1")
+	res := run(autoscale.Fixed(1), l)
+	if res.Starts != 0 || res.Stops != 0 || len(res.Events) != 0 {
+		t.Errorf("starts = %d, stops = %d, events = %d; want none", res.Starts, res.Stops, len(res.Events))
+	}
+	if want := l.Length.Hours() * 3.36; res.Dollars < want-0.01 || res.Dollars > want+0.01 {
+		t.Errorf("cost $%.2f, want $%.2f for one server for %v", res.Dollars, want, l.Length)
+	}
+}
+
+func TestNothingIsPaidForBeforeTheFirstRequestOrAfterTheLast(t *testing.T) {
+	l := load(t, "3") // the first request comes after five minutes
+	res := run(autoscale.Forecast{}, l)
+	if first := res.Events[0]; first.At < 5*time.Minute || first.State != autoscale.Starting {
+		t.Errorf("the first event is %v at %v, want a start at 5 minutes or later", first.State, first.At)
+	}
+	last := res.Events[len(res.Events)-1]
+	if last.State != autoscale.Stopped || last.At >= l.Length {
+		t.Errorf("the last event is %v at %v, want a stop before the end at %v", last.State, last.At, l.Length)
+	}
+	if fixed := run(autoscale.Fixed(1), l); res.Dollars >= fixed.Dollars*1.5 {
+		t.Errorf("cost $%.2f, and one server left on all the time cost $%.2f", res.Dollars, fixed.Dollars)
+	}
+}
+
+func TestAFirstRequestWaitsOneStartupAndNoLonger(t *testing.T) {
+	res := run(autoscale.Forecast{}, load(t, "3"))
+	startup := sim.Default().Startup.Seconds()
+	if res.Swarm.WaitMax < startup-10 || res.Swarm.WaitMax > startup+10 {
+		t.Errorf("the longest wait was %.0f s, want about one startup of %.0f s", res.Swarm.WaitMax, startup)
+	}
+}
+
+func TestASteadyLoadDoesNotStartAndStopServersInTurns(t *testing.T) {
+	// Twenty agents need two servers. Anything more is a server that was
+	// stopped and started again, or one that was never needed.
+	res := run(autoscale.Forecast{}, load(t, "1"))
+	if res.Starts != 2 {
+		t.Errorf("%d starts, want 2", res.Starts)
+	}
+}
+
+func TestTheForecastStartsAServerBeforeAnyoneWaits(t *testing.T) {
+	// The ramp: one server is on and the load grows slowly past it.
+	l := load(t, "2")
+	forecast, react := run(autoscale.Forecast{}, l), run(autoscale.React{}, l)
+	if forecast.Starts < 2 {
+		t.Fatalf("the forecast started %d servers, want 2", forecast.Starts)
+	}
+	if forecast.Swarm.WaitP95 > 1 {
+		t.Errorf("with the forecast, 1 request in 20 waited %.0f s or more, want under 1 s", forecast.Swarm.WaitP95)
+	}
+	if forecast.Reread*5 > react.Reread {
+		t.Errorf("the forecast reread %d tokens and reacting reread %d, want under a fifth", forecast.Reread, react.Reread)
+	}
+}
+
+func TestAgentsThatAreAllRunningToolsKeepTheirServers(t *testing.T) {
+	// Fifteen agents go quiet for 13 minutes, twice, and come back.
+	l := load(t, "6")
+	forecast, react := run(autoscale.Forecast{}, l), run(autoscale.React{}, l)
+	if forecast.Starts != 2 {
+		t.Errorf("the forecast started %d servers, want 2: none should go in a pause", forecast.Starts)
+	}
+	if react.Starts <= forecast.Starts {
+		t.Errorf("reacting started %d servers, want more than the forecast's %d: it cannot see a paused agent", react.Starts, forecast.Starts)
+	}
+	if forecast.Swarm.Total >= react.Swarm.Total {
+		t.Errorf("a request took %.1f s with the forecast and %.1f s reacting, want less", forecast.Swarm.Total, react.Swarm.Total)
+	}
+}
+
+func TestAPersonGoesAheadOfTheSwarm(t *testing.T) {
+	// Forty agents with short conversations on one server: its sixteen
+	// slots are always taken and there is always a line. Ten people ask
+	// one question each.
+	l := sim.Load{Name: "full slots", Length: 30 * time.Minute}
+	for i := range 40 {
+		l.Agents = append(l.Agents, sim.Agent{
+			Name: fmt.Sprintf("agent-%02d", i), Turns: 30, Seed: int64(i),
+			First: 20_000, Limit: 30_000, Add: [2]autoscale.Tokens{500, 500},
+			Reply: [2]autoscale.Tokens{500, 1_000}, Pause: [2]time.Duration{time.Second, 5 * time.Second},
+		})
+	}
+	for i := range 10 {
+		l.Agents = append(l.Agents, sim.Agent{
+			Name: fmt.Sprintf("question-%02d", i), Person: true, Turns: 1, Seed: int64(100 + i),
+			Start: time.Duration(i+1) * time.Minute, First: 5_000, Reply: [2]autoscale.Tokens{100, 100},
+		})
+	}
+	res := run(autoscale.Fixed(1), l)
+	if res.Person.N != 10 || res.Swarm.WaitP95 < 5 {
+		t.Fatalf("%d questions were answered and 1 swarm request in 20 waited %.0f s: this load does not test the order", res.Person.N, res.Swarm.WaitP95)
+	}
+	if res.Person.WaitMax > 1 {
+		t.Errorf("a person waited %.0f s behind the swarm, want 1 s at most", res.Person.WaitMax)
+	}
+}
+
+func TestTheSpendingCapHoldsAndRunningRepliesFinish(t *testing.T) {
+	m := sim.Default()
+	cfg := m.Config(autoscale.Balanced)
+	cfg.SpendingCap = 2
+	res := sim.Run(m, cfg, autoscale.Forecast{}, load(t, "1"))
+
+	// Replies that are running finish, so the bill goes over the cap by
+	// what the servers cost while they drain: at the very most, every
+	// server for the whole drain deadline.
+	over := float64(autoscale.HardMax) * cfg.DrainDeadline.Hours() * float64(m.PricePerHour)
+	if res.Dollars < 2 || res.Dollars > 2+over {
+		t.Errorf("cost $%.3f, want $2 and at most $%.2f over", res.Dollars, over)
+	}
+	if _, end := replay(t, res.Events); len(end) == 0 {
+		t.Error("no server ever ran")
+	} else {
+		for id, state := range end {
+			if state != autoscale.Stopped {
+				t.Errorf("%s was left %v after the cap", id, state)
+			}
+		}
+	}
+	if res.Cut != 0 {
+		t.Errorf("%d replies were cut, want every reply that was running to finish", res.Cut)
+	}
+	if res.Unfinished == 0 {
+		t.Error("every request finished, so the cap did not bite")
+	}
+}
+
+func TestAReplyThatNeverEndsIsCutAtTheDrainDeadline(t *testing.T) {
+	m := sim.Default()
+	cfg := m.Config(autoscale.Balanced)
+	cfg.SpendingCap = 0.5
+	// One agent whose reply takes over an hour to write.
+	l := sim.Load{Name: "endless", Length: 2 * time.Hour, Agents: []sim.Agent{{
+		Name: "writer", Turns: 1, First: 10_000, Reply: [2]autoscale.Tokens{200_000, 200_000},
+	}}}
+	res := sim.Run(m, cfg, autoscale.Forecast{}, l)
+	if res.Cut != 1 {
+		t.Fatalf("%d replies were cut, want 1", res.Cut)
+	}
+	var drained, stopped time.Duration
+	for _, e := range res.Events {
+		switch e.State {
+		case autoscale.Draining:
+			drained = e.At
+		case autoscale.Stopped:
+			stopped = e.At
+		case autoscale.Starting, autoscale.Ready:
+		}
+	}
+	if got := stopped - drained; got != cfg.DrainDeadline {
+		t.Errorf("the server was stopped %v after it began to drain, want the deadline of %v", got, cfg.DrainDeadline)
+	}
+}
+
+func TestKeepingOneServerOnSparesTheFirstRequestItsWait(t *testing.T) {
+	m := sim.Default()
+	cfg := m.Config(autoscale.Balanced)
+	limits, err := autoscale.NewLimits(1, autoscale.HardMax)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Limits = limits
+	l := load(t, "8") // one question every half hour
+	kept, zero := sim.Run(m, cfg, autoscale.Forecast{}, l), run(autoscale.Forecast{}, l)
+	if kept.Person.WaitMax > 2 {
+		t.Errorf("with one server kept on, a question waited %.0f s", kept.Person.WaitMax)
+	}
+	if zero.Person.WaitMax < m.Startup.Seconds()-10 {
+		t.Errorf("from zero, the longest wait was %.0f s, want about a startup", zero.Person.WaitMax)
+	}
+	if kept.Dollars <= zero.Dollars {
+		t.Errorf("keeping one on cost $%.2f and scaling to zero $%.2f, want more", kept.Dollars, zero.Dollars)
+	}
+}
