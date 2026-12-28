@@ -1,0 +1,12 @@
+# Local services for development. The gateway and the fake model servers
+# run straight from source (make run), so only Redis lives here.
+services:
+  redis:
+    image: redis:8
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 1s
+      timeout: 3s
+      retries: 30

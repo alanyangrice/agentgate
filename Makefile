@@ -1,0 +1,31 @@
+# Everyday commands. "make check" is what CI runs.
+
+.PHONY: build test test-redis redis redis-down lint verify check run
+
+build: ## Build both programs into bin/
+	go build -o bin/ ./cmd/...
+
+test: ## Unit and end-to-end tests, with the race detector
+	go test -race -count=1 ./...
+
+redis: ## Start a local Redis in Docker
+	docker compose up -d --wait redis
+
+redis-down: ## Stop the local Redis
+	docker compose down
+
+test-redis: ## All tests, including the ones that need Redis (run "make redis" first)
+	REDIS_URL=redis://localhost:6379/0 go test -race -count=1 ./...
+
+lint: ## Formatting, vet and golangci-lint
+	@test -z "$$(gofmt -l .)" || { echo "gofmt needed on:"; gofmt -l .; exit 1; }
+	go vet ./...
+	go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0 run
+
+verify: ## Run the real programs and check the request path from outside
+	scripts/local.sh verify
+
+check: lint test verify ## Everything CI runs, except the Redis tests
+
+run: ## Run the gateway and two fake model servers until Ctrl-C
+	scripts/local.sh run
