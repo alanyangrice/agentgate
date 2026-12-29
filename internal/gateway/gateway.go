@@ -32,6 +32,7 @@ import (
 	mathrand "math/rand/v2"
 	"mime"
 	"net/http"
+	"net/url"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -101,6 +102,7 @@ func New(d Deps) http.Handler {
 	}
 	if d.Servers != nil {
 		mux.HandleFunc("GET /debug/servers", g.withSource(g.handleServers))
+		mux.HandleFunc("GET /debug/targets", g.withSource(g.handleTargets))
 	}
 	return mux
 }
@@ -167,6 +169,35 @@ func (g *gateway) handleServers(w http.ResponseWriter, _ *http.Request, _ core.S
 	g.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"servers": servers})
+}
+
+// handleTargets lists the model servers in the form Prometheus reads to
+// learn what to collect numbers from (its "HTTP service discovery": a JSON
+// list of addresses, each with labels to put on everything read there).
+//
+// Model servers come and go as the autoscaler starts and stops them, so
+// their addresses cannot be written into Prometheus's config. The gateway
+// already knows every one of them from its heartbeats. A server that stops
+// leaves this list when it leaves the gateway's, and Prometheus stops
+// asking it, where a fixed list would show a stopped server as broken.
+func (g *gateway) handleTargets(w http.ResponseWriter, _ *http.Request, _ core.Source) {
+	type target struct {
+		Targets []string          `json:"targets"`
+		Labels  map[string]string `json:"labels"`
+	}
+	targets := []target{} // an empty list is "[]" to Prometheus, not "null"
+	for _, s := range g.Servers.Known() {
+		u, err := url.Parse(s.URL)
+		if err != nil || u.Host == "" {
+			continue
+		}
+		targets = append(targets, target{
+			Targets: []string{u.Host},
+			Labels:  map[string]string{"__scheme__": u.Scheme, "server": string(s.ID), "cloud": string(s.Cloud)},
+		})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(targets)
 }
 
 // tried tells the list of servers how a try went and when it began, so
