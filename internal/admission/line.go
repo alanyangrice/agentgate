@@ -153,6 +153,7 @@ type Line struct {
 	turn     uint64
 	caches   map[core.ServerID]*cache // by server ID: what that server is believed to have cached
 	seen     map[uint64]sighting      // by conversation: its latest request
+	moved    int                      // requests given another server than their conversation's last one
 	// hold is a running average of how many seconds a request holds its
 	// slot, from grant to release. 0 until the first reply has finished.
 	hold float64
@@ -175,6 +176,9 @@ type Line struct {
 type sighting struct {
 	prompt int
 	at     time.Time
+	// server is where the conversation's last request to get a slot was
+	// sent, and empty until one has.
+	server core.ServerID
 }
 
 // rememberFor is how long a conversation is reported after its last
@@ -308,12 +312,32 @@ func (m *Line) note(req Request, now time.Time) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.seen[req.Conversation] = sighting{prompt: req.PromptTokens, at: now}
+	s := m.seen[req.Conversation] // keeps the server its last request went to
+	s.prompt, s.at = req.PromptTokens, now
+	m.seen[req.Conversation] = s
 	for id, s := range m.seen {
 		if now.Sub(s.at) > rememberFor {
 			delete(m.seen, id)
 		}
 	}
+}
+
+// sent notes which server a conversation's request was given, and counts
+// the request as moved when that is not where the one before it went. The
+// caller holds m.mu.
+//
+// It is counted here, where the slot is handed over, and not where the
+// server is chosen: a choice the ledger refuses sends nothing anywhere.
+func (m *Line) sent(conversation uint64, server core.ServerID) {
+	s, ok := m.seen[conversation]
+	if !ok {
+		return // names no conversation, or was forgotten while it waited
+	}
+	if s.server != "" && s.server != server {
+		m.moved++
+	}
+	s.server = server
+	m.seen[conversation] = s
 }
 
 // fits reports whether any of the servers could ever hold a request that
@@ -585,6 +609,7 @@ func (m *Line) dispatch(renew bool) {
 			default:
 				m.turn++
 				m.turns[w.req.Source.Name] = m.turn
+				m.sent(w.req.Conversation, server.ID)
 				l.granted = time.Now()
 				w.grant <- l
 			}
@@ -628,9 +653,17 @@ func (m *Line) Snapshot(ctx context.Context) (Snapshot, error) {
 	use := m.usage()
 	now := time.Now()
 	snap := Snapshot{
-		Waiting:       len(m.waiters),
-		Servers:       make([]ServerUsage, 0, len(servers)),
-		Conversations: make([]ConversationSeen, 0, len(m.seen)),
+		Waiting:            len(m.waiters),
+		Servers:            make([]ServerUsage, 0, len(servers)),
+		Conversations:      make([]ConversationSeen, 0, len(m.seen)),
+		ConversationsMoved: m.moved,
+		Ledger:             LedgerReachable,
+	}
+	switch {
+	case m.ledger == nil:
+		snap.Ledger = LedgerNone
+	case m.alone:
+		snap.Ledger = LedgerUnreachable
 	}
 	for _, w := range m.waiters {
 		snap.LongestWaitSeconds = max(snap.LongestWaitSeconds, now.Sub(w.joined).Seconds())

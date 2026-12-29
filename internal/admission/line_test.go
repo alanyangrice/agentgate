@@ -77,6 +77,45 @@ func TestALineThatCannotReachItsLedgerPassesTheSharedSuite(t *testing.T) {
 	})
 }
 
+// The line says where its slot counts are kept, so that a dashboard can
+// show a Redis outage that changes nothing a client can see.
+func TestTheSnapshotSaysWhetherTheLedgerCanBeReached(t *testing.T) {
+	servers := registry.Static([]core.Server{{ID: "a", URL: "http://a", Slots: 2, CacheTokens: 1000}})
+	quiet := slog.New(slog.DiscardHandler)
+	ledger := func(t *testing.T, line *admission.Line) admission.LedgerState {
+		t.Helper()
+		t.Cleanup(func() { _ = line.Close() })
+		// The line learns of an outage by asking, so one request first.
+		l, err := line.Admit(context.Background(), admission.Request{ID: "r", PromptTokens: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.Release(admission.Result{})
+		s, err := line.Snapshot(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s.Ledger
+	}
+	if got := ledger(t, admission.NewMemory(servers, admission.Policy{})); got != admission.LedgerNone {
+		t.Errorf("a line with no ledger says %q, want %q", got, admission.LedgerNone)
+	}
+	if got := ledger(t, admission.NewShared(servers, admission.Policy{}, downLedger{}, time.Hour, quiet)); got != admission.LedgerUnreachable {
+		t.Errorf("a line whose ledger is down says %q, want %q", got, admission.LedgerUnreachable)
+	}
+	if got := ledger(t, admission.NewShared(servers, admission.Policy{}, emptyLedger{}, time.Hour, quiet)); got != admission.LedgerReachable {
+		t.Errorf("a line whose ledger answers says %q, want %q", got, admission.LedgerReachable)
+	}
+}
+
+// emptyLedger is a ledger that answers, and in which no other gateway
+// holds anything.
+type emptyLedger struct{}
+
+func (emptyLedger) Sync(context.Context, admission.GatewayID, []admission.Held, *admission.Take) (map[core.ServerID]admission.Usage, bool, error) {
+	return nil, true, nil
+}
+
 // listing is a registry whose list a test can change.
 type listing struct {
 	mu      sync.Mutex
