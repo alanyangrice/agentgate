@@ -6,6 +6,13 @@
 // there (internal/autoscale/control). The servers are fake model servers
 // run as processes on this machine. Nothing here creates a real machine.
 //
+// The servers may stand for machines in more than one cloud: give one
+// -cloud flag for each. A server is then started in the cheapest cloud
+// that has a machine to give, and the money spent in all of them is one
+// bill under one spending cap. A file named after a cloud and ending in
+// ".full" in -dir, such as aws.full, stands for a cloud with no machine to
+// give: every start there fails until the file is removed.
+//
 // Two autoscalers may run for safety. Give each the same Redis and its own
 // -id, and only one of them acts at a time.
 package main
@@ -61,7 +68,10 @@ func run(log *slog.Logger) error {
 		startup  = flag.Duration("startup", 3*time.Minute, "how long a server is expected to take to start, until one has been measured")
 		giveUp   = flag.Duration("start-timeout", 10*time.Minute, "how long a server may take to start before it is stopped and tried again")
 		capFlag  = flag.Float64("spending-cap", 0, "dollars after which every server is stopped; 0 for no cap")
-		price    = flag.Float64("price-per-hour", 3.36, "dollars one server costs for an hour")
+		price    = flag.Float64("price-per-hour", 3.36, "dollars one server costs for an hour, where no -cloud says")
+		billFile = flag.String("bill", "", "file that holds the money spent, so that the spending cap outlasts this program; two autoscalers must share it (default: bill.json in -dir)")
+		lost     = flag.Duration("lost-after", 30*time.Second, "how long a server that was serving may be missing from every gateway's list before it is stopped and replaced; keep it several times the gateways' drop_after")
+		retry    = flag.Duration("retry-cloud", time.Minute, "how long a cloud is left alone after it failed to give a server; doubled after each failure that follows")
 
 		command  = flag.String("fakeserver", "fakeserver", "the fake model server program to run")
 		dir      = flag.String("dir", filepath.Join(os.TempDir(), "gateway-autoscaler"), "directory that records which servers this autoscaler started")
@@ -78,6 +88,12 @@ func run(log *slog.Logger) error {
 		name     = flag.String("id", "", "this autoscaler's name in the claim; needed with -redis")
 		ttl      = flag.Duration("claim", 10*time.Second, "how long the claim lasts without being renewed")
 	)
+	var places []place
+	flag.Func("cloud", cloudUsage, func(s string) error {
+		p, err := parsePlace(s)
+		places = append(places, p)
+		return err
+	})
 	flag.Parse()
 
 	dial, err := autoscale.ParseSetting(*setting)
@@ -92,6 +108,12 @@ func run(log *slog.Logger) error {
 		Limits: limits, Setting: dial, Shape: autoscale.Shape{Slots: *slots, Cache: autoscale.Tokens(*cache)},
 		Quiet: *quiet, DrainDeadline: *deadline, SpendingCap: autoscale.Dollars(*capFlag),
 		PricePerHour: autoscale.Dollars(*price), ReadSpeed: *read,
+	}
+	for _, p := range places {
+		if cfg.Clouds == nil {
+			cfg.Clouds = map[core.CloudName]autoscale.Cloud{}
+		}
+		cfg.Clouds[p.name] = p.cloud
 	}
 	var chosen autoscale.Rule
 	switch *rule {
@@ -126,17 +148,24 @@ func run(log *slog.Logger) error {
 
 	// The pool has one place for each server that may ever run. A name
 	// from the pool is a server ID from here on.
+	where, err := layout(places, *maximum, *ports, *register)
+	if err != nil {
+		return err
+	}
 	var ids []core.ServerID
-	port := map[core.ServerID]int{}
-	for i := range *maximum {
-		id := core.ServerID(fmt.Sprintf("fake-%d", i+1))
-		ids, port[id] = append(ids, id), *ports+i
+	in := map[core.ServerID]core.CloudName{}
+	for id, s := range where {
+		ids, in[id] = append(ids, id), s.cloud
 	}
 	servers, err := pool.NewLocal(*dir, ids, func(id core.ServerID) *exec.Cmd {
-		at := fmt.Sprintf("127.0.0.1:%d", port[id])
+		s := where[id]
 		args := []string{
-			"-addr", at, "-url", "http://" + at, "-id", string(id), "-register", *register, "-server-key", *srvKey,
+			"-addr", fmt.Sprintf("127.0.0.1:%d", s.port), "-url", fmt.Sprintf("http://127.0.0.1:%d", s.reached),
+			"-id", string(id), "-register", s.register, "-server-key", *srvKey,
 			"-slots", fmt.Sprint(*slots), "-cache-tokens", fmt.Sprint(*cache), "-startup-delay", load.String(),
+		}
+		if s.cloud != "" {
+			args = append(args, "-cloud", string(s.cloud))
 		}
 		cmd := exec.Command(*command, append(args, strings.Fields(*extra)...)...)
 		cmd.Stderr = os.Stderr
@@ -145,6 +174,7 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	servers.InClouds(in)
 
 	var lease *leader.Lease
 	if *redisURL != "" {
@@ -163,7 +193,13 @@ func run(log *slog.Logger) error {
 		}
 	}
 
-	opt := control.Options{ActiveFor: *active, Startup: *startup, StartTimeout: *giveUp, Service: 30 * time.Second, EmptyFor: *emptyFor}
+	if *billFile == "" {
+		*billFile = filepath.Join(*dir, "bill.json")
+	}
+	opt := control.Options{
+		ActiveFor: *active, Startup: *startup, StartTimeout: *giveUp, Service: 30 * time.Second, EmptyFor: *emptyFor,
+		LostAfter: *lost, Retry: *retry, BillFile: *billFile,
+	}
 	c, err := control.New(cfg, chosen, opt, servers, sources, lease, log)
 	if err != nil {
 		return err
@@ -183,7 +219,7 @@ func run(log *slog.Logger) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	log.Info("autoscaler looking", "gateways", len(sources), "rule", chosen.Name(), "setting", dial.String(), "max", *maximum, "interval", interval.String())
+	log.Info("autoscaler looking", "gateways", len(sources), "rule", chosen.Name(), "setting", dial.String(), "max", *maximum, "clouds", len(places), "interval", interval.String())
 	tick := time.NewTicker(*interval)
 	defer tick.Stop()
 	for {
