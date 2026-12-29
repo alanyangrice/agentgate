@@ -5,12 +5,13 @@ package registry
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"slices"
 	"sync"
 	"testing"
@@ -24,7 +25,19 @@ const (
 	dropAfter = 200 * time.Millisecond
 )
 
-// aGateway is a gateway's list of servers behind its heartbeat address.
+// The made-up gateway names in these tests must not be sent to a proxy
+// that the environment names.
+func init() {
+	fromEnvironment := newTransport
+	newTransport = func() *http.Transport {
+		tr := fromEnvironment()
+		tr.Proxy = nil
+		return tr
+	}
+}
+
+// aGateway is a gateway's list of servers, and the address to connect to
+// for its heartbeats.
 func aGateway(t *testing.T) (*Live, string) {
 	t.Helper()
 	live := NewLive(nil, Limits{DropAfter: dropAfter}, slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -32,7 +45,7 @@ func aGateway(t *testing.T) (*Live, string) {
 	mux.Handle("PUT /servers/{id}", live.Handler("server-key"))
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
-	return live, ts.URL
+	return live, ts.Listener.Addr().String()
 }
 
 // names stands in for the name service: what the gateway's name stands for
@@ -135,25 +148,74 @@ func TestALookupThatFailsKeepsTheHeartbeatsGoing(t *testing.T) {
 	}
 }
 
-func TestAddressesPutsEachIPInPlaceOfTheName(t *testing.T) {
-	for _, c := range []struct {
-		gateway string
-		ips     []string
-		want    []string
-	}{
-		{"http://gateway:8080", []string{"10.0.0.1", "10.0.0.2"}, []string{"http://10.0.0.1:8080", "http://10.0.0.2:8080"}},
-		{"http://gateway", []string{"10.0.0.1"}, []string{"http://10.0.0.1"}},
-		{"http://gateway:8080", []string{"fd00::1"}, []string{"http://[fd00::1]:8080"}},
-		{"http://gateway", []string{"fd00::1"}, []string{"http://[fd00::1]"}},
-		{"http://127.0.0.1:8080", []string{"127.0.0.1"}, []string{"http://127.0.0.1:8080"}},
+func TestResolveGivesOneAddressToConnectToForEachIP(t *testing.T) {
+	for _, c := range []struct{ gateway, want string }{
+		{"http://127.0.0.1:8080", "127.0.0.1:8080"},
+		{"http://127.0.0.1", "127.0.0.1:80"},
+		{"https://127.0.0.1", "127.0.0.1:443"},
+		{"https://[::1]:8443", "[::1]:8443"},
+		{"not an address", ""},
 	} {
-		u, err := url.Parse(c.gateway)
-		if err != nil {
-			t.Fatal(err)
+		got, err := resolve(context.Background(), c.gateway)
+		if err != nil || !slices.Equal(got, []string{c.want}) {
+			t.Errorf("resolve(%q) = %q, %v, want only %q", c.gateway, got, err, c.want)
 		}
-		if got := addresses(u, c.ips); !slices.Equal(got, c.want) {
-			t.Errorf("addresses(%s, %v) = %v, want %v", c.gateway, c.ips, got, c.want)
-		}
+	}
+}
+
+// The gateway is asked for by its name also when its name stands for
+// several addresses. A gateway reached over https proves who it is with a
+// certificate made out to its name, not to an address, and a proxy in
+// front of the gateways tells sites apart by the name it is asked for.
+func TestAHeartbeatAsksForTheGatewayByItsName(t *testing.T) {
+	live := NewLive(nil, Limits{DropAfter: dropAfter}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	heartbeats := live.Handler("server-key")
+	var mu sync.Mutex
+	var askedFor, provenAs []string // the Host of each heartbeat, and the name each connection asked a certificate for
+	mux := http.NewServeMux()
+	mux.HandleFunc("PUT /servers/{id}", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		askedFor = append(askedFor, r.Host)
+		mu.Unlock()
+		heartbeats.ServeHTTP(w, r)
+	})
+	ts := httptest.NewUnstartedServer(mux)
+	ts.TLS = &tls.Config{GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		mu.Lock()
+		provenAs = append(provenAs, hello.ServerName)
+		mu.Unlock()
+		return nil, nil
+	}}
+	ts.StartTLS() // its certificate is made out to example.com
+	defer ts.Close()
+
+	// The server trusts whoever signed the stand-in gateway's certificate.
+	oldTransport := newTransport
+	newTransport = func() *http.Transport {
+		tr := oldTransport()
+		tr.TLSClientConfig = &tls.Config{RootCAs: x509.NewCertPool()}
+		tr.TLSClientConfig.RootCAs.AddCert(ts.Certificate())
+		return tr
+	}
+	oldResolve := resolve
+	resolve = func(context.Context, string) ([]string, error) { return []string{ts.Listener.Addr().String()}, nil }
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		self := core.Server{ID: "s1", URL: "http://s1:8000", Slots: 2, CacheTokens: 1000}
+		Announce(ctx, "https://example.com:8443", "server-key", self, func() State { return Serving }, beat, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	}()
+	t.Cleanup(func() { cancel(); <-done; resolve, newTransport = oldResolve, oldTransport })
+
+	within(t, "the gateway reached over https lists the model server", func() bool { return lists(live) })
+	mu.Lock()
+	defer mu.Unlock()
+	if slices.ContainsFunc(askedFor, func(host string) bool { return host != "example.com:8443" }) {
+		t.Errorf("the heartbeats asked for %q, want every one to ask for example.com:8443", askedFor)
+	}
+	if slices.ContainsFunc(provenAs, func(name string) bool { return name != "example.com" }) {
+		t.Errorf("the connections asked the gateway to prove it is %q, want every one to ask for example.com", provenAs)
 	}
 }
 
@@ -175,7 +237,7 @@ func TestEachGatewayIsToldTheDelayToItself(t *testing.T) {
 		})
 		ts := httptest.NewServer(mux)
 		t.Cleanup(ts.Close)
-		return live, ts.URL
+		return live, ts.Listener.Addr().String()
 	}
 	near, nearURL := gateway(0)
 	far, farURL := gateway(added)
