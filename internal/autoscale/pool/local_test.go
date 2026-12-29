@@ -320,3 +320,46 @@ func TestIDsThatCannotBeFileNamesAreRefused(t *testing.T) {
 		}
 	}
 }
+
+// A cloud that has no machine to give refuses a start, and only a start,
+// and only there. The file that stands for it is "<cloud>.full" in the
+// pool's directory.
+func TestACloudWithNoMachineToGiveRefusesAStartThere(t *testing.T) {
+	dir := t.TempDir()
+	p := newPool(t, dir, sleeper)
+	p.InClouds(map[core.ServerID]core.CloudName{"gpu-1": "aws", "gpu-2": "azure"})
+	if got := list(t, p); got["gpu-1"].Cloud != "aws" || got["gpu-2"].Cloud != "azure" {
+		t.Fatalf("the pool lists %+v, want gpu-1 in aws and gpu-2 in azure", got)
+	}
+	full := filepath.Join(dir, "aws.full")
+	if err := os.WriteFile(full, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Start("gpu-1"); err == nil || !strings.Contains(err.Error(), "aws has no machine to give") {
+		t.Fatalf("a start in the full cloud gave %v, want an error that says aws has no machine to give", err)
+	}
+	if list(t, p)["gpu-1"].Running {
+		t.Fatal("the server runs although its start was refused")
+	}
+	if err := p.Start("gpu-2"); err != nil || !list(t, p)["gpu-2"].Running {
+		t.Fatalf("a start in the other cloud gave %v, want it to run", err)
+	}
+
+	// Once the cloud has machines again a start works, and a server that
+	// runs there is left alone when the cloud fills up later.
+	if err := os.Remove(full); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Start("gpu-1"); err != nil || !list(t, p)["gpu-1"].Running {
+		t.Fatalf("with the file gone a start gave %v, want it to run", err)
+	}
+	if err := os.WriteFile(full, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !list(t, p)["gpu-1"].Running {
+		t.Fatal("a server that was running stopped when its cloud filled up")
+	}
+	if err := p.Stop("gpu-1"); err != nil || list(t, p)["gpu-1"].Running {
+		t.Fatalf("stopping a server in a full cloud gave %v, want it stopped", err)
+	}
+}

@@ -333,3 +333,24 @@ Your prediction:
 ```
 go test ./test/failure -run TestGatewayPausesForAMomentUnderLoad -v
 ```
+
+## Two clouds
+
+Scenario 22 runs model servers in two places. Two are beside the gateway, as servers in AWS would be. Two are behind a small program that stands in for the private link to another cloud, as servers in Azure would be: their heartbeats reach the gateway through it, and the gateway's requests reach them through it. The gateway takes a server off its list after one second without a heartbeat. Each far server is set to turn itself off when no gateway has taken a heartbeat for three seconds. The gateway's limits on a silent server are the long ones: 2 minutes before a reply begins, 30 seconds in the middle of one.
+
+### 22. The link between two clouds breaks under load
+
+Twelve clients ask at once. Each reply takes three seconds. Eight replies stream, four of them from the far servers, and four requests wait in line. Then the link is cut. Nothing is closed by it: every connection through the link stays open, and nothing more arrives in either direction. The far servers keep running and keep writing their replies into a link that passes nothing.
+
+- What do the four clients whose replies were streaming from the far servers see? How long after the cut?
+- The gateway is still connected to the far servers and no error has come back. What tells it that something is wrong, and how long does that take?
+- What happens to the four requests that were waiting?
+- The far servers cannot be reached by anyone. What becomes of them, and who pays for them until then?
+- Had the far servers been reading a long prompt in silence, with the link working, would the gateway have treated them the same way?
+
+Your prediction:
+
+```
+go test ./test/failure -run TestLinkBetweenTwoCloudsBreaksUnderLoad -v
+```
+

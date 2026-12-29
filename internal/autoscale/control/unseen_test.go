@@ -396,6 +396,7 @@ func TestAtTheSpendingCapServersAreStoppedThoughAGatewayIsSilent(t *testing.T) {
 // are doing is whatever the canned gateways say.
 type bench struct {
 	pool *pool.Local
+	dir  string // the pool's directory
 	cfg  autoscale.Config
 	opt  control.Options
 }
@@ -403,7 +404,8 @@ type bench struct {
 func newBench(t *testing.T) *bench {
 	t.Helper()
 	ids := []core.ServerID{"fake-1", "fake-2"}
-	p, err := pool.NewLocal(t.TempDir(), ids, func(core.ServerID) *exec.Cmd { return exec.Command("sleep", "60") }, time.Second)
+	dir := t.TempDir()
+	p, err := pool.NewLocal(dir, ids, func(core.ServerID) *exec.Cmd { return exec.Command("sleep", "60") }, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -417,9 +419,9 @@ func newBench(t *testing.T) *bench {
 		t.Fatal(err)
 	}
 	return &bench{
-		pool: p,
-		cfg:  autoscale.Config{Limits: limits, Setting: autoscale.Balanced, Shape: autoscale.Shape{Slots: 2, Cache: 10_000}, Quiet: quiet, DrainDeadline: time.Minute, PricePerHour: 3.36, ReadSpeed: 7000},
-		opt:  control.Options{ActiveFor: time.Minute, Startup: startupDelay, StartTimeout: time.Second, Service: time.Second, EmptyFor: emptyFor},
+		pool: p, dir: dir,
+		cfg: autoscale.Config{Limits: limits, Setting: autoscale.Balanced, Shape: autoscale.Shape{Slots: 2, Cache: 10_000}, Quiet: quiet, DrainDeadline: time.Minute, PricePerHour: 3.36, ReadSpeed: 7000},
+		opt: control.Options{ActiveFor: time.Minute, Startup: startupDelay, StartTimeout: time.Second, Service: time.Second, EmptyFor: emptyFor},
 	}
 }
 

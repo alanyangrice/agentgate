@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -41,6 +42,13 @@ func main() {
 	flag.IntVar(&self.Slots, "slots", 2, "how many requests at once to tell the gateway this server runs")
 	interval := flag.Duration("heartbeat", time.Second, "time between heartbeats to the gateway")
 	cloud := flag.String("cloud", "", "the place this server runs in, such as aws or azure, to tell the gateway; empty to say nothing")
+	// A machine in another cloud that has lost its way to every gateway
+	// serves nobody and still costs money. Whoever started it may have
+	// lost its way to it as well, or be gone. So it can be told to turn
+	// itself off. A real machine would have to do that through its
+	// cloud: on Azure a machine shut down from inside is still paid for
+	// until it is deallocated.
+	silence := flag.Duration("stop-after-silence", 0, "exit when no gateway has taken a heartbeat for this long, counted from the start; 0 to stay up. Needs -register")
 	flag.Parse()
 
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
@@ -72,9 +80,30 @@ func main() {
 				return registry.Serving
 			}
 		}
+		// taken notes when a gateway, any of them, last took a heartbeat.
+		// The time is kept as time since the program began, which Go
+		// reads from a clock that only runs forward. The time of day can
+		// be set back or ahead while the server runs, and a jump ahead
+		// would look like a long silence and turn a healthy server off.
+		began := time.Now()
+		var heard atomic.Int64
+		taken := func() { heard.Store(int64(time.Since(began))) }
 		for _, gateway := range strings.Split(*gateways, ",") {
-			go registry.Announce(context.Background(), strings.TrimSpace(gateway), *key, self, state, *interval, log)
+			go registry.Announce(context.Background(), strings.TrimSpace(gateway), *key, self, state, *interval, log, taken)
 		}
+		if *silence > 0 {
+			go func() {
+				for range time.Tick(min(*silence/4, time.Second)) {
+					if silent := time.Since(began) - time.Duration(heard.Load()); silent > *silence {
+						log.Warn("no gateway has taken a heartbeat; turning off", "server", self.ID, "silent_seconds", silent.Seconds())
+						os.Exit(0)
+					}
+				}
+			}()
+		}
+	} else if *silence > 0 {
+		log.Error("-stop-after-silence needs -register: a server that sends no heartbeats cannot tell that it has lost the gateways")
+		os.Exit(2)
 	}
 	srv := &http.Server{
 		Addr:              *addr,

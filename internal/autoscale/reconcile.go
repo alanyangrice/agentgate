@@ -65,14 +65,31 @@ type Action struct {
 //
 // More servers: a draining server is resumed before a stopped one is
 // started, because it is already paid for and still holds its agents'
-// conversations.
+// conversations. A stopped server is started in the cheapest cloud that is
+// not closed (clouds.go).
 //
 // Fewer servers: a server that is still starting is stopped first, because
-// it holds nothing. Then the ready server that holds the least is drained.
+// it holds nothing. Then the ready server that costs the most is drained,
+// and among servers of one price the one that holds the least. Price comes
+// first because the saving lasts for as long as the server stays off, and
+// what it held is read again once.
+//
+// Moving back: servers that were started in a dear cloud while the cheap one
+// had no machine would otherwise stay for as long as the load needs them.
+// So when the number is right and nothing else is going on, and a server
+// could be started in a cloud cheaper than that of the dearest ready one,
+// it is started as that one's replacement. While it starts, both are kept.
+// Once it is ready there is one server too many, and the dearest is the
+// first to go. The replacement is one server more for a few minutes, so
+// none is started when every server allowed is already running. And none
+// is started unless the decision says that a server more would be taken
+// away again at once (Decision.Spare): Decide removes nothing until it has
+// watched a whole quiet period, and a replacement started before that
+// would sit beside the dear server it was meant to replace.
 //
 // A draining server is stopped once its last reply has ended, or at the
 // drain deadline if a reply does not end.
-func Reconcile(cfg Config, servers []Server, want Count, now time.Time) []Action {
+func Reconcile(cfg Config, servers []Server, d Decision, now time.Time) []Action {
 	servers = slices.Clone(servers)
 	slices.SortFunc(servers, func(a, b Server) int { return cmp.Compare(a.ID, b.ID) })
 
@@ -89,7 +106,8 @@ func Reconcile(cfg Config, servers []Server, want Count, now time.Time) []Action
 	}
 
 	var out []Action
-	more := want.Int() - len(wanted)
+	more := d.Want.Int() - len(wanted)
+	running, steady := len(wanted)+len(draining), more == 0 && len(draining) == 0
 
 	// Resume the draining servers that hold the most.
 	slices.SortStableFunc(draining, func(a, b Server) int { return cmp.Compare(b.Cached, a.Cached) })
@@ -103,17 +121,56 @@ func Reconcile(cfg Config, servers []Server, want Count, now time.Time) []Action
 			out = append(out, Action{Stop, s.ID})
 		}
 	}
-	for len(stopped) > 0 && more > 0 {
-		out = append(out, Action{Start, stopped[0].ID})
-		stopped = stopped[1:]
-		more--
+	startOrder(cfg, stopped)
+	for _, s := range stopped {
+		if more > 0 && !s.Closed {
+			out = append(out, Action{Start, s.ID})
+			more--
+		}
 	}
 
-	// The first to go: starting before ready, then the one that holds
-	// the least, then the least busy.
+	// dearest is the highest price among the ready servers, and
+	// replacing is true while a server is starting in a cheaper cloud
+	// than that: the replacement of a dear server, on its way.
+	var dearest Dollars
+	starting := false
+	for _, s := range wanted {
+		if s.State == Ready {
+			dearest = max(dearest, cfg.Price(s.Cloud))
+		}
+		starting = starting || s.State == Starting
+	}
+	replacing := func(s Server) bool { return s.State == Starting && cfg.Price(s.Cloud) < dearest }
+	if steady && d.Spare && !starting && running < cfg.Limits.Max() {
+		for _, s := range stopped {
+			if !s.Closed {
+				// stopped is in start order, so this is the cheapest
+				// server that could be started.
+				if cfg.Price(s.Cloud) < dearest {
+					out = append(out, Action{Start, s.ID})
+				}
+				break
+			}
+		}
+	}
+
+	// The first to go: starting before ready, then the one that costs
+	// the most, then the one that holds the least, then the least busy.
+	// A replacement on its way is not one too many: it is kept, and so
+	// is the server it replaces, until it is ready.
+	kept := wanted[:0:0]
+	for _, s := range wanted {
+		if replacing(s) {
+			more++
+		} else {
+			kept = append(kept, s)
+		}
+	}
+	wanted = kept
 	slices.SortStableFunc(wanted, func(a, b Server) int {
 		return cmp.Or(
 			cmp.Compare(a.State, b.State),
+			cmp.Compare(cfg.Price(b.Cloud), cfg.Price(a.Cloud)),
 			cmp.Compare(a.Cached, b.Cached),
 			cmp.Compare(a.Busy, b.Busy),
 		)

@@ -67,6 +67,26 @@ type Model struct {
 	Interval time.Duration
 	// ActiveFor is how long an agent may be quiet and still count.
 	ActiveFor time.Duration
+	// Clouds are the places servers can be started in. With none there
+	// is one place, with Startup and PricePerHour above and as many
+	// servers as the autoscaler may run.
+	Clouds []Place
+	// Retry is how long a cloud is left alone after it refused a start,
+	// the first time (autoscale.Closures).
+	Retry time.Duration
+}
+
+// Place is one cloud: how many servers it can run, what one costs, how
+// long one takes to start, and when it has no machine to give.
+type Place struct {
+	Name         core.CloudName
+	Servers      int
+	PricePerHour autoscale.Dollars
+	Startup      time.Duration
+	// Full is the stretches of the run, counted from its start, in which
+	// every start in this cloud is refused, as a cloud refuses that is
+	// out of GPU machines. Servers already running there stay.
+	Full [][2]time.Duration
 }
 
 // Default is one g7e.2xlarge running vLLM, as far as it is known without
@@ -92,7 +112,7 @@ func (m Model) Config(setting autoscale.Setting) autoscale.Config {
 	if err != nil {
 		panic(err)
 	}
-	return autoscale.Config{
+	cfg := autoscale.Config{
 		Limits:        limits,
 		Setting:       setting,
 		Shape:         m.Shape,
@@ -101,6 +121,13 @@ func (m Model) Config(setting autoscale.Setting) autoscale.Config {
 		PricePerHour:  m.PricePerHour,
 		ReadSpeed:     m.ReadSpeed,
 	}
+	for _, p := range m.Clouds {
+		if cfg.Clouds == nil {
+			cfg.Clouds = map[core.CloudName]autoscale.Cloud{}
+		}
+		cfg.Clouds[p.Name] = autoscale.Cloud{PricePerHour: p.PricePerHour, Startup: p.Startup}
+	}
+	return cfg
 }
 
 // Agent is one agent's script. The sizes and pauses of its turns are drawn
@@ -151,8 +178,11 @@ type Result struct {
 	// was not on the server its request went to.
 	Reread autoscale.Tokens
 	// Starts and Stops count servers started and stopped. Cut counts
-	// replies ended by a server being stopped under them.
-	Starts, Stops, Cut int
+	// replies ended by a server being stopped under them. Refused counts
+	// starts a cloud refused because it had no machine to give.
+	Starts, Stops, Cut, Refused int
+	// HoursIn is the server hours paid for in each cloud.
+	HoursIn map[core.CloudName]float64
 	// Events is every change of a server's state, in order.
 	Events []Event
 }
@@ -183,6 +213,7 @@ const step = time.Second
 
 type server struct {
 	id      core.ServerID
+	in      *Place
 	state   autoscale.State
 	since   time.Time
 	readyAt time.Time
@@ -225,9 +256,10 @@ type world struct {
 	queue   []*request
 	running []*request
 	tracker autoscale.Tracker
-	startup []time.Duration // measured starts
-	service float64         // seconds a request holds a slot, a running average
-	billed  time.Duration
+	startup map[core.CloudName][]time.Duration // measured starts, by cloud
+	closed  autoscale.Closures                 // the clouds that refused a start lately
+	service float64                            // seconds a request holds a slot, a running average
+	billed  map[core.CloudName]time.Duration
 	res     Result
 	waits   [2][]float64
 	firsts  [2][]float64
@@ -241,14 +273,24 @@ func Run(m Model, cfg autoscale.Config, rule autoscale.Rule, load Load) Result {
 	if err := cfg.Check(); err != nil {
 		panic(fmt.Sprintf("sim: %v", err))
 	}
-	w := &world{m: m, cfg: cfg, now: epoch}
+	w := &world{m: m, cfg: cfg, now: epoch, startup: map[core.CloudName][]time.Duration{}, billed: map[core.CloudName]time.Duration{}}
 	fixed, _ := rule.(autoscale.Fixed)
-	for i := range cfg.Limits.Max() {
-		s := &server{id: core.ServerID(fmt.Sprintf("gpu-%d", i+1)), since: epoch, cache: map[string]*entry{}}
-		if i < int(fixed) {
-			s.state = autoscale.Ready
+	places := m.Clouds
+	if len(places) == 0 {
+		places = []Place{{Servers: cfg.Limits.Max(), PricePerHour: m.PricePerHour, Startup: m.Startup}}
+	}
+	for p := range places {
+		for i := range places[p].Servers {
+			name := "gpu"
+			if places[p].Name != "" {
+				name = string(places[p].Name)
+			}
+			s := &server{id: core.ServerID(fmt.Sprintf("%s-%d", name, i+1)), in: &places[p], since: epoch, cache: map[string]*entry{}}
+			if len(w.servers) < int(fixed) {
+				s.state = autoscale.Ready
+			}
+			w.servers = append(w.servers, s)
 		}
-		w.servers = append(w.servers, s)
 	}
 	agents := make([]*agent, len(load.Agents))
 	for i, a := range load.Agents {
@@ -265,13 +307,13 @@ func Run(m Model, cfg autoscale.Config, rule autoscale.Rule, load Load) Result {
 			var d autoscale.Decision
 			obs := w.observe()
 			d, mem = autoscale.Decide(cfg, rule, obs, mem)
-			for _, a := range autoscale.Reconcile(cfg, obs.Servers, d.Want, w.now) {
+			for _, a := range autoscale.Reconcile(cfg, obs.Servers, d, w.now) {
 				w.apply(a, d.Note)
 			}
 		}
 		for _, s := range w.servers {
 			if s.state.Billed() {
-				w.billed += step
+				w.billed[s.in.Name] += step
 			}
 		}
 	}
@@ -280,8 +322,13 @@ func Run(m Model, cfg autoscale.Config, rule autoscale.Rule, load Load) Result {
 		w.res.Unfinished += a.Turns - a.sent
 	}
 	w.res.Unfinished += len(w.queue) + len(w.running)
-	w.res.ServerHours = w.billed.Hours()
-	w.res.Dollars = w.billed.Hours() * float64(m.PricePerHour)
+	w.res.HoursIn = map[core.CloudName]float64{}
+	for _, p := range places {
+		hours := w.billed[p.Name].Hours()
+		w.res.HoursIn[p.Name] = hours
+		w.res.ServerHours += hours
+		w.res.Dollars += hours * float64(p.PricePerHour)
+	}
 	w.res.Person = times(w.waits[0], w.firsts[0], w.totals[0])
 	w.res.Swarm = times(w.waits[1], w.firsts[1], w.totals[1])
 	return w.res
@@ -326,7 +373,8 @@ func between[T ~int | ~int64](rng *rand.Rand, r [2]T) T {
 func (w *world) finishStarts() {
 	for _, s := range w.servers {
 		if s.state == autoscale.Starting && !w.now.Before(s.readyAt) {
-			w.startup = append(w.startup, w.now.Sub(s.since))
+			w.startup[s.in.Name] = append(w.startup[s.in.Name], w.now.Sub(s.since))
+			w.closed.Worked(s.in.Name)
 			w.move(s, autoscale.Ready, "started")
 		}
 	}
@@ -490,29 +538,53 @@ func (w *world) observe() autoscale.Observation {
 		At:      w.now,
 		Waiting: len(w.queue),
 		Agents:  w.tracker.Agents(w.now, w.m.ActiveFor),
-		Startup: w.m.Startup,
 		Service: time.Duration(w.service * float64(time.Second)),
-		Spent:   autoscale.Dollars(w.billed.Hours()) * w.m.PricePerHour,
-	}
-	if n := len(w.startup); n > 0 {
-		// The average of the last few starts, as the autoscaler will
-		// measure it.
-		recent := w.startup[max(0, n-5):]
-		var sum time.Duration
-		for _, d := range recent {
-			sum += d
-		}
-		obs.Startup = sum / time.Duration(len(recent))
 	}
 	for _, r := range w.queue {
 		obs.LongestWait = max(obs.LongestWait, w.now.Sub(r.arrived))
 	}
+	spent := map[*Place]bool{}
 	for _, s := range w.servers {
+		if !spent[s.in] {
+			spent[s.in] = true
+			obs.Spent += autoscale.Dollars(w.billed[s.in.Name].Hours()) * s.in.PricePerHour
+		}
 		obs.Servers = append(obs.Servers, autoscale.Server{
-			ID: s.id, State: s.state, Since: s.since, Busy: s.busy, Held: s.held, Cached: s.cached,
+			ID: s.id, Cloud: s.in.Name, Closed: w.closed.Closed(s.in.Name, w.now),
+			State: s.state, Since: s.since, Busy: s.busy, Held: s.held, Cached: s.cached,
 		})
 	}
+	// The startup time the rule plans with is that of the cloud the next
+	// start would go to: the average of the last few starts there, as the
+	// autoscaler will measure it, or the cloud's own number until one has
+	// been timed.
+	next, _ := autoscale.Next(w.cfg, obs.Servers)
+	for _, s := range w.servers {
+		if s.id == next.ID || next.ID == "" {
+			obs.Startup = s.in.Startup
+			if n := len(w.startup[s.in.Name]); n > 0 {
+				recent := w.startup[s.in.Name][max(0, n-5):]
+				var sum time.Duration
+				for _, d := range recent {
+					sum += d
+				}
+				obs.Startup = sum / time.Duration(len(recent))
+			}
+			break
+		}
+	}
 	return obs
+}
+
+// full reports whether the server's cloud has no machine to give now.
+func (w *world) full(s *server) bool {
+	at := w.now.Sub(epoch)
+	for _, f := range s.in.Full {
+		if at >= f[0] && at < f[1] {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *world) apply(a autoscale.Action, why string) {
@@ -522,7 +594,18 @@ func (w *world) apply(a autoscale.Action, why string) {
 		}
 		switch a.Step {
 		case autoscale.Start:
-			s.readyAt = w.now.Add(w.m.Startup)
+			if w.full(s) {
+				// The cloud refuses. It is left alone for a while,
+				// and the next look starts a server elsewhere. With
+				// one cloud there is no elsewhere, and it is asked
+				// again at the next look, as the real autoscaler does.
+				if len(w.m.Clouds) > 1 {
+					w.closed.Failed(s.in.Name, w.now, w.m.Retry)
+				}
+				w.res.Refused++
+				return
+			}
+			s.readyAt = w.now.Add(s.in.Startup)
 			w.res.Starts++
 		case autoscale.Stop:
 			w.res.Stops++

@@ -30,6 +30,9 @@ import (
 // Machine is one server the pool knows.
 type Machine struct {
 	ID core.ServerID
+	// Cloud is where the server runs. It is empty when the pool has only
+	// one place.
+	Cloud core.CloudName
 	// Running means its process exists. It says nothing about whether
 	// the server is ready for requests: the gateway knows that from the
 	// server's heartbeats.
@@ -43,9 +46,16 @@ type Machine struct {
 // The record of what is running is one file per server in a directory,
 // holding the process ID and the command line the server was started with.
 // A file whose process has gone is removed the next time anyone looks.
+//
+// The servers may stand for machines in more than one cloud (InClouds). A
+// real cloud sometimes has no machine to give. To stand for that, a file
+// named after the cloud and ending in ".full", such as "aws.full", in the
+// pool's directory makes every start in that cloud fail until the file is
+// removed. Servers already running there are not touched.
 type Local struct {
 	dir     string
 	ids     []core.ServerID
+	clouds  map[core.ServerID]core.CloudName
 	command func(core.ServerID) *exec.Cmd
 	grace   time.Duration
 }
@@ -74,6 +84,14 @@ func NewLocal(dir string, ids []core.ServerID, command func(core.ServerID) *exec
 	return &Local{dir: dir, ids: ids, command: command, grace: grace}, nil
 }
 
+// InClouds says which cloud each server stands in. A server it does not
+// name is in no cloud. Call it before the pool is used.
+//
+// The cloud comes from what the pool is told now and not from the record of
+// a running server, so a server started before its cloud was named is still
+// found, counted and stopped.
+func (p *Local) InClouds(of map[core.ServerID]core.CloudName) { p.clouds = of }
+
 // List reports every server of the pool, running or not, sorted by ID.
 func (p *Local) List() ([]Machine, error) {
 	out := make([]Machine, 0, len(p.ids))
@@ -82,7 +100,7 @@ func (p *Local) List() ([]Machine, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, Machine{ID: id, Running: pid != 0, PID: pid})
+		out = append(out, Machine{ID: id, Cloud: p.clouds[id], Running: pid != 0, PID: pid})
 	}
 	return out, nil
 }
@@ -96,6 +114,12 @@ func (p *Local) Start(id core.ServerID) error {
 	}
 	if pid, err := p.running(id); err != nil || pid != 0 {
 		return err
+	}
+	if cloud := p.clouds[id]; cloud != "" {
+		full := filepath.Join(p.dir, string(cloud)+".full")
+		if _, err := os.Stat(full); err == nil {
+			return fmt.Errorf("pool: start %s: %s has no machine to give (%s exists)", id, cloud, full)
+		}
 	}
 	cmd := p.command(id)
 	// A group of its own, so that Ctrl-C in the autoscaler's terminal

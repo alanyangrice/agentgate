@@ -716,9 +716,137 @@ grep -q '"step":"drain"' "$work/autoscaler.log" \
   || fail "a second model server was started on the port of one that runs; the autoscaler's log has: $(grep -m 3 'address already in use' "$work/autoscaler.log")"
 pass "once the agent has gone quiet the autoscaler drains the server, stops it, and leaves no server process behind"
 
-# The autoscaler has done its part. The checks below start and stop model
-# servers by hand again, so it must not start any of its own meanwhile.
+# Two clouds. The autoscaler has two servers it can start in "aws" and two
+# in "azure", which costs nearly twice as much. The azure servers and the
+# gateway reach each other only through a link that holds everything for
+# 20 ms each way and can be cut, as the private network between two clouds
+# would. A file named aws.full in the autoscaler's directory stands for a
+# cloud with no GPU machine to give.
 kill "$as_pid"; wait "$as_pid" 2>/dev/null || true
+a1=$((f1 + 10)) # the first azure server's own port; the gateway reaches it on the port 100 above
+"$work/link" -delay 20ms -control "127.0.0.1:$((gw + 21))" -forward "127.0.0.1:$((gw + 20))=127.0.0.1:$gw" \
+  -forward "127.0.0.1:$((a1 + 100))=127.0.0.1:$a1" -forward "127.0.0.1:$((a1 + 101))=127.0.0.1:$((a1 + 1))" \
+  -forward "127.0.0.1:$((a1 + 109))=127.0.0.1:$((a1 + 9))" 2> "$work/link.log" & pids+=($!)
+link() { curl -s -o /dev/null -X PUT "127.0.0.1:$((gw + 21))/link" -d "{\"cut\": $1}"; } # link true: cut it
+mkdir -p "$work/clouds"
+start_clouds() { # start_clouds <the most servers it may run> [the quiet period, 1s if not given]
+  "$work/autoscaler" -addr "127.0.0.1:$as" -gateways "$url" -key "$key" -server-key dev-server-key \
+    -fakeserver "$work/fakeserver" -dir "$work/clouds" -max "$1" -slots 2 -cache-tokens 200000 -spending-cap 5 \
+    -cloud "name=aws,price=3.36,servers=2,first-port=$f1" \
+    -cloud "name=azure,price=6.38,servers=2,first-port=$a1,port-shift=100,register=http://127.0.0.1:$((gw + 20))" \
+    -interval 200ms -quiet "${2:-1s}" -active-for 1m -empty-for 500ms -startup 1s -start-timeout 30s -server-startup-delay 1s \
+    -lost-after 3s -retry-cloud 2s \
+    -server-args "-reply-tokens 20 -tokens-per-second 100 -prompt-tokens-per-second 5000 -heartbeat 200ms -stop-after-silence 20s" 2>> "$work/clouds.log" &
+  as_pid=$!
+  pids+=("$as_pid")
+}
+wait_long() { # wait_until, for up to 45 s: a start, a drain, a quiet period or a cut link takes many seconds
+  local what="$1"; shift
+  for _ in $(seq 450); do "$@" && return 0; sleep 0.1; done
+  fail "timed out waiting until $what; the autoscaler says: $(view)"
+}
+# in_state <id> <cloud> <state>: the autoscaler's page shows that server so
+in_state() { local v; v="$(view)"; grep -q "\"id\":\"$1\",\"cloud\":\"$2\",\"state\":\"$3\"" <<<"$v"; }
+spent() { view | grep -o '"spent_dollars":[0-9.e+-]*' | cut -d: -f2; }
+
+# This autoscaler may run three servers and its quiet period is 15 s, many
+# times longer than a start takes here. The move back below must not use
+# that room: one server is enough for the one agent throughout.
+touch "$work/clouds/aws.full"
+start_clouds 3 15s
+wait_until "the autoscaler with two clouds is looking" looking
+whole "$(ask "start in the other cloud $RANDOM")" 20 || fail "with aws out of machines a request was not answered whole; the autoscaler says: $(view)"
+in_state azure-1 azure ready || fail "with aws out of machines the server that answered is not azure-1: $(view)"
+grep -q '"closed_clouds":\[{"cloud":"aws"' <<<"$(view)" || fail "the autoscaler's page does not show aws as left alone after it refused: $(view)"
+grep -q '"step":"start","server":"aws-1","error":"[^"]*no machine to give' "$work/clouds.log" \
+  || fail "the autoscaler's log has no refused start in aws: $(tail -n 5 "$work/clouds.log")"
+far="$(curl -s "$url/debug/servers" -H "Authorization: Bearer $key" | grep -o '"id":"azure-1"[^}]*')"
+grep -q '"cloud":"azure","delay_ms":[4-9][0-9][.,]' <<<"$far" || fail "the gateway does not show azure-1 in azure, 40 ms or more away: $far"
+pass "with aws out of machines the autoscaler starts the server in azure, the request is answered whole, and aws is shown as left alone"
+
+# aws has machines again. A server is started there, and only once it is
+# ready is the one in azure drained and stopped. The autoscaler has only
+# just started, so it waits until it has watched a whole quiet period: only
+# then will it take the azure server away as soon as the aws one is ready.
+# One that did not wait kept both, and started a second server in aws.
+rm "$work/clouds/aws.full"
+moved() {
+  ! grep -q '"step":"start","server":"aws-2"' "$work/clouds.log" \
+    || fail "a second server was started in aws while one was enough: $(grep '"step"' "$work/clouds.log" | tail -n 8)"
+  in_state aws-1 aws ready && in_state azure-1 azure stopped && [ "$(servers_on)" = 1 ]
+}
+wait_long "the server has moved back to aws" moved
+for step in '"step":"start","server":"aws-1"}' '"step":"drain","server":"azure-1"' '"step":"stop","server":"azure-1"'; do
+  grep -q "$step" "$work/clouds.log" || fail "the autoscaler's log has no $step: $(grep '"step"' "$work/clouds.log" | tail -n 8)"
+done
+whole "$(ask "after the move $RANDOM")" 20 || fail "a request after the move back to aws was not answered whole: $(view)"
+pass "once aws has machines again the autoscaler starts one server there and no second, then drains and stops the one in azure, and requests are still answered whole"
+
+# The autoscaler is stopped and started again. What was spent so far is in a
+# file, so the spending cap does not start from nothing. This time it may
+# run one server only, for the check after this one.
+before="$(spent)"
+awk "BEGIN { exit !($before > 0) }" || fail "the autoscaler's page shows \$$before spent after two servers ran, want more than 0"
+kill "$as_pid"; wait "$as_pid" 2>/dev/null || true
+start_clouds 1
+wait_until "the autoscaler that was started again is looking" looking
+after="$(spent)"
+awk "BEGIN { exit !($after >= $before) }" || fail "after a restart the autoscaler's page shows \$$after spent, less than the \$$before spent before it"
+pass "an autoscaler started again still counts what was spent before: $(printf '$%.4f then, $%.4f now' "$before" "$after")"
+
+# The link breaks while the only server is in azure. To get there, aws is out
+# of machines again and its server dies.
+touch "$work/clouds/aws.full"
+pkill -f "^$work/fakeserver .* -id aws-1 " || fail "no aws-1 process to stop"
+azure_serving() { in_state azure-1 azure ready && shows azure-1 serving; }
+wait_long "the server is in azure again" azure_serving
+# Nothing is closed by the cut and nothing arrives. The request below is
+# sent while the gateway still lists the azure server, so it goes into the
+# cut link. The gateway gives up on that try once the azure server's
+# heartbeats have stopped. The autoscaler may run one server, so it cannot
+# start another beside the one that is cut off: it has to see that no
+# gateway hears that one, stop it, and start one in aws, which has machines
+# again. That server answers the request.
+link true
+ask "into the cut link $RANDOM" > "$work/cut.txt" & client=$!
+rm "$work/clouds/aws.full"
+began="$(date +%s)"
+wait "$client" || true
+took=$(($(date +%s) - began))
+whole "$(cat "$work/cut.txt")" 20 || fail "a request sent to a server behind a cut link was not answered whole; it ends: $(tail -c 300 "$work/cut.txt")"
+[ "$took" -lt 30 ] || fail "the request sent into the cut link took $took s, want it moved within a few times drop_after"
+grep -q '"server":"azure-1".*its heartbeats stopped and it sent nothing' "$work/gateway.log" \
+  || fail "the gateway's log does not say it gave up on azure-1 because its heartbeats stopped: $(grep 'model server failed' "$work/gateway.log" | tail -n 3)"
+replaced() { in_state aws-1 aws ready && in_state azure-1 azure stopped && [ "$(servers_on)" = 1 ]; }
+wait_long "the cut-off server is stopped and one runs in aws" replaced
+grep -q '"step":"stop a server no gateway hears","server":"azure-1"' "$work/clouds.log" \
+  || fail "the autoscaler's log does not show it stopping the server no gateway hears: $(grep '"step"' "$work/clouds.log" | tail -n 8)"
+pass "with the link cut, the request sent to azure is answered whole from aws after $took s, and the autoscaler stops the cut-off server"
+
+# A server that is cut off while nobody is left to stop it turns itself off.
+# This one is started by hand, behind the link, and the link is cut again.
+link false
+"$work/fakeserver" -addr "127.0.0.1:$((a1 + 9))" -id azure-9 -cloud azure -reply-tokens 20 -cache-tokens 200000 -slots 2 -heartbeat 200ms \
+  -server-key dev-server-key -url "http://127.0.0.1:$((a1 + 109))" -register "http://127.0.0.1:$((gw + 20))" \
+  -stop-after-silence 3s 2>> "$work/azure-9.log" & alone=$!; pids+=("$alone")
+alone_listed() { listed azure-9; }
+wait_until "the gateway lists the server started by hand" alone_listed
+sleep 4 # longer than its limit on silence: heartbeats that are taken keep it up
+kill -0 "$alone" 2>/dev/null || fail "a server whose heartbeats are taken turned itself off: $(tail -n 3 "$work/azure-9.log")"
+link true
+off() { ! kill -0 "$alone" 2>/dev/null; }
+wait_long "the cut-off server has turned itself off" off
+grep -q 'no gateway has taken a heartbeat; turning off' "$work/azure-9.log" || fail "the server stopped without saying why: $(tail -n 3 "$work/azure-9.log")"
+pass "a model server that no gateway hears for 3 s turns itself off, and one that is heard stays up"
+kill "$as_pid"; wait "$as_pid" 2>/dev/null || true
+pkill -f "^$work/fakeserver " 2>/dev/null || true
+
+# The autoscaler has done its part and is stopped. The checks below start
+# and stop model servers by hand again, so nothing may start any meanwhile,
+# and the servers of the two clouds must be off the gateway's list first, or
+# a request could be sent to one that is no longer there.
+no_clouds() { ! curl -s -H "Authorization: Bearer $key" "$url/debug/servers" | grep -Eq '"id":"(aws|azure)-'; }
+wait_until "the servers of the two clouds are off the gateway's list" no_clouds
 start_fake 1 "$f1"
 wait_until "the first model server is on the list again" listed fake-1
 

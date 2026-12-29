@@ -34,9 +34,10 @@ import (
 // The price is the limit itself: a dead server is still offered requests
 // until the limit has passed, and those requests fail and are retried.
 //
-// Dropping a server only stops new requests going to it. Requests already
-// running there are left alone. They finish if the server is in fact
-// alive, and fail by themselves if it is not.
+// Dropping a server only stops new requests going to it. The list never
+// cuts a request that is running there. The gateway asks Silent about the
+// server of a request it has heard nothing on, and gives up on that one
+// request when the server's heartbeats have stopped as well.
 //
 // Being heard from is not enough to be given requests. A server also says
 // what state it is in, and only one that is serving gets work (State). And
@@ -183,6 +184,20 @@ func (r *Live) dropSilent(now time.Time) {
 	}
 }
 
+// Silent reports whether the server's heartbeats have stopped: it is not on
+// the list, or it sent its last one more than DropAfter ago. A server from
+// the config file sends none and is never silent.
+func (r *Live) Silent(id core.ServerID) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	m := r.members[id]
+	return m == nil || !m.fixed && time.Since(m.heard) > r.limits.DropAfter
+}
+
+// DropAfter is how long a server may send no heartbeat before it is
+// dropped.
+func (r *Live) DropAfter() time.Duration { return r.limits.DropAfter }
+
 // heartbeat is the body of a heartbeat. The server's ID is in the address:
 // PUT /servers/{id}.
 type heartbeat struct {
@@ -272,7 +287,12 @@ func (r *Live) Handler(key string) http.Handler {
 //
 // vLLM does not do this by itself. On a real GPU machine a small program
 // beside vLLM would call Announce. The fake model server calls it directly.
-func Announce(ctx context.Context, gatewayURL, key string, self core.Server, state func() State, interval time.Duration, log *slog.Logger) {
+//
+// taken, if not nil, is called each time a gateway has taken a heartbeat.
+// It is how a server knows it is still in touch with a gateway, and so when
+// it is not: a machine that no gateway has heard for a long while serves
+// nobody and still costs money, and can turn itself off.
+func Announce(ctx context.Context, gatewayURL, key string, self core.Server, state func() State, interval time.Duration, log *slog.Logger, taken func()) {
 	senders := map[string]context.CancelFunc{} // by the address each one connects to
 	tick := time.NewTicker(interval)
 	defer tick.Stop()
@@ -299,7 +319,7 @@ func Announce(ctx context.Context, gatewayURL, key string, self core.Server, sta
 				if _, ok := senders[addr]; !ok {
 					one, stop := context.WithCancel(ctx)
 					senders[addr] = stop
-					go announceTo(one, gatewayURL, addr, key, self, state, interval, log)
+					go announceTo(one, gatewayURL, addr, key, self, state, interval, log, taken)
 				}
 			}
 		}
@@ -353,7 +373,7 @@ var newTransport = func() *http.Transport { return http.DefaultTransport.(*http.
 // are for gatewayURL, and the connection is made to connectTo, one of the
 // addresses its name stands for. An empty connectTo leaves the connection
 // to gatewayURL as well.
-func announceTo(ctx context.Context, gatewayURL, connectTo, key string, self core.Server, state func() State, interval time.Duration, log *slog.Logger) {
+func announceTo(ctx context.Context, gatewayURL, connectTo, key string, self core.Server, state func() State, interval time.Duration, log *slog.Logger, taken func()) {
 	transport := newTransport()
 	defer transport.CloseIdleConnections()
 	if u, err := url.Parse(gatewayURL); err == nil && connectTo != "" {
@@ -390,6 +410,9 @@ func announceTo(ctx context.Context, gatewayURL, connectTo, key string, self cor
 			return fmt.Errorf("the gateway answered %s: %s", resp.Status, bytes.TrimSpace(why))
 		}
 		trips.add(time.Since(sent))
+		if taken != nil {
+			taken()
+		}
 		return nil
 	}
 	tick := time.NewTicker(interval)

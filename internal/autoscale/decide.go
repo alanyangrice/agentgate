@@ -23,8 +23,13 @@ type Config struct {
 	DrainDeadline time.Duration
 	// SpendingCap is the most that may be spent. Zero means no cap.
 	SpendingCap Dollars
-	// PricePerHour is what one running server costs.
+	// PricePerHour is what one running server costs, in a cloud that
+	// Clouds does not name.
 	PricePerHour Dollars
+	// Clouds has the price and the startup time of each cloud whose
+	// servers differ from that. It may be empty: then every server costs
+	// PricePerHour, and they are started in the order of their names.
+	Clouds map[core.CloudName]Cloud
 	// ReadSpeed is how many prompt tokens a server reads in a second. The
 	// what-if rule uses it to put a time on rereading a conversation.
 	ReadSpeed float64
@@ -47,6 +52,11 @@ func (c Config) Check() error {
 		return fmt.Errorf("price per hour is %v, and must be more than zero", c.PricePerHour)
 	case c.ReadSpeed <= 0:
 		return fmt.Errorf("read speed is %v tokens a second, and must be more than zero", c.ReadSpeed)
+	}
+	for name, cloud := range c.Clouds {
+		if cloud.PricePerHour <= 0 || cloud.Startup < 0 {
+			return fmt.Errorf("cloud %q has a price of %v an hour and a startup time of %v: the price must be more than zero and the time not below it", name, cloud.PricePerHour, cloud.Startup)
+		}
 	}
 	return nil
 }
@@ -80,8 +90,13 @@ type Observation struct {
 
 // Server is what is known about one server.
 type Server struct {
-	ID    core.ServerID
-	State State
+	ID core.ServerID
+	// Cloud is where it runs. It is empty when there is only one place.
+	Cloud core.CloudName
+	// Closed means its cloud gave no server lately (see Closures), so it
+	// is not started for now. It says nothing about a server that runs.
+	Closed bool
+	State  State
 	// Since is when it entered State.
 	Since time.Time
 	// Busy is how many of its slots are in use, and Held is how many
@@ -148,6 +163,15 @@ type Decision struct {
 	// rule's own explanation. Both are for the operator.
 	Need int
 	Note string
+	// Spare says that one server more than are on now would be one too
+	// many, and Decide would say so at its next look: it has watched a
+	// whole quiet period, and at no look in it did the rule ask for more
+	// than are on. Reconcile starts the replacement of a dear server only
+	// then, because it counts on Decide to take the dear one away as
+	// soon as the replacement is ready. Without it, an autoscaler that
+	// had just started kept both, saw a dear server still on, and
+	// started the next replacement, up to every server allowed.
+	Spare bool
 }
 
 // Memory is what Decide carries from one decision to the next. The zero
@@ -215,6 +239,7 @@ func Decide(cfg Config, rule Rule, obs Observation, mem Memory) (Decision, Memor
 	next.needs = append(next.needs, need{at: obs.At, n: n})
 
 	d := Decision{Want: cfg.Limits.Count(wanted), Reason: Steady, Need: asked, Note: note}
+	d.Spare = peak <= wanted && obs.At.Sub(next.since) >= cfg.Quiet
 	switch {
 	case n > wanted:
 		d.Want, d.Reason = cfg.Limits.Count(n), Grow

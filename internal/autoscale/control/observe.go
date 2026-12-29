@@ -27,7 +27,7 @@ type seen struct {
 func combine(machines []pool.Machine, views []View) []seen {
 	out := make([]seen, 0, len(machines))
 	for _, m := range machines {
-		s := seen{Server: autoscale.Server{ID: m.ID, State: autoscale.Stopped}}
+		s := seen{Server: autoscale.Server{ID: m.ID, Cloud: m.Cloud, State: autoscale.Stopped}}
 		if !m.Running {
 			out = append(out, s)
 			continue
