@@ -24,21 +24,19 @@ var dialed = []struct {
 	{candidate{name: "forecast", rule: autoscale.Forecast{}}, "#f47230"},
 }
 
-// alone is the rules drawn as one point each, for reference. below puts
-// the name under the point, where the one above would run into another.
-var alone = []struct {
-	candidate
-	below bool
-}{
-	{candidate{name: "always 1", rule: autoscale.Fixed(1)}, false},
-	{candidate{name: "always 3", rule: autoscale.Fixed(3)}, false},
-	{candidate{name: "forecast, never below 1", rule: autoscale.Forecast{}, min: 1}, true},
-	{candidate{name: "forecast with a spare", rule: autoscale.Forecast{Spare: true}}, false},
+// alone is the rules drawn as one point each, for reference. The one
+// that costs too much to fit is drawn as a line at its time: with every
+// server always on, it is the best time there is.
+var alone = []candidate{
+	{name: "always 1", rule: autoscale.Fixed(1)},
+	{name: "always 3", rule: autoscale.Fixed(3)},
+	{name: "forecast, never below 1", rule: autoscale.Forecast{}, min: 1},
+	{name: "forecast with a spare", rule: autoscale.Forecast{Spare: true}},
 }
 
 // The picture's size, and the dollars and seconds its edges stand for.
 const (
-	width, height            = 860.0, 540.0
+	width, height            = 860.0, 558.0
 	left, right, top, bottom = 64.0, 836.0, 84.0, 440.0
 	fewest, most             = 70.0, 160.0 // dollars
 	shortest, longest        = 15.0, 40.0  // seconds
@@ -89,23 +87,24 @@ func chart(m sim.Model, quiet time.Duration, seeds int) string {
 
 	// The single points first, so that the lines are drawn over them.
 	for _, c := range alone {
-		p := measure(m, c.candidate, autoscale.Balanced, quiet, seeds)
-		label := fmt.Sprintf("%s: $%.0f, %.1f s", c.name, p.dollars, p.seconds)
+		p := measure(m, c, autoscale.Balanced, quiet, seeds)
 		if p.dollars > most {
 			// Too far right to draw without squeezing everything else.
-			text(right, top+18, "end", faint, 12, label+", off the chart to the right")
+			fmt.Fprintf(&b, `<line class="floor" x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" stroke="%s" stroke-dasharray="5 4"/>`+"\n", left, p.y(), right, p.y(), faint)
+			text(right, p.y()+16, "end", faint, 12, fmt.Sprintf("%s: %.1f s for $%.0f, off the chart to the right", c.name, p.seconds, p.dollars))
 			continue
 		}
-		fmt.Fprintf(&b, `<circle cx="%.1f" cy="%.1f" r="4.5" fill="#8c8c8c" stroke="#ffffff" stroke-width="2"/>`+"\n", p.x(), p.y())
-		// A name near the right edge is set to end at its point.
-		anchor, x, y := "middle", p.x(), p.y()-11
-		if c.below {
-			y = p.y() + 22
+		fmt.Fprintf(&b, `<circle class="alone" cx="%.1f" cy="%.1f" r="4.5" fill="#8c8c8c" stroke="#ffffff" stroke-width="2"><title>%s: $%.2f, %.1f s</title></circle>`+"\n", p.x(), p.y(), c.name, p.dollars, p.seconds)
+		// The name and the numbers on two short lines over the point,
+		// so that no name reaches as far as the next point.
+		// Near the top edge there is no room over the point, and the
+		// two lines go to its right.
+		x, y, anchor := p.x(), p.y()-26, "middle"
+		if y < top+12 {
+			x, y, anchor = p.x()+12, p.y()-3, "start"
 		}
-		if p.dollars > most-20 {
-			anchor, x = "end", p.x()+30
-		}
-		text(x, y, anchor, faint, 12, label)
+		text(x, y, anchor, faint, 12, c.name)
+		text(x, y+15, anchor, faint, 12, fmt.Sprintf("$%.0f, %.1f s", p.dollars, p.seconds))
 	}
 
 	for _, d := range dialed {
@@ -127,13 +126,14 @@ func chart(m sim.Model, quiet time.Duration, seeds int) string {
 		if d.name == "forecast" {
 			text(last.x(), last.y()-12, "middle", ink, 13, fmt.Sprintf("%s, fastest: $%.0f, %.1f s", d.name, last.dollars, last.seconds))
 			mid := spots[autoscale.Balanced]
-			fmt.Fprintf(&b, `<circle cx="%.1f" cy="%.1f" r="8.5" fill="none" stroke="%s" stroke-width="1.5"/>`+"\n", mid.x(), mid.y(), ink)
-			text(mid.x(), mid.y()+26, "middle", ink, 13, fmt.Sprintf("the default: $%.0f, %.1f s", mid.dollars, mid.seconds))
+			fmt.Fprintf(&b, `<circle class="default" cx="%.1f" cy="%.1f" r="8.5" fill="none" stroke="%s" stroke-width="1.5"/>`+"\n", mid.x(), mid.y(), ink)
+			text(mid.x(), mid.y()+44, "middle", ink, 13, fmt.Sprintf("the default: $%.0f, %.1f s", mid.dollars, mid.seconds))
 			continue
 		}
 		text(first.x()+10, first.y()-10, "start", ink, 13, fmt.Sprintf("%s, cheapest: $%.0f, %.1f s", d.name, first.dollars, first.seconds))
 	}
-	text(left, height-30, "start", faint, 12, "Each line is one rule at the dial's five settings, from cheapest to fastest. Grey points are rules without a dial.")
+	text(left, height-48, "start", faint, 12, "Each line is one rule at the dial's five settings, from cheapest to fastest. Grey points are rules without a dial.")
+	text(left, height-30, "start", faint, 12, "The dashed line is every server always on: the best time there is.")
 	text(left, height-12, "start", faint, 12, "The servers are simulated with unmeasured GPU speeds: the picture ranks rules, it does not predict a bill.")
 	b.WriteString("</svg>\n")
 	return b.String()
