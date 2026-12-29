@@ -51,6 +51,27 @@ var candidates = []candidate{
 	{name: "what-if, fastest", rule: autoscale.WhatIf{}, fastest: true},
 }
 
+// config is what the candidate is run with at one setting of the dial.
+// A quiet period of zero means the model's own.
+func (c candidate) config(m sim.Model, dial autoscale.Setting, quiet time.Duration) autoscale.Config {
+	cfg := m.Config(dial)
+	if quiet > 0 {
+		cfg.Quiet = quiet
+	}
+	if c.fastest {
+		cfg.Setting = autoscale.Fastest
+	}
+	if c.patient {
+		cfg.Quiet += m.ActiveFor
+	}
+	limits, err := autoscale.NewLimits(c.min, autoscale.HardMax)
+	if err != nil {
+		panic(err)
+	}
+	cfg.Limits = limits
+	return cfg
+}
+
 func main() {
 	var (
 		seeds   = flag.Int("seeds", 5, "how many seeds to average over")
@@ -63,6 +84,7 @@ func main() {
 		active  = flag.Duration("active", 0, "how long a quiet agent still counts for the forecast (default: the model's)")
 		events  = flag.Bool("events", false, "print each server's changes for the first seed")
 		clouds  = flag.Bool("clouds", false, "print only the two-cloud table")
+		picture = flag.String("chart", "", "write the chart of cost against time to this file, and print nothing else")
 	)
 	flag.Parse()
 	dial, err := autoscale.ParseSetting(*setting)
@@ -84,6 +106,13 @@ func main() {
 	if *cache > 0 {
 		m.Shape.Cache = autoscale.Tokens(*cache)
 	}
+	if *picture != "" {
+		if err := os.WriteFile(*picture, []byte(chart(m, *quiet, *seeds)), 0o644); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	var total []row
 	for i := range sim.Loads(1) {
@@ -97,19 +126,7 @@ func main() {
 			if !strings.Contains(c.name, *rules) {
 				continue
 			}
-			cfg := m.Config(dial)
-			if *quiet > 0 {
-				cfg.Quiet = *quiet
-			}
-			if c.fastest {
-				cfg.Setting = autoscale.Fastest
-			}
-			if c.patient {
-				cfg.Quiet += m.ActiveFor
-			}
-			if cfg.Limits, err = autoscale.NewLimits(c.min, autoscale.HardMax); err != nil {
-				panic(err)
-			}
+			cfg := c.config(m, dial, *quiet)
 			var r row
 			for seed := 1; seed <= *seeds; seed++ {
 				res := sim.Run(m, cfg, c.rule, sim.Loads(int64(seed))[i])
