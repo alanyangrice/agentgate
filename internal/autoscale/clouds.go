@@ -17,7 +17,8 @@ import (
 //
 //   - A server is started in the cheapest cloud that is open. A cloud that
 //     is closed is passed over, so when AWS has no GPUs the next start goes
-//     to Azure at once.
+//     to Azure at once. A server is started in a closed cloud only when
+//     no open cloud has one to give and no server is on at all.
 //   - The first server to go is the one that costs the most.
 //   - A server left running in a dear cloud is moved back when a cheaper
 //     cloud opens again: one server is started in the cheaper cloud, and
@@ -58,20 +59,40 @@ func startOrder(cfg Config, stopped []Server) {
 	})
 }
 
+// toStart puts stopped servers in the order they are started in. Those in
+// open clouds come first, as startOrder has them. Those in closed clouds
+// come after, for the one case Reconcile starts a server there. Among
+// closed clouds the one that failed longest ago comes first, so that when
+// every cloud keeps failing they are tried in turn.
+func toStart(cfg Config, stopped []Server) {
+	startOrder(cfg, stopped)
+	slices.SortStableFunc(stopped, func(a, b Server) int {
+		switch {
+		case !a.Closed && !b.Closed:
+			return 0
+		case !a.Closed:
+			return -1
+		case !b.Closed:
+			return 1
+		}
+		return a.Tried.Compare(b.Tried)
+	})
+}
+
 // Next is the server that would be started first if one more were wanted
 // now. The caller uses it to tell a rule how long that start is expected to
-// take. ok is false when no stopped server is in an open cloud.
+// take. ok is false when no server is stopped.
 func Next(cfg Config, servers []Server) (next Server, ok bool) {
 	var stopped []Server
 	for _, s := range servers {
-		if s.State == Stopped && !s.Closed {
+		if s.State == Stopped {
 			stopped = append(stopped, s)
 		}
 	}
 	if len(stopped) == 0 {
 		return Server{}, false
 	}
-	startOrder(cfg, stopped)
+	toStart(cfg, stopped)
 	return stopped[0], true
 }
 
@@ -95,6 +116,7 @@ type Closures struct {
 type closure struct {
 	until time.Time
 	wait  time.Duration
+	tried time.Time // when it last failed
 }
 
 // maxClosure is how many times the first wait a cloud is closed for at most.
@@ -102,15 +124,27 @@ const maxClosure = 32
 
 // Failed closes the cloud from now. first is how long it stays closed the
 // first time.
+//
+// A failure while the cloud is still closed does not close it for longer.
+// It was tried then only because no other cloud had a server to give, and
+// that can be at every look. Counted like the others, a few seconds of
+// such tries would leave the cloud alone for half an hour after it has
+// machines again.
 func (c *Closures) Failed(cloud core.CloudName, now time.Time, first time.Duration) {
 	if c.clouds == nil {
 		c.clouds = map[core.CloudName]closure{}
 	}
+	old, ok := c.clouds[cloud]
+	if ok && now.Before(old.until) {
+		old.tried = now
+		c.clouds[cloud] = old
+		return
+	}
 	wait := first
-	if old, ok := c.clouds[cloud]; ok {
+	if ok {
 		wait = min(2*old.wait, maxClosure*first)
 	}
-	c.clouds[cloud] = closure{until: now.Add(wait), wait: wait}
+	c.clouds[cloud] = closure{until: now.Add(wait), wait: wait, tried: now}
 }
 
 // Worked records that the cloud gave a server that became ready.
@@ -124,6 +158,10 @@ func (c *Closures) Closed(cloud core.CloudName, now time.Time) bool {
 // Until is when the cloud may be tried again. It is the zero time for a
 // cloud that never failed, or that has worked since.
 func (c *Closures) Until(cloud core.CloudName) time.Time { return c.clouds[cloud].until }
+
+// Tried is when the cloud last failed, and the zero time for a cloud that
+// never failed, or that has worked since.
+func (c *Closures) Tried(cloud core.CloudName) time.Time { return c.clouds[cloud].tried }
 
 // Forget drops everything, for an autoscaler that hands over to another.
 func (c *Closures) Forget() { c.clouds = nil }

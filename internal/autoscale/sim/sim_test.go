@@ -484,6 +484,61 @@ func TestServersMoveBackOnceTheCheapCloudHasMachinesAgain(t *testing.T) {
 	}
 }
 
+// Both clouds are out, the dear one for five minutes and the cheap one for
+// half an hour. With nowhere else to go, both are asked at every look, and
+// a server starts in the dear cloud within seconds of its having a machine.
+// Left alone for their doubling waits, the first server would have come
+// minutes later.
+func TestWhenEveryCloudIsOutTheFirstWithAMachineIsUsedAtOnce(t *testing.T) {
+	m := twoClouds([2]time.Duration{0, 30 * time.Minute})
+	m.Clouds[1].Full = [][2]time.Duration{{0, 5 * time.Minute}}
+	res := runIn(m, load(t, "2"))
+	if len(res.Events) == 0 {
+		t.Fatal("no server was ever started")
+	}
+	first := res.Events[0]
+	if first.Server[:5] != "azure" || first.At < 5*time.Minute || first.At > 5*time.Minute+15*time.Second {
+		t.Errorf("the first server is %s, started at %v; want one in azure within seconds of the five minutes it was out for", first.Server, first.At)
+	}
+}
+
+// The cheap cloud is out for the first two minutes only, so the one server
+// the load needs starts in the dear cloud, and the cheap one has machines
+// again before the autoscaler has watched a whole quiet period. It does
+// not move the server back yet: until then it would not take a spare
+// server away, and the two would both stay on. The move starts when the
+// quiet period is over, and one replacement is all that is started.
+func TestTheMoveBackWaitsUntilASpareServerWouldBeTakenAway(t *testing.T) {
+	m := twoClouds([2]time.Duration{0, 2 * time.Minute})
+	quiet := m.Config(autoscale.Balanced).Quiet
+	res := runIn(m, load(t, "2"))
+	state, moved := map[core.ServerID]autoscale.State{}, false
+	for _, e := range res.Events {
+		if e.At > 3*quiet {
+			break
+		}
+		state[e.Server] = e.State
+		on := 0
+		for _, s := range state {
+			if s.Billed() {
+				on++
+			}
+		}
+		if on > 2 {
+			t.Errorf("at %v, %d servers are on for a load that needs one; want the one and its replacement at most", e.At, on)
+		}
+		if e.Server[:3] == "aws" && e.State == autoscale.Starting {
+			moved = true
+			if e.At < quiet {
+				t.Errorf("%s was started at %v, before a whole quiet period of %v had been watched", e.Server, e.At, quiet)
+			}
+		}
+	}
+	if !moved {
+		t.Fatalf("no server was started in aws in the first %v, so this test showed nothing", 3*quiet)
+	}
+}
+
 // A server takes as long to start as its own cloud says.
 func TestAServerTakesItsOwnCloudsTimeToStart(t *testing.T) {
 	m := twoClouds([2]time.Duration{0, time.Hour})

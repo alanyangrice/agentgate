@@ -156,38 +156,118 @@ func TestOnceTheCheaperCloudHasMachinesAgainTheServerMovesBackThere(t *testing.T
 	whole(t, w.ask(t, "fix the parser again"), 10*time.Second)
 }
 
-// Both clouds refuse. Each is asked once, and then not again until its wait
-// is over, and the wait after the second refusal is twice the first. With
-// no wait set, a start would be asked for at every look.
+// The cheap cloud refuses and the other serves the load. The cheap one is
+// asked once, and then not again until its wait is over, and the wait after
+// the second refusal is twice the first. With no wait set it would be asked
+// at every look, to move the server back.
 func TestACloudThatRefusedIsLeftAloneForLongerEachTime(t *testing.T) {
 	w := start(t, serverKey)
 	twoClouds(&w.cfg, w.pool.InClouds)
-	w.opt.Retry = time.Second
+	w.opt.ActiveFor, w.opt.Retry = time.Minute, time.Second
 	full(t, w.dir, "aws")
-	full(t, w.dir, "azure")
 	c := w.autoscaler(t, nil)
 	w.ask(t, "fix the parser")
 
 	began := time.Now()
 	steps := watchSteps(t, c, "3.6 seconds have passed", 6*time.Second, func(control.Status) bool { return time.Since(began) > 3600*time.Millisecond })
 	// Tried at 0 s, again after 1 s, and again 2 s after that: three
-	// times for each cloud in 3.6 seconds, the dearer one a look later.
-	var aws, azure []time.Duration
+	// times in 3.6 seconds. The server in azure is started once.
+	var aws []time.Duration
 	for _, s := range steps {
-		if s.ok || !strings.HasPrefix(s.step, "start ") {
-			t.Fatalf("the steps were %q, want only refused starts", names(steps))
-		}
-		if s.step == "start fake-2" {
+		switch {
+		case s.step == "start fake-2" && !s.ok:
 			aws = append(aws, s.at.Sub(began).Round(100*time.Millisecond))
-		} else {
-			azure = append(azure, s.at.Sub(began).Round(100*time.Millisecond))
+		case s.step == "start fake-1" && s.ok && len(aws) == 1:
+		default:
+			t.Fatalf("the steps were %q, want refused starts in aws and one start in azure after the first", names(steps))
 		}
 	}
-	if len(aws) != 3 || len(azure) != 3 {
-		t.Fatalf("aws was asked at %v and azure at %v, want each asked three times in 3.6 s", aws, azure)
+	if len(aws) != 3 {
+		t.Fatalf("aws was asked at %v, want it asked three times in 3.6 s", aws)
 	}
 	if gap1, gap2 := aws[1]-aws[0], aws[2]-aws[1]; gap1 < time.Second || gap1 > 1500*time.Millisecond || gap2 < 2*time.Second || gap2 > 2500*time.Millisecond {
 		t.Errorf("aws was asked at %v, want the second try a second after the first and the third two seconds after that", aws)
+	}
+}
+
+// Both clouds refuse. Leaving both alone would serve nobody, so both are
+// asked again at every look, and the server starts as soon as one of them
+// has a machine: here the dear one, long before the cheap one's wait is
+// over.
+func TestWhenEveryCloudRefusesTheyAreAskedAgainAtEveryLook(t *testing.T) {
+	w := start(t, serverKey)
+	twoClouds(&w.cfg, w.pool.InClouds)
+	w.opt.ActiveFor, w.opt.Retry = time.Minute, time.Minute
+	full(t, w.dir, "aws")
+	azureAgain := full(t, w.dir, "azure")
+	c := w.autoscaler(t, nil)
+	reply := w.ask(t, "fix the parser")
+	refused := map[string]int{}
+	var last control.Status
+	watchSteps(t, c, "each cloud has refused three times", 10*time.Second, func(st control.Status) bool {
+		last = st
+		for _, s := range st.Steps {
+			if strings.HasPrefix(s.Step, "start") && s.Error != "" {
+				refused[string(s.Server)]++
+			}
+		}
+		return refused["fake-1"] >= 3 && refused["fake-2"] >= 3
+	})
+	// The tries made for want of another cloud do not count against a
+	// cloud: each is still left alone for the first wait and no longer.
+	// Counted, three refusals would make four minutes.
+	for _, cloud := range last.Closed {
+		if cloud.RetryInSeconds > w.opt.Retry.Seconds() {
+			t.Errorf("after %d refusals %s is left alone for another %.0f s, want no more than the first wait of %v", refused["fake-1"], cloud.Cloud, cloud.RetryInSeconds, w.opt.Retry)
+		}
+	}
+	if len(last.Closed) != 2 {
+		t.Errorf("the look shows %+v as left alone, want both clouds", last.Closed)
+	}
+	azureAgain()
+	until(t, c, "the server in azure is ready", 10*time.Second, ready("fake-1"))
+	whole(t, reply, 10*time.Second)
+}
+
+// The cheap cloud has no machine, so the one server runs in the dear cloud,
+// and then no gateway hears it any more. The dear cloud is left alone for
+// that, and the cheap one already was. With no server on and nowhere else
+// to go, the clouds are tried all the same, in turn: the cheap one refuses
+// again, and a look or two later the replacement is started in the dear
+// cloud. The agent is not kept waiting for the minute a cloud is left
+// alone.
+func TestALostServerIsReplacedInItsOwnCloudWhenTheOtherHasNoMachine(t *testing.T) {
+	w := start(t, serverKey)
+	twoClouds(&w.cfg, w.pool.InClouds)
+	w.opt.ActiveFor, w.opt.StartTimeout, w.opt.LostAfter, w.opt.Retry = time.Minute, 30*time.Second, 500*time.Millisecond, time.Minute
+	full(t, w.dir, "aws")
+	f := newFront(t, w.gateway.URL)
+	c := w.autoscaler(t, nil, f.URL)
+	reply := w.ask(t, "fix the parser")
+	until(t, c, "the server in azure is ready", 10*time.Second, ready("fake-1"))
+	whole(t, reply, 10*time.Second)
+	first := process(t, w.pool, "fake-1")
+
+	f.mode.Store(justStarted) // the gateway answers and lists no server
+	lost := time.Now()
+	var last control.Status
+	steps := watchSteps(t, c, "a new server runs in azure", 10*time.Second, func(st control.Status) bool {
+		last = st
+		now := process(t, w.pool, "fake-1")
+		return now != 0 && now != first
+	})
+	// The cheap cloud is asked again first, since it failed longest ago,
+	// and refuses. Nothing else may happen between the stop and the start.
+	got := names(steps)
+	between := strings.TrimSuffix(strings.TrimPrefix(got, "stop a server no gateway hears fake-1, "), "start fake-1")
+	if len(between) == len(got) || strings.ReplaceAll(between, "start fake-2 (failed), ", "") != "" {
+		t.Errorf("the steps were %q, want the lost server stopped, then only refused starts in aws, then a start of fake-1", got)
+	}
+	if took := time.Since(lost); took > 3*time.Second {
+		t.Errorf("the replacement was started %v after the server was lost, want it within a few looks of the %v a lost server is given", took.Round(time.Millisecond), w.opt.LostAfter)
+	}
+	if len(last.Closed) != 2 {
+		t.Errorf("the look shows %+v as left alone, want both clouds: they were tried only for want of another", last.Closed)
 	}
 }
 

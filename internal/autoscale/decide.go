@@ -94,9 +94,12 @@ type Server struct {
 	// Cloud is where it runs. It is empty when there is only one place.
 	Cloud core.CloudName
 	// Closed means its cloud gave no server lately (see Closures), so it
-	// is not started for now. It says nothing about a server that runs.
+	// is started only if no open cloud has a server to give and no server
+	// is on. It says nothing about a server that runs.
 	Closed bool
-	State  State
+	// Tried is when a closed cloud last failed.
+	Tried time.Time
+	State State
 	// Since is when it entered State.
 	Since time.Time
 	// Busy is how many of its slots are in use, and Held is how many
