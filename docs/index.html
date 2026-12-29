@@ -4,13 +4,12 @@
   (the empty .nojekyll file beside this page turns the site builder off).
   The page loads nothing from another site: its styles are in this file, and
   its two typefaces (Barlow and Barlow Condensed, under the licence in
-  fonts/OFL.txt) are in the fonts folder. The words and numbers come from
-  README.md: change them there first, then here.
+  fonts/OFL.txt) are in the fonts folder.
 
-  The look is a plan drawing: a blue sheet with white linework at the top,
-  holding a drawing of the system and a title block that says where the
-  project stands. The drawing plays one short story when the page opens (a
-  server dies in mid-reply and another writes on) and then stays still.
+  It is kept short on purpose: a title, one moving diagram, four things the
+  gateway does, three numbers and a footer. The README has the rest. The
+  three numbers come from README.md and docs/kubernetes.md: change them
+  there first, then here.
 -->
 <html lang="en">
 <head>
@@ -31,41 +30,31 @@
   @font-face { font-family: "Barlow Condensed"; font-weight: 600; font-display: swap; src: url(fonts/barlow-condensed-600.woff2) format("woff2"); }
 
   :root {
-    --sheet: #163a7d;        /* the blue of the plan drawing */
-    --sheet-line: #f2f6ff;   /* linework and lettering on the sheet */
-    --sheet-soft: #b9c9ea;   /* quieter lettering on the sheet */
-    --marker: #ffd23f;       /* the reply being followed, and what was built */
-    --dead: #ff9d92;         /* a server that died */
+    --sheet: #163a7d;        /* the blue of a plan drawing */
+    --sheet-line: #f2f6ff;   /* linework and lettering on the blue */
+    --sheet-soft: #b9c9ea;   /* quieter lettering on the blue */
+    --marker: #ffd23f;       /* the reply being followed */
+    --dead: #ff9d92;         /* a server that failed */
     --paper: #ffffff;
     --ink: #14213d;
     --soft: #55627a;
     --rule: #d5dbe6;
-    --link: #1a4bb3;
-    --built: #fff3c2;        /* the row of a table that was built */
     --text: "Barlow", system-ui, -apple-system, "Segoe UI", sans-serif;
     --display: "Barlow Condensed", "Arial Narrow", system-ui, sans-serif;
   }
   @media (prefers-color-scheme: dark) {
-    :root {
-      --paper: #0c1830;
-      --ink: #e8edf8;
-      --soft: #a3b0c9;
-      --rule: #263759;
-      --link: #9dbbff;
-      --built: #3a3413;
-    }
+    :root { --paper: #0c1830; --ink: #e8edf8; --soft: #a3b0c9; --rule: #263759; }
   }
 
   * { box-sizing: border-box; }
   html { -webkit-text-size-adjust: 100%; }
-  body { margin: 0; background: var(--paper); color: var(--ink); font: 400 1.0625rem/1.6 var(--text); }
-  a { color: var(--link); text-underline-offset: 0.15em; }
-  a:focus-visible, .button:focus-visible { outline: 3px solid var(--marker); outline-offset: 3px; }
-  b, strong { font-weight: 600; }
-  code { font-size: 0.92em; }
+  body { margin: 0; background: var(--paper); color: var(--ink); font: 400 1.0625rem/1.55 var(--text); }
+  a { color: inherit; text-underline-offset: 0.15em; }
+  a:focus-visible { outline: 3px solid var(--marker); outline-offset: 3px; }
+  h1, h2, p, dl, dd { margin: 0; }
   .wrap { max-width: 1120px; margin: 0 auto; padding-left: max(22px, env(safe-area-inset-left)); padding-right: max(22px, env(safe-area-inset-right)); }
 
-  /* ---------- The sheet: top of the page ---------- */
+  /* ---------- The blue sheet ---------- */
   .sheet {
     background-color: var(--sheet);
     /* the faint squares of drawing paper */
@@ -75,392 +64,180 @@
     background-size: 28px 28px;
     color: var(--sheet-line);
   }
-  .sheet a { color: var(--sheet-line); }
-  .topbar { display: flex; align-items: center; justify-content: space-between; padding-top: 20px; padding-bottom: 6px; }
-  .name { font: 600 1.6rem/1 var(--display); letter-spacing: 0.01em; }
-  .topbar a { font-weight: 600; padding: 10px 0; }
+  .name { display: block; padding-top: 22px; font: 600 1.6rem/1 var(--display); letter-spacing: 0.01em; }
 
-  .hero { display: grid; gap: 36px; padding-top: 36px; padding-bottom: 44px; }
-  h1 { font: 600 clamp(2.7rem, 9.6vw, 4.6rem)/0.98 var(--display); margin: 0 0 22px; text-wrap: balance; }
-  .lead { font-size: clamp(1.1rem, 3.2vw, 1.28rem); line-height: 1.5; max-width: 34em; margin: 0 0 14px; color: var(--sheet-line); }
-  .buttons { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 26px; }
+  .hero { display: grid; gap: 40px; padding-top: 40px; padding-bottom: 48px; }
+  h1 { font: 600 clamp(3rem, 12vw, 4.8rem)/0.96 var(--display); margin-bottom: 20px; text-wrap: balance; }
+  .lead { font-size: clamp(1.1rem, 3.2vw, 1.25rem); line-height: 1.5; max-width: 33em; }
   .button {
-    display: inline-flex; align-items: center; min-height: 48px; padding: 0 20px;
-    font-weight: 600; text-decoration: none; border: 1.5px solid var(--sheet-line); border-radius: 2px;
+    display: inline-flex; align-items: center; min-height: 48px; margin-top: 26px; padding: 0 22px;
+    background: var(--marker); color: #14213d; font-weight: 600; text-decoration: none; border-radius: 2px;
     touch-action: manipulation;
   }
-  .sheet .button.first { background: var(--marker); border-color: var(--marker); color: #14213d; }
 
-  .drawing { margin: 0; max-width: 460px; width: 100%; justify-self: center; }
-  .drawing svg { display: block; width: 100%; height: auto; }
-  .drawing figcaption { margin-top: 12px; font-size: 0.95rem; line-height: 1.45; color: var(--sheet-soft); }
-  .drawing figcaption b { color: var(--sheet-line); }
+  /* ---------- The diagram ---------- */
+  .diagram { margin: 0; width: 100%; max-width: 540px; justify-self: center; }
+  .diagram svg { display: block; width: 100%; height: auto; }
+  .diagram figcaption { margin-top: 14px; font: 500 1.35rem/1.2 var(--display); letter-spacing: 0.01em; }
 
-  .ink { fill: none; stroke: var(--sheet-line); stroke-width: 1.5; }
-  .ink .solid { fill: var(--sheet-line); }
-  .ink .dash { stroke-dasharray: 5 4; }
-  .lbl { fill: var(--sheet-line); font: 500 16px var(--display); letter-spacing: 0.02em; }
-  .lbl .strong { font-weight: 600; }
-  .lbl .quiet { fill: var(--sheet-soft); font-size: 14.5px; }
-  .lbl .mid { text-anchor: middle; }
-  .route { fill: none; stroke: var(--marker); stroke-width: 5; stroke-linecap: round; stroke-linejoin: round; }
+  .wire { fill: none; stroke: var(--sheet-line); stroke-width: 1; opacity: 0.45; }
+  .box { fill: var(--sheet); stroke: var(--sheet-line); stroke-width: 1.5; }
+  .lbl { fill: var(--sheet-line); font: 600 17px var(--display); letter-spacing: 0.02em; text-anchor: middle; }
+  /* A line of round dots: requests in white going in, the reply in yellow
+     coming back. Moving the dash pattern makes the dots travel. */
+  .dots { fill: none; stroke-width: 5; stroke-linecap: round; stroke-dasharray: 0.1 16; }
+  .req { stroke: var(--sheet-line); opacity: 0.6; }
+  .reply { stroke: var(--marker); }
 
-  /* What the drawing shows when it is still: the reply comes from the third
-     server, and the second one is dead. The animation below starts from the
-     earlier state and ends here. */
-  .seg-a { stroke-dasharray: 50; opacity: 0; }
-  .seg-u { stroke-dasharray: 400; }
-  .seg-b { stroke-dasharray: 170; }
+  /* When nothing moves (the phone is set to reduce motion), the diagram
+     shows the moment after the failure: the middle server is out and the
+     bottom one is writing the reply. */
   .s2 { stroke: var(--dead); stroke-dasharray: 5 4; }
-  .lbl .s2-note { fill: var(--dead); }
-  .lbl .s3-note { fill: var(--marker); }
+  .s2-x { fill: none; stroke: var(--dead); stroke-width: 2; stroke-linecap: round; }
+  .s2-reply, .s3-req { opacity: 0; }
+  .s3 { stroke: var(--marker); stroke-width: 2.5; }
 
+  /* The story, every ten seconds: the middle server writes the reply, it
+     fails, the bottom server carries the reply on, and it starts again. */
   @media (prefers-reduced-motion: no-preference) {
-    .seg-a, .seg-u, .seg-b, .s2, .s2-note, .s3-note { animation-duration: 6.5s; animation-delay: 0.7s; animation-fill-mode: both; animation-timing-function: linear; }
-    .seg-a { animation-name: seg-a; }
-    .seg-u { animation-name: seg-u; }
-    .seg-b { animation-name: seg-b; }
-    .s2 { animation-name: s2; }
-    .s2-note { animation-name: appear-at-half; }
-    .s3-note { animation-name: appear-late; }
+    .dots { animation: flow 0.9s linear infinite; }
+    .s2 { animation: s2 10s linear infinite; }
+    .s2-x { animation: s2-x 10s linear infinite; }
+    .dots.s2-reply { animation: flow 0.9s linear infinite, s2-reply 10s linear infinite; }
+    .dots.s3-req { animation: flow 0.9s linear infinite, s3-req 10s linear infinite; }
+    .dots.s3-reply { animation: flow 0.9s linear infinite, s3-reply 10s linear infinite; }
+    .s3 { animation: s3 10s linear infinite; }
   }
-  @keyframes seg-a {
-    0% { stroke-dashoffset: 50; opacity: 1; }
-    7%, 50% { stroke-dashoffset: 0; opacity: 1; }
-    56%, 100% { stroke-dashoffset: 0; opacity: 0; }
-  }
-  @keyframes seg-u { 0%, 7% { stroke-dashoffset: 400; } 44%, 100% { stroke-dashoffset: 0; } }
-  @keyframes seg-b { 0%, 66% { stroke-dashoffset: 170; } 86%, 100% { stroke-dashoffset: 0; } }
+  @keyframes flow { to { stroke-dashoffset: -16.1; } }
   @keyframes s2 {
-    0%, 50% { stroke: var(--sheet-line); stroke-dasharray: none; }
-    56%, 100% { stroke: var(--dead); stroke-dasharray: 5 4; }
+    0%, 38% { stroke: var(--marker); stroke-width: 2.5; stroke-dasharray: none; }
+    42%, 93% { stroke: var(--dead); stroke-width: 1.5; stroke-dasharray: 5 4; }
+    100% { stroke: var(--marker); stroke-width: 2.5; stroke-dasharray: none; }
   }
-  @keyframes appear-at-half { 0%, 50% { opacity: 0; } 56%, 100% { opacity: 1; } }
-  @keyframes appear-late { 0%, 66% { opacity: 0; } 74%, 100% { opacity: 1; } }
+  @keyframes s2-x { 0%, 38% { opacity: 0; } 42%, 93% { opacity: 1; } 100% { opacity: 0; } }
+  @keyframes s2-reply { 0%, 38% { opacity: 1; } 42%, 93% { opacity: 0; } 100% { opacity: 1; } }
+  @keyframes s3-req { 0%, 44% { opacity: 0.6; } 48%, 93% { opacity: 0; } 100% { opacity: 0.6; } }
+  @keyframes s3-reply { 0%, 48% { opacity: 0; } 54%, 93% { opacity: 1; } 100% { opacity: 0; } }
+  @keyframes s3 {
+    0%, 48% { stroke: var(--sheet-line); stroke-width: 1.5; }
+    54%, 93% { stroke: var(--marker); stroke-width: 2.5; }
+    100% { stroke: var(--sheet-line); stroke-width: 1.5; }
+  }
 
-  /* The title block: the box in the corner of a drawing that says what it is
-     and how far along. Here it carries the plain statement of where the
-     project stands. */
-  .titleblock { border-top: 1.5px solid var(--sheet-line); }
-  .titleblock dl { display: grid; margin: 0; }
-  .titleblock dl > div { padding: 16px 0 18px; border-bottom: 1px solid rgba(242, 246, 255, 0.35); }
-  .titleblock dl > div:last-child { border-bottom: 0; }
-  .titleblock dt { font: 500 1rem/1.2 var(--display); letter-spacing: 0.03em; color: var(--sheet-soft); margin-bottom: 4px; }
-  .titleblock dd { margin: 0; line-height: 1.45; }
+  /* ---------- What it does: four points along the bottom of the sheet ---------- */
+  .does { border-top: 1.5px solid var(--sheet-line); padding-top: 26px; padding-bottom: 34px; }
+  h2 { font: 600 1.9rem/1.05 var(--display); }
+  .does dl { display: grid; margin-top: 8px; }
+  .does dl > div { padding: 14px 0; border-bottom: 1px solid rgba(242, 246, 255, 0.3); }
+  .does dl > div:last-child { border-bottom: 0; }
+  .does dt { font: 600 1.45rem/1.15 var(--display); color: var(--marker); }
+  .does dd { line-height: 1.4; }
 
-  /* ---------- The written part ---------- */
-  section { padding: 56px 0 8px; }
-  h2 { font: 600 clamp(1.9rem, 6vw, 2.5rem)/1.05 var(--display); margin: 0 0 18px; scroll-margin-top: 16px; text-wrap: balance; }
-  h3 { font: 600 1.4rem/1.15 var(--display); margin: 0 0 6px; }
-  p { margin: 0 0 14px; max-width: 68ch; }
-  .plain { list-style: none; margin: 0; padding: 0; max-width: 68ch; }
-  .plain li { padding: 13px 0; border-top: 1px solid var(--rule); }
-  .plain li:last-child { border-bottom: 1px solid var(--rule); }
+  /* ---------- Results ---------- */
+  .results { padding-top: 44px; padding-bottom: 52px; }
+  .results .label { color: var(--soft); margin-top: 4px; }
+  .results dl { display: grid; gap: 26px; margin-top: 26px; }
+  .results dt { font: 600 clamp(3.6rem, 14vw, 5rem)/0.9 var(--display); font-variant-numeric: tabular-nums; }
+  .results dd { margin-top: 8px; max-width: 17em; line-height: 1.4; }
 
-  .does { display: grid; gap: 0 48px; margin: 0; }
-  .does div { padding: 18px 0 16px; border-top: 1.5px solid var(--ink); }
-  .does dt { font: 600 1.4rem/1.15 var(--display); margin-bottom: 6px; }
-  .does dd { margin: 0; color: var(--soft); max-width: 60ch; }
-
-  .tablewrap { overflow-x: auto; margin: 22px 0 10px; }
-  table { border-collapse: collapse; width: 100%; max-width: 820px; font-variant-numeric: tabular-nums; }
-  caption { text-align: left; padding-bottom: 10px; color: var(--soft); font-size: 0.95rem; line-height: 1.4; }
-  caption b { display: block; color: var(--ink); font: 600 1.4rem/1.15 var(--display); margin-bottom: 2px; }
-  th, td { text-align: right; padding: 9px 8px; border-top: 1px solid var(--rule); vertical-align: top; line-height: 1.35; }
-  th:first-child, td:first-child { text-align: left; padding-left: 8px; }
-  thead th { font: 500 1rem/1.2 var(--display); letter-spacing: 0.02em; color: var(--soft); border-top: 1.5px solid var(--ink); vertical-align: bottom; }
-  tbody th { font-weight: 400; }
-  td { white-space: nowrap; }
-  tr.built th, tr.built td { background: var(--built); font-weight: 600; }
-  table + p, .tablewrap + p { color: var(--soft); }
-
-  figure.picture { margin: 30px 0 0; max-width: 860px; }
-  figure.picture img { display: block; width: 100%; height: auto; border: 1px solid var(--rule); background: #fff; }
-  /* The dashboard picture is very tall, so only its top part is shown. */
-  figure.picture img.top { aspect-ratio: 17 / 10; object-fit: cover; object-position: top; background: #111; }
-  figure.picture figcaption { color: var(--soft); font-size: 0.95rem; margin-top: 8px; }
-
-  footer.sheet { margin-top: 72px; padding: 34px 0 max(40px, env(safe-area-inset-bottom)); }
-  footer p { margin-bottom: 8px; }
+  footer { padding-top: 28px; padding-bottom: max(34px, env(safe-area-inset-bottom)); }
+  footer p + p { margin-top: 6px; }
 
   @media (min-width: 720px) {
-    .titleblock dl { grid-template-columns: 1.15fr 1.15fr 0.9fr; }
-    .titleblock dl > div { border-bottom: 0; padding: 18px 26px 22px 0; }
-    .titleblock dl > div + div { border-left: 1px solid rgba(242, 246, 255, 0.35); padding-left: 26px; }
-    .does { grid-template-columns: 1fr 1fr; }
+    .does dl { grid-template-columns: repeat(4, 1fr); gap: 0 28px; }
+    .does dl > div { border-bottom: 0; padding: 10px 0 0; }
+    .results dl { grid-template-columns: repeat(3, 1fr); gap: 0 28px; }
   }
   @media (min-width: 940px) {
-    .hero { grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.8fr); align-items: center; gap: 56px; padding-top: 48px; padding-bottom: 60px; }
-    .drawing { justify-self: end; }
-    /* heading in a margin on the left, the text beside it */
-    section > .wrap { display: grid; grid-template-columns: 250px minmax(0, 1fr); gap: 0 40px; }
-    section > .wrap > h2 { grid-column: 1; }
-    section > .wrap > .body { grid-column: 2; }
+    .hero { grid-template-columns: minmax(0, 1.12fr) minmax(0, 0.88fr); align-items: center; gap: 56px; padding-top: 56px; padding-bottom: 64px; }
+    .diagram { justify-self: end; }
   }
 </style>
 </head>
 <body>
 
 <header class="sheet">
-  <div class="wrap topbar">
+  <div class="wrap">
     <span class="name">AgentGate</span>
-    <a href="https://github.com/alanyangrice/agentgate">GitHub</a>
   </div>
 
   <div class="wrap hero">
     <div>
       <h1>The LLM gateway for coding agents</h1>
       <p class="lead">AgentGate lets a swarm of coding agents share a small pool of GPU servers through one address. It queues requests by priority, sends each one to the server that can answer soonest, recovers when a server fails mid-reply, and turns servers on and off with demand.</p>
-      <div class="buttons">
-        <a class="button first" href="https://github.com/alanyangrice/agentgate">See the code on GitHub</a>
-        <a class="button" href="https://github.com/alanyangrice/agentgate/blob/main/docs/design.md">Read the design</a>
-      </div>
+      <a class="button" href="https://github.com/alanyangrice/agentgate">See the code on GitHub</a>
     </div>
 
-    <figure class="drawing">
-      <svg viewBox="29 14 346 546" role="img" aria-labelledby="drawing-title drawing-desc">
-        <title id="drawing-title">How the parts fit together, and the path of one reply</title>
-        <desc id="drawing-desc">Twenty coding agents and a person send requests to a front door, which passes them to the gateway in use. A second gateway stands by, and both share a count through Redis. The gateway holds a waiting line in which the person goes first, and sends each request to one of three model servers in two clouds. An autoscaler starts and stops the servers. One reply is marked: the server writing it dies in mid-reply, and a server in the other cloud writes on.</desc>
+    <figure class="diagram">
+      <svg viewBox="14 14 372 240" role="img" aria-labelledby="diagram-title diagram-desc">
+        <title id="diagram-title">Agents, the gateway and three GPU servers</title>
+        <desc id="diagram-desc">Requests go from the agents through the gateway to three GPU servers, and a reply comes back. The server writing the reply fails. Another server carries the reply on, and it keeps reaching the agents.</desc>
 
-        <!-- The reply being followed. It is drawn under the linework. -->
-        <g class="route">
-          <path class="seg-a" d="M195 400 V350"/>
-          <path class="seg-u" d="M195 350 V114 H300 V58"/>
-          <path class="seg-b" d="M315 400 V350 H195"/>
+        <g class="wire">
+          <path d="M80 114 H150 M80 130 H150"/>
+          <path d="M230 96 H270 V44 H310"/>
+          <path d="M230 122 H310"/>
+          <path d="M230 148 H270 V200 H310"/>
         </g>
 
-        <g class="ink">
-          <!-- twenty agents, as squares -->
-          <g>
-            <rect x="40" y="24" width="8" height="8"/><rect x="52" y="24" width="8" height="8"/><rect x="64" y="24" width="8" height="8"/><rect x="76" y="24" width="8" height="8"/><rect x="88" y="24" width="8" height="8"/>
-            <rect x="40" y="36" width="8" height="8"/><rect x="52" y="36" width="8" height="8"/><rect x="64" y="36" width="8" height="8"/><rect x="76" y="36" width="8" height="8"/><rect x="88" y="36" width="8" height="8"/>
-            <rect x="40" y="48" width="8" height="8"/><rect x="52" y="48" width="8" height="8"/><rect x="64" y="48" width="8" height="8"/><rect x="76" y="48" width="8" height="8"/><rect x="88" y="48" width="8" height="8"/>
-            <rect x="40" y="60" width="8" height="8"/><rect x="52" y="60" width="8" height="8"/><rect x="64" y="60" width="8" height="8"/><rect x="76" y="60" width="8" height="8"/><rect x="88" y="60" width="8" height="8"/>
-          </g>
-          <!-- the person, as a filled circle -->
-          <circle class="solid" cx="300" cy="44" r="11"/>
-          <path d="M68 74 V100 M300 56 V100"/>
+        <path class="dots req" d="M80 114 H150"/>
+        <path class="dots reply" d="M150 130 H80"/>
+        <path class="dots req" d="M230 96 H270 V44 H310"/>
+        <path class="dots reply s2-reply" d="M310 122 H230"/>
+        <path class="dots req s3-req" d="M230 148 H270 V200 H310"/>
+        <path class="dots reply s3-reply" d="M310 200 H270 V148 H230"/>
 
-          <rect x="37" y="100" width="326" height="28"/>
-          <path d="M195 128 V160"/>
-          <path class="dash" d="M318 128 V160"/>
-
-          <rect x="37" y="160" width="216" height="140"/>
-          <!-- the waiting line: the person's request, then the agents' -->
-          <circle class="solid" cx="59" cy="232" r="7"/>
-          <rect x="76" y="226" width="12" height="12"/><rect x="92" y="226" width="12" height="12"/><rect x="108" y="226" width="12" height="12"/><rect x="124" y="226" width="12" height="12"/><rect x="140" y="226" width="12" height="12"/><rect x="156" y="226" width="12" height="12"/>
-
-          <rect class="dash" x="273" y="160" width="90" height="62"/>
-          <path d="M318 222 V243 M253 272 H273"/>
-          <path d="M273 252 V290 A45 9 0 0 0 363 290 V252"/>
-          <ellipse cx="318" cy="252" rx="45" ry="9"/>
-
-          <path d="M195 300 V400 M85 400 V350 H315 V400"/>
-          <rect x="37" y="400" width="96" height="58"/>
-          <rect class="s2" x="147" y="400" width="96" height="58"/>
-          <rect x="267" y="400" width="96" height="58"/>
-
-          <path d="M37 468 V475 H243 V468 M267 468 V475 H363 V468"/>
-          <rect x="37" y="520" width="326" height="30"/>
-          <path class="dash" d="M225 520 V476 M345 520 V476"/>
+        <!-- nine agents, as squares -->
+        <g class="box">
+          <rect x="24" y="98" width="12" height="12"/><rect x="42" y="98" width="12" height="12"/><rect x="60" y="98" width="12" height="12"/>
+          <rect x="24" y="116" width="12" height="12"/><rect x="42" y="116" width="12" height="12"/><rect x="60" y="116" width="12" height="12"/>
+          <rect x="24" y="134" width="12" height="12"/><rect x="42" y="134" width="12" height="12"/><rect x="60" y="134" width="12" height="12"/>
         </g>
+        <rect class="box" x="150" y="72" width="80" height="100"/>
+        <rect class="box" x="310" y="22" width="66" height="44"/>
+        <rect class="box s2" x="310" y="100" width="66" height="44"/>
+        <path class="s2-x" d="M331 111 L355 133 M355 111 L331 133"/>
+        <rect class="box s3" x="310" y="178" width="66" height="44"/>
 
         <g class="lbl">
-          <text x="108" y="43" class="strong">20 coding agents</text>
-          <text x="108" y="61" class="quiet">in the background</text>
-          <text x="318" y="49" class="strong">a person</text>
-          <text x="52" y="119">front door</text>
-          <text x="52" y="186" class="strong">gateway in use</text>
-          <text x="52" y="212" class="quiet">the waiting line</text>
-          <text x="52" y="262" class="quiet">the person goes first</text>
-          <text x="52" y="284" class="quiet">keys, routing, failover</text>
-          <text x="318" y="188" class="mid">gateway</text>
-          <text x="318" y="206" class="mid quiet">standing by</text>
-          <text x="318" y="282" class="mid">Redis</text>
-          <text x="85" y="434" class="mid">server</text>
-          <text x="195" y="425" class="mid">server</text>
-          <text x="195" y="444" class="mid quiet s2-note">died mid-reply</text>
-          <text x="315" y="425" class="mid">server</text>
-          <text x="315" y="444" class="mid quiet s3-note">writes on</text>
-          <text x="37" y="495" class="quiet">cloud A</text>
-          <text x="267" y="495" class="quiet">cloud B</text>
-          <text x="52" y="540">autoscaler: starts and stops servers</text>
+          <text x="48" y="172">Agents</text>
+          <text x="190" y="128">Gateway</text>
+          <text x="343" y="246">GPU servers</text>
         </g>
       </svg>
-      <figcaption><b>One reply, marked in yellow.</b> The server writing it dies half way. Another server writes on from the part the person already has, and the person gets one whole reply.</figcaption>
+      <figcaption>A server fails. The reply keeps going.</figcaption>
     </figure>
   </div>
 
-  <div class="titleblock">
+  <div class="does">
     <div class="wrap">
+      <h2>What it does</h2>
       <dl>
-        <div>
-          <dt>Where it stands</dt>
-          <dd>The gateway, the autoscaler, Redis and the Kubernetes chart are the real programs. The model servers are fakes that stand in for <a href="https://github.com/vllm-project/vllm">vLLM</a>. No real GPU has served a request yet.</dd>
-        </div>
-        <div>
-          <dt>The numbers</dt>
-          <dd>Every number on this page was measured on the fake servers or on a simulator, and says which. They rank the choices against each other. They do not predict a bill.</dd>
-        </div>
-        <div>
-          <dt>Built by</dt>
-          <dd>One person, in the open. Alan Yang, <a href="https://github.com/alanyangrice">alanyangrice</a> on GitHub.</dd>
-        </div>
+        <div><dt>Queue</dt><dd>Urgent requests go first.</dd></div>
+        <div><dt>Route</dt><dd>Each request goes where it will be answered soonest.</dd></div>
+        <div><dt>Recover</dt><dd>If a server fails, another finishes the reply.</dd></div>
+        <div><dt>Scale</dt><dd>Servers start with demand and stop when idle.</dd></div>
       </dl>
     </div>
   </div>
 </header>
 
-<main>
-
-  <section>
-    <div class="wrap">
-      <h2>The problem</h2>
-      <div class="body">
-        <p>Agents that write code are an odd kind of traffic, and a plain load balancer handles it badly.</p>
-        <ul class="plain">
-          <li><b>A reply streams for minutes.</b> If its server dies half way, an agent working alone takes the cut-off reply as final and stops until a person types “continue”.</li>
-          <li><b>Every turn repeats the whole conversation.</b> The server that read the earlier turns has them cached and only reads the new part. Any other server reads everything again.</li>
-          <li><b>A GPU server is paid for by the hour, takes minutes to start, and holds a fixed amount of conversation.</b> Too few servers and they push each other’s conversations out of memory. Too many and most of the bill is for idle machines.</li>
-          <li><b>A person’s quick question should not wait behind twenty agents.</b></li>
-        </ul>
-      </div>
-    </div>
-  </section>
-
-  <section>
-    <div class="wrap">
-      <h2>What it does</h2>
-      <div class="body">
-        <dl class="does">
-          <div>
-            <dt>Who goes next</dt>
-            <dd>One key per source, each with a priority. People go before background work, sources take turns so that a swarm of twenty counts as one, and a background request that has waited long enough is promoted so that it is never starved.</dd>
-          </div>
-          <div>
-            <dt>Which server</dt>
-            <dd>Each request goes to the server expected to start its reply soonest: the wait for a slot, plus the time to read what that server has not already cached. An agent’s next turn goes back to the server that read the earlier ones.</dd>
-          </div>
-          <div>
-            <dt>When a model server fails</dt>
-            <dd>A server that fails in mid-reply is hidden from the client. Another server is asked to write on from the part the client already has. If the reply cannot be finished, the client gets a clear error and never a hung request.</dd>
-          </div>
-          <div>
-            <dt>When a gateway fails</dt>
-            <dd>Two gateways run, one in use and one standing by. They share the count of slots in use through Redis, as leases that run out, so a crashed gateway’s slots free themselves. A planned restart finishes its requests first.</dd>
-          </div>
-          <div>
-            <dt>How many servers</dt>
-            <dd>The autoscaler forecasts how much conversation the active agents will hold by the time a new server could be ready, and keeps enough servers on to hold it. With nobody working it goes to zero. A spending cap outlasts a restart.</dd>
-          </div>
-          <div>
-            <dt>Running and watching it</dt>
-            <dd>One Helm chart runs it on Kubernetes, and the gateway is replaced under load without dropping a request. Prometheus metrics, two Grafana dashboards and nine alerts cover health, speed, cost and what the autoscaler is doing.</dd>
-          </div>
-        </dl>
-      </div>
-    </div>
-  </section>
-
-  <section>
-    <div class="wrap">
-      <h2>What was measured</h2>
-      <div class="body">
-        <p>None of this ran on a GPU. The reading speed, the startup time and the memory of a server are estimates, so the tables rank the choices against each other.</p>
-
-        <div class="tablewrap">
-          <table>
-            <caption><b>Routing by what each server has cached</b>20 agents under a load test, on four small fake servers. The row in yellow is the rule that was built.</caption>
-            <thead>
-              <tr><th scope="col">Rule</th><th scope="col">Prompt tokens found cached</th><th scope="col">Time to first token</th></tr>
-            </thead>
-            <tbody>
-              <tr><th scope="row">Least loaded server, cache ignored</th><td>44%</td><td>406 ms</td></tr>
-              <tr><th scope="row">Hash of the conversation only</th><td>53%</td><td>389 ms</td></tr>
-              <tr class="built"><th scope="row">Soonest to start the reply</th><td>80%</td><td>337 ms</td></tr>
-            </tbody>
-          </table>
-        </div>
-        <p>About 81% is the most that can be reached on this load, because the first turn of a conversation is never cached.</p>
-
-        <div class="tablewrap">
-          <table>
-            <caption><b>Scaling rules</b>A simulator: ten loads, thirty hours of load for each rule, five seeds.</caption>
-            <thead>
-              <tr><th scope="col">Rule</th><th scope="col">Cost</th><th scope="col">A swarm request takes</th><th scope="col">Tokens read again</th></tr>
-            </thead>
-            <tbody>
-              <tr><th scope="row">One server always on</th><td>$100.80</td><td>38.0 s</td><td>1,174M</td></tr>
-              <tr><th scope="row">Three servers always on</th><td>$302.40</td><td>18.3 s</td><td>0M</td></tr>
-              <tr><th scope="row">Start a server when a request has waited 3&nbsp;s</th><td>$90.60</td><td>20.6 s</td><td>69M</td></tr>
-              <tr class="built"><th scope="row">Forecast</th><td>$92.92</td><td>19.8 s</td><td>7M</td></tr>
-              <tr><th scope="row">Forecast, with one spare always warm</th><td>$151.71</td><td>19.7 s</td><td>1M</td></tr>
-            </tbody>
-          </table>
-        </div>
-        <p>The forecast comes within 1.5 seconds of three servers always on, for under a third of the cost. A permanent warm spare costs 63% more and makes requests under 1% faster.</p>
-
-        <figure class="picture">
-          <img src="autoscaling-cost.svg" alt="A chart of what each scaling rule costs against how long a swarm request takes. The forecast rule sits near the low-cost, fast corner." loading="lazy" width="860" height="558">
-          <figcaption>What each scaling rule costs, against how long a swarm request takes. Simulated.</figcaption>
-        </figure>
-      </div>
-    </div>
-  </section>
-
-  <section>
-    <div class="wrap">
-      <h2>Also measured</h2>
-      <div class="body">
-        <ul class="plain">
-          <li><b>Is the simulator right?</b> The same load is played, request for request, against the simulator and against the real gateway, autoscaler and fake servers. The same servers start within a second of each other, the cost is within 3%, and the time requests take is within 2%.</li>
-          <li><b>Nothing left running.</b> The real programs are killed at random under load, and the servers are counted from outside, the way a bill counts machines. In 25 minutes the autoscaler was killed 201 times, a server 121 times and the gateway 90 times. No server was left on with nobody to stop it.</li>
-          <li><b>Every order of events.</b> The rules by which two gateways share slots through Redis are written in about 300 lines of TLA+ and checked in every order the steps can happen in: 1,188,487 states, with gateways crashing and restarting.</li>
-          <li><b>A second cloud.</b> On the simulator, when the cheaper cloud has no machine for 30 minutes, one cloud alone leaves a person waiting 188 seconds for a first token. With a second cloud it is 16 seconds.</li>
-        </ul>
-
-        <figure class="picture">
-          <a href="monitoring-overview.png"><img class="top" src="monitoring-overview.png" alt="The top of a Grafana dashboard: requests a minute, failures, model servers serving, gateways answering, and time to the first word." loading="lazy" width="1700" height="1000"></a>
-          <figcaption>The top of the overview dashboard, during a load test on fake servers. Tap it for the whole dashboard.</figcaption>
-        </figure>
-      </div>
-    </div>
-  </section>
-
-  <section>
-    <div class="wrap">
-      <h2>How it is checked</h2>
-      <div class="body">
-        <ul class="plain">
-          <li><b>By running the real programs.</b> One command starts them and checks them from outside, including killing a model server in mid-reply and killing the gateway in use.</li>
-          <li><b>A check must be able to fail.</b> A new test is run once against the behaviour broken on purpose, to see that it fails.</li>
-          <li><b>Choices are written down with their evidence.</b> Each open design question has what was chosen, what was measured and what the alternatives were.</li>
-          <li><b>Every pull request runs all of it:</b> lint, tests with the race detector, the real programs, a load test, the TLA+ model, the chart on a Kubernetes cluster, and the dashboards.</li>
-        </ul>
-        <p style="margin-top: 18px">Built with Go, Redis, Kubernetes with Helm and KEDA, Prometheus, Grafana, TLA+ and k6.</p>
-      </div>
-    </div>
-  </section>
-
-  <section>
-    <div class="wrap">
-      <h2>Not built yet</h2>
-      <div class="body">
-        <ul class="plain">
-          <li><b>A real GPU.</b> A real vLLM server behind the gateway, with the reading speed and memory measured on it.</li>
-          <li><b>Real clouds.</b> Starting and stopping machines in AWS and Azure. Today a “cloud” is a group of fake servers on one machine.</li>
-          <li><b>A real agent as the client.</b> The gateway has been driven by <code>curl</code>, the tests and a load test, not yet by a coding agent.</li>
-        </ul>
-      </div>
-    </div>
-  </section>
-
+<main class="results">
+  <div class="wrap">
+    <h2>Results</h2>
+    <p class="label">Measured on fake model servers and a simulator. No real GPU yet.</p>
+    <dl>
+      <div><dt>80%</dt><dd>of prompt tokens found cached, up from 44%</dd></div>
+      <div><dt>69%</dt><dd>lower cost than three servers always on</dd></div>
+      <div><dt>0</dt><dd>failed requests while the gateway was updated under load</dd></div>
+    </dl>
+  </div>
 </main>
 
 <footer class="sheet">
   <div class="wrap">
-    <p>AgentGate is open source. The code, the design notes and the measurements are at <a href="https://github.com/alanyangrice/agentgate">github.com/alanyangrice/agentgate</a>.</p>
-    <p>Built by Alan Yang.</p>
+    <p>Built with Go, Redis, Kubernetes, Prometheus, Grafana and TLA+.</p>
+    <p>By Alan Yang. <a href="https://github.com/alanyangrice/agentgate">github.com/alanyangrice/agentgate</a></p>
   </div>
 </footer>
 
