@@ -33,6 +33,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/alanyangrice/agentgate/internal/autoscale"
@@ -52,7 +55,7 @@ func main() {
 
 func run(log *slog.Logger) error {
 	var (
-		addr     = flag.String("addr", "127.0.0.1:8090", "address for /debug/autoscaler and /healthz; the page has no key, so by default only this machine can read it")
+		addr     = flag.String("addr", "127.0.0.1:8090", "address for /debug/autoscaler, /metrics and /healthz; the pages have no key, so by default only this machine can read them")
 		gateways = flag.String("gateways", "http://localhost:8080", "every gateway to read counts from, separated by commas")
 		key      = flag.String("key", "", "a gateway key, for reading the gateways' debug pages")
 		interval = flag.Duration("interval", time.Second, "time between looks")
@@ -213,6 +216,10 @@ func run(log *slog.Logger) error {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(c.Status())
 	})
+	// The same view as numbers for Prometheus, to draw over time.
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}), c.Metrics())
+	mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
 	srv := &http.Server{Addr: *addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	failed := make(chan error, 1)
 	go func() { failed <- srv.ListenAndServe() }()

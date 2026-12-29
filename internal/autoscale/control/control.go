@@ -155,6 +155,10 @@ type Status struct {
 	Waiting int     `json:"waiting"`
 	Agents  int     `json:"agents"`
 	Spent   float64 `json:"spent_dollars"`
+	// SpentByCloud is the same money by the cloud it was spent in. A
+	// bill that was begun before the clouds were told apart has money in
+	// Spent that is in none of these.
+	SpentByCloud map[core.CloudName]float64 `json:"spent_by_cloud_dollars,omitempty"`
 	// StartupSeconds is how long a server is taken to need to start: the
 	// average of the last starts that were timed, or the configured guess.
 	StartupSeconds float64        `json:"startup_seconds"`
@@ -439,6 +443,12 @@ func (c *Controller) step(ctx context.Context, now time.Time) Status {
 
 	st.Want, st.Need, st.Reason, st.Note = decision.Want.Int(), decision.Need, decision.Reason.String(), decision.Note
 	st.Waiting, st.Agents, st.Spent = obs.Waiting, len(obs.Agents), float64(spent)
+	for cloud, dollars := range c.bill.Clouds {
+		if st.SpentByCloud == nil {
+			st.SpentByCloud = map[core.CloudName]float64{}
+		}
+		st.SpentByCloud[cloud] = float64(dollars)
+	}
 	st.StartupSeconds = obs.Startup.Seconds()
 	listed := map[core.CloudName]bool{}
 	for _, s := range obs.Servers {
@@ -528,6 +538,11 @@ func (c *Controller) act(ctx context.Context, a autoscale.Action, url string) er
 type bill struct {
 	Spent autoscale.Dollars `json:"spent_dollars"`
 	At    time.Time         `json:"counted_until"`
+	// Clouds is the same money by the cloud it was spent in, so that a
+	// dashboard can show what each cloud costs. The spending cap is held
+	// against Spent. A bill written before this was added has no Clouds,
+	// and what it had spent by then stays in Spent alone.
+	Clouds map[core.CloudName]autoscale.Dollars `json:"spent_by_cloud,omitempty"`
 }
 
 // charge adds what the servers have cost since the bill was last counted,
@@ -562,7 +577,12 @@ func (c *Controller) charge(servers []autoscale.Server, now time.Time) (autoscal
 		hours := now.Sub(b.At).Hours()
 		for _, s := range servers {
 			if s.State.Billed() {
-				b.Spent += c.cfg.Price(s.Cloud) * autoscale.Dollars(hours)
+				cost := c.cfg.Price(s.Cloud) * autoscale.Dollars(hours)
+				b.Spent += cost
+				if b.Clouds == nil {
+					b.Clouds = map[core.CloudName]autoscale.Dollars{}
+				}
+				b.Clouds[s.Cloud] += cost
 			}
 		}
 	}
