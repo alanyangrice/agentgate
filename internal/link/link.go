@@ -15,6 +15,11 @@
 // It is the harder case of the two. A link that refused connections would
 // tell the caller at once.
 //
+// One thing a network does that this does not: when either side ends its
+// half of a connection, the link ends both. A caller that says "that was
+// all" and then waits for an answer loses it here. Nothing in this
+// repository does that.
+//
 // It is for tests and for scripts/local.sh. Nothing in the gateway uses it.
 package link
 

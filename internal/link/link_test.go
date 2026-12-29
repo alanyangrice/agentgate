@@ -135,18 +135,23 @@ func TestTheLinkDelaysWithoutSlowingTheFlow(t *testing.T) {
 	c := call(t, addr)
 	c.ask("warm up", 5*time.Second)
 	began := time.Now()
+	// The lines are sent a millisecond apart, as the tokens of a reply
+	// are. Sent at once they would cross as one piece, and a link that
+	// held each piece until the one before it had left would pass.
 	for i := range 200 {
 		if _, err := fmt.Fprintln(c.conn, "line", i); err != nil {
 			t.Fatal(err)
 		}
+		time.Sleep(time.Millisecond)
 	}
+	sending := time.Since(began)
 	for i := range 200 {
 		if _, ok := c.answer(fmt.Sprint("line ", i), began, 5*time.Second); !ok {
 			t.Fatalf("line %d did not come back in order", i)
 		}
 	}
-	if took := time.Since(began); took > 2*delay+150*time.Millisecond {
-		t.Errorf("200 lines took %v to come back, want about two delays of %v in all", took, delay)
+	if took := time.Since(began); took > sending+2*delay+150*time.Millisecond {
+		t.Errorf("200 lines sent over %v took %v to come back, want about two delays of %v more", sending, took, delay)
 	}
 }
 
@@ -267,6 +272,61 @@ func TestTheLinkIsCutAndItsDelaySetOverHTTP(t *testing.T) {
 		if code, _ := put(bad); code != http.StatusBadRequest {
 			t.Errorf("PUT %s answered %d, want 400", bad, code)
 		}
+	}
+}
+
+// A server behind a cut link that goes away is not heard going. A dead
+// path carries no goodbye, so the caller sees only silence until the link
+// is restored, and the end of the connection then.
+func TestTheEndOfAConnectionIsHeldWhileTheLinkIsCut(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	far := make(chan net.Conn, 1)
+	go func() {
+		if c, err := ln.Accept(); err == nil {
+			far <- c
+		}
+	}()
+	l := link.New(0)
+	t.Cleanup(l.Close)
+	addr, err := l.Forward("127.0.0.1:0", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := call(t, addr)
+	var server net.Conn
+	select {
+	case server = <-far:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the connection did not reach the far side")
+	}
+
+	l.Cut()
+	_ = server.Close()
+	_ = c.conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	if _, err := c.read.Peek(1); !isTimeout(err) {
+		t.Errorf("the far side closed while the link was cut and the caller saw %v, want only silence", err)
+	}
+
+	l.Restore()
+	_ = c.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := c.read.Peek(1); err == nil || isTimeout(err) {
+		t.Errorf("after the link was restored the caller saw %v, want the end of the connection", err)
+	}
+}
+
+// Closing the link also ends a connection that has nothing on its way.
+func TestClosingTheLinkEndsAConnectionThatIsSayingNothing(t *testing.T) {
+	l, addr := through(t, 0)
+	c := call(t, addr)
+	c.ask("warm up", 5*time.Second)
+	l.Close()
+	_ = c.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := c.read.ReadString('\n'); err == nil || isTimeout(err) {
+		t.Errorf("after the link was closed the idle connection gave %v, want it ended", err)
 	}
 }
 

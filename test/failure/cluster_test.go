@@ -681,6 +681,9 @@ func get(url, key string, v any) error {
 	return json.NewDecoder(resp.Body).Decode(v)
 }
 
+// givenOut is every port freeAddr has returned in this run of the tests.
+var givenOut sync.Map
+
 // freeAddr returns an address on this machine that nothing is listening
 // on, for a program the test is about to start.
 //
@@ -693,10 +696,17 @@ func get(url, key string, v any) error {
 // drawn from below that range, where only an explicit choice lands. The
 // scripts use ports around 18000, 19000, 28000 and 29000, which are left
 // out.
+//
+// No port is given out twice. The program it is for has not bound it yet
+// when the next one is asked for, so listening would find it free again.
 func freeAddr(t *testing.T) string {
 	t.Helper()
 	for range 200 {
-		addr := fmt.Sprintf("127.0.0.1:%d", 20000+rand.IntN(7000))
+		port := 20000 + rand.IntN(7000)
+		if _, given := givenOut.LoadOrStore(port, true); given {
+			continue
+		}
+		addr := fmt.Sprintf("127.0.0.1:%d", port)
 		l, err := net.Listen("tcp", addr)
 		if err != nil {
 			continue

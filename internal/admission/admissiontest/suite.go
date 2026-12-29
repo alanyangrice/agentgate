@@ -551,6 +551,38 @@ func Run(t *testing.T, newAdmitter Factory) {
 		}
 	})
 
+	// The two promises above are ten times to either side of the delay.
+	// These two hold the line itself: a reading just shorter than the
+	// delay is charged it, and one just longer is not.
+	t.Run("a request that reads in a little less than the extra delay goes to the nearer server", func(t *testing.T) {
+		p := policy
+		p.PromptTokensPerSecond = 1250 // a new agent's 100 tokens take 80 ms to read
+		if got := spread(t, build(t, apart, p)); got["b"] != 0 {
+			t.Fatalf("16 new agents were placed %v, want all on a: b is 100 ms further away and the reading takes 80 ms on either", got)
+		}
+	})
+
+	t.Run("a request that reads in a little more than the extra delay is not drawn to the nearer server", func(t *testing.T) {
+		p := policy
+		p.PromptTokensPerSecond = 800 // a new agent's 100 tokens take 125 ms to read
+		if got := spread(t, build(t, apart, p)); got["a"] == 0 || got["b"] == 0 {
+			t.Fatalf("16 new agents were placed %v, want some on each server: the reading takes 125 ms and the extra delay is 100 ms", got)
+		}
+	})
+
+	t.Run("a conversation both servers hold goes where it is answered sooner with the whole delay counted", func(t *testing.T) {
+		p := policy
+		p.PromptTokensPerSecond = 1400
+		a := build(t, apart, p)
+		done(read(t, a, turn("x", 4), "a")) // a holds 600 tokens of x
+		done(read(t, a, turn("x", 5), "b")) // b holds 700
+		// Of x's next turn b has 100 tokens left to read, which is 71 ms,
+		// less than its delay, so the delay is added: 171 ms. a has 200
+		// left, which is 143 ms. With half the delay, or the delay in
+		// place of the reading, b would look sooner.
+		on(t, admit(t, a, turn("x", 6)), "a", "a answers in 143 ms and b in 171 ms with its delay counted")
+	})
+
 	t.Run("a conversation held by the further server stays there", func(t *testing.T) {
 		p := policy
 		p.PromptTokensPerSecond = 2000
