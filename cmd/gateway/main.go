@@ -87,6 +87,9 @@ func run(configPath string, log *slog.Logger) error {
 		deadLetters = redisstore.DeadLetters{Redis: rdb, Log: log}
 	}
 	defer func() { _ = admitter.Close() }()
+	// The line and the list of servers as they are at the moment
+	// Prometheus asks.
+	reg.MustRegister(metrics.State{Line: admitter.Snapshot, Servers: servers.Known})
 
 	srv := &http.Server{
 		Addr: cfg.Listen,
