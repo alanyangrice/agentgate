@@ -311,7 +311,7 @@ All 24 replies arrived whole, and no model server ran more than two at once.
 | 4 that were waiting in line | A whole reply from the second gateway. After 2.3 seconds without Redis, 4.3 seconds with it |
 | 4 that asked during the shutdown | Whole replies from the second gateway |
 
-No client saw an error. The first gateway ended by itself once its four replies were done. With Redis, no model server ran more than two replies at once while both gateways held slots.
+No client saw an error. The first gateway ended by itself once its four replies were done and its handover of a few seconds was over. With Redis, no model server ran more than two replies at once while both gateways held slots.
 
 **Told to stop is not the same as killed.** A gateway that gets `SIGTERM` answers its health check with `503` and finishes what it has (design note 28). The front door sees the refused checks, sends new requests to the other gateway, and leaves the running replies alone.
 

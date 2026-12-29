@@ -118,6 +118,23 @@ func TestParseShutdownTimeout(t *testing.T) {
 	}
 }
 
+func TestParseShutdownHandover(t *testing.T) {
+	cfg, err := Parse([]byte(valid), env(map[string]string{"SWARM_KEY": "k-swarm"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ShutdownHandover != 5*time.Second {
+		t.Errorf("with no shutdown_handover it is %v, want 5s", cfg.ShutdownHandover)
+	}
+	text := strings.Replace(valid, "models:", "shutdown_handover: 2s\nmodels:", 1)
+	if cfg, err = Parse([]byte(text), env(map[string]string{"SWARM_KEY": "k-swarm"})); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ShutdownHandover != 2*time.Second {
+		t.Errorf("shutdown_handover is %v, want the 2s that was written", cfg.ShutdownHandover)
+	}
+}
+
 func TestParseFailoverSettings(t *testing.T) {
 	text := strings.Replace(valid, "idle_timeout: 90s", "idle_timeout: 90s, stall_timeout: 10s, set_aside_after: 5, set_aside_for: 30s", 1)
 	cfg, err := Parse([]byte(text), env(map[string]string{"SWARM_KEY": "k-swarm"}))
@@ -169,6 +186,7 @@ func TestParseRejects(t *testing.T) {
 		{"a negative number of kept slots", "headroom: 0.1", "headroom: 0.1, interactive_slots: -1", swarmKey, "interactive_slots"},
 		{"a negative wait for a server", "headroom: 0.1", "headroom: 0.1, wait_for_server_seconds: -1", swarmKey, "wait_for_server_seconds"},
 		{"a negative time to stop in", "models:", "shutdown_timeout: -1s\nmodels:", swarmKey, "shutdown_timeout"},
+		{"a negative handover", "models:", "shutdown_handover: -1s\nmodels:", swarmKey, "shutdown_handover"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
