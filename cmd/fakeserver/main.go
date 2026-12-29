@@ -81,16 +81,20 @@ func main() {
 			}
 		}
 		// taken notes when a gateway, any of them, last took a heartbeat.
+		// The time is kept as time since the program began, which Go
+		// reads from a clock that only runs forward. The time of day can
+		// be set back or ahead while the server runs, and a jump ahead
+		// would look like a long silence and turn a healthy server off.
+		began := time.Now()
 		var heard atomic.Int64
-		heard.Store(time.Now().UnixNano())
-		taken := func() { heard.Store(time.Now().UnixNano()) }
+		taken := func() { heard.Store(int64(time.Since(began))) }
 		for _, gateway := range strings.Split(*gateways, ",") {
 			go registry.Announce(context.Background(), strings.TrimSpace(gateway), *key, self, state, *interval, log, taken)
 		}
 		if *silence > 0 {
 			go func() {
 				for range time.Tick(min(*silence/4, time.Second)) {
-					if silent := time.Since(time.Unix(0, heard.Load())); silent > *silence {
+					if silent := time.Since(began) - time.Duration(heard.Load()); silent > *silence {
 						log.Warn("no gateway has taken a heartbeat; turning off", "server", self.ID, "silent_seconds", silent.Seconds())
 						os.Exit(0)
 					}

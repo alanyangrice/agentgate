@@ -81,11 +81,15 @@ type Action struct {
 // it is started as that one's replacement. While it starts, both are kept.
 // Once it is ready there is one server too many, and the dearest is the
 // first to go. The replacement is one server more for a few minutes, so
-// none is started when every server allowed is already running.
+// none is started when every server allowed is already running. And none
+// is started unless the decision says that a server more would be taken
+// away again at once (Decision.Spare): Decide removes nothing until it has
+// watched a whole quiet period, and a replacement started before that
+// would sit beside the dear server it was meant to replace.
 //
 // A draining server is stopped once its last reply has ended, or at the
 // drain deadline if a reply does not end.
-func Reconcile(cfg Config, servers []Server, want Count, now time.Time) []Action {
+func Reconcile(cfg Config, servers []Server, d Decision, now time.Time) []Action {
 	servers = slices.Clone(servers)
 	slices.SortFunc(servers, func(a, b Server) int { return cmp.Compare(a.ID, b.ID) })
 
@@ -102,7 +106,7 @@ func Reconcile(cfg Config, servers []Server, want Count, now time.Time) []Action
 	}
 
 	var out []Action
-	more := want.Int() - len(wanted)
+	more := d.Want.Int() - len(wanted)
 	running, steady := len(wanted)+len(draining), more == 0 && len(draining) == 0
 
 	// Resume the draining servers that hold the most.
@@ -137,7 +141,7 @@ func Reconcile(cfg Config, servers []Server, want Count, now time.Time) []Action
 		starting = starting || s.State == Starting
 	}
 	replacing := func(s Server) bool { return s.State == Starting && cfg.Price(s.Cloud) < dearest }
-	if steady && !starting && running < cfg.Limits.Max() {
+	if steady && d.Spare && !starting && running < cfg.Limits.Max() {
 		for _, s := range stopped {
 			if !s.Closed {
 				// stopped is in start order, so this is the cheapest

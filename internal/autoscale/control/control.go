@@ -288,7 +288,7 @@ func (c *Controller) step(ctx context.Context, now time.Time) Status {
 			// That says nothing against its cloud, and it is started
 			// again at once.
 			c.log.Warn("a model server that no gateway listed has gone away; leaving its cloud alone for a while", "server", s.ID, "cloud", s.Cloud)
-			c.closed.Failed(s.Cloud, now, c.opt.Retry)
+			c.failed(s.Cloud, now)
 		}
 		if !known || old.state != s.State {
 			old = stamp{s.State, now}
@@ -334,7 +334,7 @@ func (c *Controller) step(ctx context.Context, now time.Time) Status {
 			c.log.Warn("no gateway has listed the model server as ready for too long; stopping it", "server", s.ID, "seconds", now.Sub(seen).Seconds())
 			step := c.do(ctx, until, what, s.ID, func() error { return c.pool.Stop(s.ID) })
 			st.Steps = append(st.Steps, step)
-			c.closed.Failed(s.Cloud, now, c.opt.Retry)
+			c.failed(s.Cloud, now)
 			if step.Error == "" {
 				// Only a server that did stop counts as stopped. One
 				// that would not is asked again at the next look, and
@@ -385,7 +385,7 @@ func (c *Controller) step(ctx context.Context, now time.Time) Status {
 	var actions []autoscale.Action
 	switch {
 	case !st.Stale:
-		for _, a := range autoscale.Reconcile(c.cfg, obs.Servers, decision.Want, now) {
+		for _, a := range autoscale.Reconcile(c.cfg, obs.Servers, decision, now) {
 			if a.Step != autoscale.Stop || !settling[a.Server] {
 				actions = append(actions, a)
 			}
@@ -420,7 +420,7 @@ func (c *Controller) step(ctx context.Context, now time.Time) Status {
 			// The cloud would not give a server, which is how a cloud
 			// that is out of GPUs answers. The next look starts one in
 			// another cloud if the load still needs it.
-			c.closed.Failed(cloud[a.Server], now, c.opt.Retry)
+			c.failed(cloud[a.Server], now)
 		}
 		st.Steps = append(st.Steps, step)
 	}
@@ -459,6 +459,20 @@ func (c *Controller) watched(s seen, stale bool, now time.Time) (since time.Time
 		c.watch[s.ID] = w
 	}
 	return w.at, true
+}
+
+// failed notes that a cloud did not give a working server: it refused the
+// start, its server never came up, or its server was lost. The cloud is
+// left alone for a while, so that the next server starts in another one.
+//
+// With one cloud there is no other, and leaving it alone only makes the
+// agents wait: a minute by default, in which nobody is served, for one
+// server that hung. So nothing is noted, and the server is tried again at
+// the next look, as it was before there were clouds.
+func (c *Controller) failed(cloud core.CloudName, now time.Time) {
+	if len(c.cfg.Clouds) > 1 {
+		c.closed.Failed(cloud, now, c.opt.Retry)
+	}
 }
 
 // do takes one step, unless the claim to act has run out, and reports how

@@ -117,13 +117,13 @@ func TestReconcile(t *testing.T) {
 			if now.IsZero() {
 				now = t0
 			}
-			got := Reconcile(cfg, tc.servers, cfg.Limits.Count(tc.want), now)
+			got := Reconcile(cfg, tc.servers, Decision{Want: cfg.Limits.Count(tc.want)}, now)
 			if !reflect.DeepEqual(got, tc.steps) {
 				t.Errorf("steps = %v, want %v", got, tc.steps)
 			}
 			// Asking again gives the same answer, so a lost step is
 			// simply asked for again.
-			if again := Reconcile(cfg, tc.servers, cfg.Limits.Count(tc.want), now); !reflect.DeepEqual(again, got) {
+			if again := Reconcile(cfg, tc.servers, Decision{Want: cfg.Limits.Count(tc.want)}, now); !reflect.DeepEqual(again, got) {
 				t.Errorf("asked again: steps = %v, want the same %v", again, got)
 			}
 		})
@@ -148,7 +148,7 @@ func TestReconcileAlwaysArrives(t *testing.T) {
 						servers[0].Busy = 0 // one that has already emptied
 					}
 					for round := 0; ; round++ {
-						steps := Reconcile(cfg, servers, cfg.Limits.Count(want), t0)
+						steps := Reconcile(cfg, servers, Decision{Want: cfg.Limits.Count(want)}, t0)
 						if len(steps) == 0 && round > 0 {
 							break
 						}

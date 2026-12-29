@@ -13,17 +13,19 @@ import (
 // what a server costs and in how long one takes to start, and on any day
 // one of them may have no machine to give.
 //
-// Two rules follow, and Reconcile applies both:
+// Three rules follow, and Reconcile applies them all:
 //
 //   - A server is started in the cheapest cloud that is open. A cloud that
 //     is closed is passed over, so when AWS has no GPUs the next start goes
 //     to Azure at once.
 //   - The first server to go is the one that costs the most.
+//   - A server left running in a dear cloud is moved back when a cheaper
+//     cloud opens again: one server is started in the cheaper cloud, and
+//     the dear one is drained once that one is ready. The replacement is
+//     started only when Decide would take a spare server away at its next
+//     look (Decision.Spare), or both would stay on.
 //
-// Nothing moves a running server back to the cheaper cloud when that cloud
-// opens again. The dearer server goes first when fewer are needed, and every
-// server goes when nobody has asked for a while, so the fleet finds its way
-// back by itself. docs/autoscaling.md has the reasons.
+// docs/autoscaling.md has the reasons and the measurements.
 
 // Cloud is what is known about one place servers run in.
 type Cloud struct {

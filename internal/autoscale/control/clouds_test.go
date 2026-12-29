@@ -268,6 +268,37 @@ func TestAServerNoGatewayHearsIsStoppedSoonAndReplacedInTheOtherCloud(t *testing
 	}
 }
 
+// With one cloud a lost server cannot be replaced anywhere else. It was
+// serving, so its cloud does work: it is stopped and started again in the
+// same look, and the agent does not wait out the time a cloud is left
+// alone.
+func TestWithOneCloudALostServerIsStartedAgainAtOnce(t *testing.T) {
+	w := start(t, serverKey)
+	w.opt.ActiveFor, w.opt.StartTimeout, w.opt.LostAfter, w.opt.Retry = time.Minute, 30*time.Second, 500*time.Millisecond, time.Minute
+	f := newFront(t, w.gateway.URL)
+	c := w.autoscaler(t, nil, f.URL)
+	reply := w.ask(t, "fix the parser")
+	until(t, c, "the server is ready", 10*time.Second, ready("fake-1"))
+	whole(t, reply, 10*time.Second)
+	first := process(t, w.pool, "fake-1")
+
+	f.mode.Store(justStarted) // the gateway answers and lists no server
+	steps := watchSteps(t, c, "the lost server has been stopped", 10*time.Second, func(st control.Status) bool {
+		for _, s := range st.Steps {
+			if s.Step == "stop a server no gateway hears" {
+				return true
+			}
+		}
+		return false
+	})
+	if got, want := names(steps), "stop a server no gateway hears fake-1, start fake-1"; got != want {
+		t.Errorf("the steps were %q, want %q, both in one look", got, want)
+	}
+	if now := process(t, w.pool, "fake-1"); now == 0 || now == first {
+		t.Errorf("the server's process was %d and is %d, want a new one running", first, now)
+	}
+}
+
 // A gateway that was just started lists no server for a moment. A server
 // that goes unlisted for less than the limit for a lost server is left on.
 func TestAServerUnlistedForAMomentIsNotTakenForLost(t *testing.T) {
@@ -312,6 +343,56 @@ func TestAServerThatNeverBecomesReadyIsReplacedInTheOtherCloud(t *testing.T) {
 	if got, want := names(steps), "start fake-2, stop a server that did not start fake-2, start fake-1"; got != want {
 		t.Errorf("the steps were %q, want %q", got, want)
 	}
+}
+
+// With one cloud there is no other to try, so a server that never becomes
+// ready is stopped and tried again in the same look, as it was before there
+// were clouds. Leaving the only cloud alone would serve nobody meanwhile.
+func TestWithOneCloudAServerThatNeverBecomesReadyIsTriedAgainAtOnce(t *testing.T) {
+	w := start(t, "wrong-key")
+	w.opt.StartTimeout, w.opt.Retry = time.Second, time.Minute
+	c := w.autoscaler(t, nil)
+	w.ask(t, "fix the parser")
+	var last control.Status
+	steps := watchSteps(t, c, "the server that did not start has been stopped", 10*time.Second, func(st control.Status) bool {
+		last = st
+		for _, s := range st.Steps {
+			if s.Step == "stop a server that did not start" {
+				return true
+			}
+		}
+		return false
+	})
+	if got, want := names(steps), "start fake-1, stop a server that did not start fake-1, start fake-1"; got != want {
+		t.Errorf("the steps were %q, want %q, the last two in one look", got, want)
+	}
+	if len(last.Closed) != 0 {
+		t.Errorf("the look shows clouds left alone, %+v, want none: there is only one", last.Closed)
+	}
+}
+
+// The same when the only cloud refuses a start: it is asked again at the
+// next look, and a server starts as soon as it has a machine.
+func TestWithOneCloudARefusedStartIsAskedAgainAtTheNextLook(t *testing.T) {
+	w := start(t, serverKey)
+	w.opt.Retry = time.Minute
+	w.cfg.Clouds = map[core.CloudName]autoscale.Cloud{"aws": {PricePerHour: 3, Startup: startupDelay}}
+	w.pool.InClouds(map[core.ServerID]core.CloudName{"fake-1": "aws", "fake-2": "aws"})
+	again := full(t, w.dir, "aws")
+	c := w.autoscaler(t, nil)
+	reply := w.ask(t, "fix the parser")
+	refused := 0
+	watchSteps(t, c, "the start has been refused twice", 10*time.Second, func(st control.Status) bool {
+		for _, s := range st.Steps {
+			if s.Step == "start" && s.Error != "" {
+				refused++
+			}
+		}
+		return refused >= 2
+	})
+	again()
+	until(t, c, "the server is ready", 10*time.Second, ready("fake-1"))
+	whole(t, reply, 10*time.Second)
 }
 
 // A server in a cloud that is cut off never gets in touch with a gateway,

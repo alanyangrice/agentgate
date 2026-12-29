@@ -307,7 +307,7 @@ func Run(m Model, cfg autoscale.Config, rule autoscale.Rule, load Load) Result {
 			var d autoscale.Decision
 			obs := w.observe()
 			d, mem = autoscale.Decide(cfg, rule, obs, mem)
-			for _, a := range autoscale.Reconcile(cfg, obs.Servers, d.Want, w.now) {
+			for _, a := range autoscale.Reconcile(cfg, obs.Servers, d, w.now) {
 				w.apply(a, d.Note)
 			}
 		}
@@ -596,9 +596,12 @@ func (w *world) apply(a autoscale.Action, why string) {
 		case autoscale.Start:
 			if w.full(s) {
 				// The cloud refuses. It is left alone for a while,
-				// and the next look starts a server elsewhere if
-				// there is an elsewhere.
-				w.closed.Failed(s.in.Name, w.now, w.m.Retry)
+				// and the next look starts a server elsewhere. With
+				// one cloud there is no elsewhere, and it is asked
+				// again at the next look, as the real autoscaler does.
+				if len(w.m.Clouds) > 1 {
+					w.closed.Failed(s.in.Name, w.now, w.m.Retry)
+				}
 				w.res.Refused++
 				return
 			}

@@ -163,6 +163,15 @@ type Decision struct {
 	// rule's own explanation. Both are for the operator.
 	Need int
 	Note string
+	// Spare says that one server more than are on now would be one too
+	// many, and Decide would say so at its next look: it has watched a
+	// whole quiet period, and at no look in it did the rule ask for more
+	// than are on. Reconcile starts the replacement of a dear server only
+	// then, because it counts on Decide to take the dear one away as
+	// soon as the replacement is ready. Without it, an autoscaler that
+	// had just started kept both, saw a dear server still on, and
+	// started the next replacement, up to every server allowed.
+	Spare bool
 }
 
 // Memory is what Decide carries from one decision to the next. The zero
@@ -230,6 +239,7 @@ func Decide(cfg Config, rule Rule, obs Observation, mem Memory) (Decision, Memor
 	next.needs = append(next.needs, need{at: obs.At, n: n})
 
 	d := Decision{Want: cfg.Limits.Count(wanted), Reason: Steady, Need: asked, Note: note}
+	d.Spare = peak <= wanted && obs.At.Sub(next.since) >= cfg.Quiet
 	switch {
 	case n > wanted:
 		d.Want, d.Reason = cfg.Limits.Count(n), Grow

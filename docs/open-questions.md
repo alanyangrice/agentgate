@@ -293,7 +293,7 @@ A is taken because it costs nothing and follows the path as it changes. The shor
 
 **What the code does.** `Decide` takes a cap in dollars and asks for zero servers once it is reached, which beats `min_servers`. Servers drain first, so replies that are running finish, and the bill can pass the cap by what the servers cost while they drain: at most 84 cents with three servers and a 5-minute deadline. No cap is set by default. This is a placeholder. With servers in two clouds each is charged at its own cloud's price and the one cap covers the sum. The bill is kept in a file, so a restart no longer sets it back (question 23).
 
-**Still open.** The amount, and over what period (a day, a month, the life of the credit). What clients are told when the cap has stopped the servers. Whether stopping at the cap should cut running replies to hold the cap exactly.
+**Still open.** The amount, and over what period (a day, a month, the life of the credit). What clients are told when the cap has stopped the servers. Whether stopping at the cap should cut running replies to hold the cap exactly. And a bill file that cannot be read stops the autoscaler from taking any step, the stop at the cap included, until someone has looked (question 23).
 
 ## 15. What does the gateway do when a model server dies in the middle of a reply?
 
@@ -610,7 +610,7 @@ No request failed under either, because a model server that is removed drains fi
 | --- | --- | --- | --- | --- | --- |
 | AWS alone | $92.92 | 0 | 0 | 16.1 s | 19.8 s |
 | AWS alone, and it has no machine for 30 minutes | $85.41 | 0 | 298 | 477.7 s | 47.4 s |
-| AWS and Azure, AWS has no machine for 30 minutes | $129.54 | 11.1 (39%) | 0 | 16.3 s | 20.0 s |
+| AWS and Azure, AWS has no machine for 30 minutes | $130.23 | 11.3 (40%) | 0 | 16.3 s | 20.0 s |
 | The same without moving servers back | $155.23 | 20.6 (75%) | 0 | 16.3 s | 19.9 s |
 | Both have machines | $92.92 | 0 | 0 | 16.1 s | 19.8 s |
 | Azure starts in 1 minute, cheapest first | $92.92 | 0 | 0 | 16.1 s | 19.8 s |
@@ -619,9 +619,11 @@ No request failed under either, because a model server that is removed drains fi
 | Choice | Taken | The other way | Why |
 | --- | --- | --- | --- |
 | What decides the order | Price, then startup time | Startup time first, or a score of both | Fastest first is worth 10 seconds to a person and costs 85% more, and only if Azure really starts three times sooner. Nothing says it does: same GPU, same image. A score needs a price for a second of waiting, which is question 8 and unanswered |
-| A server left in the dear cloud | Moved back: start one in the cheap cloud, drain the dear one when it is ready | Leave it until the load drops | $25.69 less on the run above and no request slower. Left alone, the dear server stays for as long as the load needs it |
+| A server left in the dear cloud | Moved back: start one in the cheap cloud, drain the dear one when it is ready | Leave it until the load drops | $25.00 less on the run above and no request slower. Left alone, the dear server stays for as long as the load needs it |
 | How long a failed cloud is left alone | 1 minute, doubling to 32 | A fixed time, or until told | A cloud out of machines is usually out for a while, and each try on a real cloud costs an API call and sometimes minutes of a machine that never comes up |
 | A server that dies while serving | Started again in the same cloud at once | Close the cloud | The cloud gave a working machine. Closing it would send work to the dear cloud for one crash |
+| When the replacement of a dear server is started | Only once the decision would take a spare server away at its next look: a whole quiet period watched, and no more servers asked for during it than are on | As soon as the cheap cloud is open | Started at once, the replacement and the dear server both stay on until the quiet period is over, and each look in between starts another replacement. Measured on the real programs with the default five-minute quiet period: three servers on for a load that needed one. The wait costs 0.2 Azure hours in the simulator ($130.23 against $129.54) |
+| A lost server when there is one cloud | Stopped and started again in the same look | Leave the cloud alone as with two | There is nowhere else to start it, and the server had worked. Left alone, an agent waited 68 s against 13 s (the review measured it). A server that never came up still closes the cloud, or it would be tried at every look for ever |
 | Where the bill lives | A file, written at every look | Redis beside the claim, or the cloud's billing API | A file needs nothing new and is tested across a restart and a handover. See below for its limit |
 
 **Still open.**
@@ -631,7 +633,9 @@ No request failed under either, because a model server that is removed drains fi
 - **The prices are flags.** A real price changes by region and over time, and Spot prices by the minute. Nothing reads them from the clouds.
 - **A third thing the outline names, availability, is only learned by failing.** The autoscaler tries the cheap cloud and is refused. Clouds publish capacity hints (AWS Spot placement scores, for one) and none is read.
 - **At the same price the order of clouds uses the startup time given as a flag**, not the one measured since. The forecast does use the measured time, kept for each cloud.
-- **A bill file that cannot be read stops every step** until someone has looked at it. That is the safe side for money and the wrong side for a swarm that needs a server. A file that cannot be written is only logged, and the next look counts from the last one that was written.
+- **A bill file that cannot be read stops every step** until someone has looked at it, and the stop at the spending cap is one of those steps: the servers that are on stay on, and paid for. That is the safe side for the count of money and the wrong side for a swarm that needs a server. A file that cannot be written is only logged, and the next look counts from the last one that was written.
+- **The bill file is not forced to the disk.** Each look writes a new file and renames it over the old one, so a killed autoscaler never leaves half a bill. A machine that loses power can still leave an empty file, which is the case above.
+- **A cheap cloud whose servers come up and are then lost, again and again**, moves the servers out and back once each `-retry-cloud`. The wait doubles only while no server there becomes ready, and one that did sets it back to the start. Not run.
 - Quotas. A new account can start no GPU at all in either cloud until a limit is raised, and the autoscaler would see that as a cloud with no machine, for ever. The doubling wait stops at 32 minutes, so it keeps asking.
 
 ## 24. What happens to model servers the gateway can no longer reach?
@@ -657,4 +661,6 @@ No request failed under either, because a model server that is removed drains fi
 - **A drain sent to a cut-off server blocks the autoscaler's look** until its HTTP call times out. Seen, not fixed: the look after it is late by that long.
 - **A slow link, not a cut one.** A relay can add tens of milliseconds. Routing counts that (question 11). Nothing moves servers out of a cloud because its link has become slow.
 - **The gateway's rule and a client that reads slowly.** A try that is not being read from hears nothing either. It is given up only if its server's heartbeats have also stopped, so a slow client alone changes nothing.
+- **A request that would have finished can be moved.** If only the way the heartbeats take is cut and the requests' own way is not, a try that says nothing for two looks is given up all the same. Every request that is not streamed is such a try, because nothing is heard on one until its end. And a break of the whole link that lasts 6 to 9 seconds moves every request on that cloud's servers, where before this rule they carried on when the link came back. Both cost reading the conversation again on another server, and neither loses a reply. A gateway that was itself held up for 4 to 8 seconds did not move any of 40 healthy requests (the review ran it).
+- **With `-stop-after-silence`, gateways that are all down for longer than the limit turn every server off.** That is what the flag is for when the link is cut, and the same thing when the fault is the gateways'. The autoscaler starts servers again when a gateway is back. The limit should be longer than any gateway outage worth riding out.
 - A stop that fails (the cloud's controls are down too) is tried again at the next look and is not tested. Nor is a bill file that cannot be written.

@@ -117,7 +117,7 @@ To repeat any of it: `go run ./cmd/scalesim -setting fastest`, `-quiet 10m`, `-a
 It remembers nothing it could not get back by looking again, with the two exceptions under "What it forgets" below. What it does when it cannot see:
 
 - **A gateway does not answer.** Nothing is started, drained or stopped, and nothing is removed until a whole quiet period of good answers has passed again. One silent gateway is enough, because it may be the one with all the requests. A running server is taken to be doing what it was last seen doing, and nothing is learned about it from such a look. The one exception is the spending cap: once it is reached, every server is stopped outright, because a gateway that stays silent must not keep servers on past a promise about money.
-- **A server never comes up, or stops being heard.** A process that no gateway has listed as ready for `-start-timeout`, at every look and with every gateway answering, is stopped. If the load still needs a server, the same look starts one again, in another cloud if there is one, because a cloud whose server never came up is left alone for a while (see "Two clouds" below). A server that was serving and is then listed by no gateway is given a shorter time, `-lost-after`, 30 seconds: it had proved it could be heard. The time is counted only over looks that could see. A gateway that was down, or has just been started again and has not heard the server's next heartbeat, also lists no server, and that says nothing about the server: the count starts again at the first look that can see, so a healthy server is given the whole limit to be heard again.
+- **A server never comes up, or stops being heard.** A process that no gateway has listed as ready for `-start-timeout`, at every look and with every gateway answering, is stopped. If the load still needs a server, one is started again: in another cloud in the same look if there is one, and otherwise after a wait, because a cloud whose server never came up is left alone for a while (see "Two clouds" below). A server that was serving and is then listed by no gateway is given a shorter time, `-lost-after`, 30 seconds: it had proved it could be heard. With one cloud it is started again in the same look, since it had worked there and there is nowhere else. The time is counted only over looks that could see. A gateway that was down, or has just been started again and has not heard the server's next heartbeat, also lists no server, and that says nothing about the server: the count starts again at the first look that can see, so a healthy server is given the whole limit to be heard again.
 - **How long a start takes.** The forecast looks one startup time ahead, so the time is measured: from the step that started a server to the look that first sees it ready, averaged over the last five starts. Only starts this autoscaler made and watched to the end are counted. A start whose end a silent gateway hid is left out.
 - **A draining server looks empty.** One reading of "nothing running" is not proof. A request handed to the server just before the drain is counted only once its try begins. So a draining server is stopped only after it has shown nothing running for `-empty-for` with every gateway answering, or at the drain deadline. Stopping too soon would lose no reply, because another server carries a cut reply on (design note 19), but it would throw away work.
 - **The gateway has set a server aside for failing.** It still counts as on, because it is still paid for. Whether it comes back is the gateway's business.
@@ -143,12 +143,12 @@ The rules, and why, are design note 30. In short: the next server starts in the 
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | AWS alone | $92.92 | 0 | 0 | 16.1 s | 1.5 s | 19.8 s | 0 |
 | AWS alone, no machine for 30 minutes | $85.41 | 0 | 298 | 477.7 s | 29.1 s | 47.4 s | 57 |
-| AWS and Azure, AWS has no machine for 30 minutes | $129.54 | 11.1 (39%) | 0 | 16.3 s | 1.5 s | 20.0 s | 49 |
+| AWS and Azure, AWS has no machine for 30 minutes | $130.23 | 11.3 (40%) | 0 | 16.3 s | 1.5 s | 20.0 s | 49 |
 | AWS and Azure, both have machines | $92.92 | 0 | 0 | 16.1 s | 1.5 s | 19.8 s | 0 |
 | Azure starts in 1 minute, cheapest first | $92.92 | 0 | 0 | 16.1 s | 1.5 s | 19.8 s | 0 |
 | Azure starts in 1 minute, fastest first | $172.28 | 27.0 (100%) | 0 | 5.8 s | 0.4 s | 18.7 s | 0 |
 
-What it says. A second cloud costs nothing while the first has machines: the fourth row is the first. When the first runs out, the second finishes all the work, for $37 more than AWS alone would have cost had it had machines. Without the move back the third row was $155.23 with 75% of the hours in Azure. The numbers for one cloud, everything above this section, are unchanged by the two-cloud code: the first 143 lines of `make scale` are the same before and after.
+What it says. A second cloud costs nothing while the first has machines: the fourth row is the first. When the first runs out, the second finishes all the work, for $37 more than AWS alone would have cost had it had machines. Without the move back the third row was $155.23 with 75% of the hours in Azure. The move back waits until the autoscaler has seen a whole quiet period in which one server more was never asked for, because only then is the dear server taken away as soon as its replacement is ready. Started sooner, both stay on for the rest of the quiet period, and the next look starts another replacement: on the real programs an autoscaler that had just started turned on every server it was allowed for a load that needed one. The wait costs 0.2 Azure hours on this run. The numbers for one cloud, everything above this section, are unchanged by the two-cloud code: the first 143 lines of `make scale` are the same before and after.
 
 The simulator's clouds: `sim.Model.Clouds` gives each a price, a startup time, a number of servers and the times during which it has no machine. A start there in such a time is refused, and the autoscaler's own rule for leaving a cloud alone is what the simulator runs, so the "starts refused" column is how often it asked.
 
@@ -158,13 +158,17 @@ What is tested, each case broken on purpose once:
 | --- | --- | --- |
 | The decision | Servers stopped in two clouds, one needed | The cheapest cloud's. At one price, the cloud that starts sooner. A closed cloud is passed over |
 | The decision | Fewer servers needed | The dearest goes first. A starting server goes first only when it is not cheaper than a ready one |
-| The decision | A ready server in the dear cloud, the cheap cloud open, load steady | One server is started in the cheap cloud. The dear one is kept until it is ready, then drained |
+| The decision | A ready server in the dear cloud, the cheap cloud open, load steady, and one server more would be taken away again at the next look | One server is started in the cheap cloud. The dear one is kept until it is ready, then drained |
+| The decision | The same, but the autoscaler has not yet watched a whole quiet period, or the rule asked for one more server during it | No replacement is started yet |
+| The decision | The decision and the reconciling run together from an autoscaler that has only just started, with three servers allowed and one needed | One server is started in the cheap cloud and no other, and never more than two are on |
 | The decision | The same, but a server is draining, or one is being added, or the limit is reached, or the cheap cloud is closed, or the replacement is already starting (eight cases) | No replacement is started |
 | The decision | A replacement is on its way and the load drops to nothing | It is stopped with the rest |
 | The decision | A cloud fails seven times in a row | Left alone for 1, 2, 4, 8, 16, 32 and 32 times the wait, and the wait is back to one after a server there became ready |
 | The loop | The cheaper cloud refuses the start | The same look starts the server in the other cloud |
 | The loop | The cheaper cloud has machines again | The server moves back there, and the dear one is stopped after its replacement is ready |
 | The loop | A serving server is listed by no gateway for `-lost-after` | Stopped, its cloud left alone, a replacement started in the other |
+| The loop | The same with one cloud only | Stopped and started again in the same look |
+| The loop | With one cloud, a server never becomes ready | Stopped, and not started again until the cloud's wait is over |
 | The loop | A serving server is unlisted for a moment, or a starting one for longer than `-lost-after` | Not stopped |
 | The loop | A server never becomes ready, or goes away before any gateway listed it | Replaced in the other cloud |
 | The loop | A server dies while serving | Started again in the same cloud at once |
@@ -180,7 +184,7 @@ What is tested, each case broken on purpose once:
 | The simulator | The cheap cloud has machines again | Servers move back with two ready all the while, and the dear cloud's servers are off 15 minutes later |
 | The simulator | Clouds with different startup times | A server takes its own cloud's time |
 
-`make verify` runs five of these on the real programs, with two groups of fake servers and the link stand-in between the gateway and one of them: AWS full so the server starts in Azure; the move back; the bill after a restart; the link cut, so that the lost server is stopped and replaced; and a server behind the cut that turns itself off. `go test ./test/failure -run TestLinkBetweenTwoCloudsBreaksUnderLoad -v` cuts the link under load.
+`make verify` runs five of these on the real programs, with two groups of fake servers and the link stand-in between the gateway and one of them: AWS full so the server starts in Azure; the move back, with three servers allowed and a quiet period many times longer than a start, where a second server in AWS fails the check; the bill after a restart; the link cut, so that the lost server is stopped and replaced; and a server behind the cut that turns itself off. `go test ./test/failure -run TestLinkBetweenTwoCloudsBreaksUnderLoad -v` cuts the link under load.
 
 Not tested: a stop that fails, a bill file that cannot be written, and anything on a real cloud.
 

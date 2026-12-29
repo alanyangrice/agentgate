@@ -729,28 +729,31 @@ a1=$((f1 + 10)) # the first azure server's own port; the gateway reaches it on t
   -forward "127.0.0.1:$((a1 + 109))=127.0.0.1:$((a1 + 9))" 2> "$work/link.log" & pids+=($!)
 link() { curl -s -o /dev/null -X PUT "127.0.0.1:$((gw + 21))/link" -d "{\"cut\": $1}"; } # link true: cut it
 mkdir -p "$work/clouds"
-start_clouds() { # start_clouds <the most servers it may run>
+start_clouds() { # start_clouds <the most servers it may run> [the quiet period, 1s if not given]
   "$work/autoscaler" -addr "127.0.0.1:$as" -gateways "$url" -key "$key" -server-key dev-server-key \
     -fakeserver "$work/fakeserver" -dir "$work/clouds" -max "$1" -slots 2 -cache-tokens 200000 -spending-cap 5 \
     -cloud "name=aws,price=3.36,servers=2,first-port=$f1" \
     -cloud "name=azure,price=6.38,servers=2,first-port=$a1,port-shift=100,register=http://127.0.0.1:$((gw + 20))" \
-    -interval 200ms -quiet 1s -active-for 1m -empty-for 500ms -startup 1s -start-timeout 30s -server-startup-delay 1s \
+    -interval 200ms -quiet "${2:-1s}" -active-for 1m -empty-for 500ms -startup 1s -start-timeout 30s -server-startup-delay 1s \
     -lost-after 3s -retry-cloud 2s \
     -server-args "-reply-tokens 20 -tokens-per-second 100 -prompt-tokens-per-second 5000 -heartbeat 200ms -stop-after-silence 20s" 2>> "$work/clouds.log" &
   as_pid=$!
   pids+=("$as_pid")
 }
-wait_long() { # wait_until, for up to 30 s: a start, a drain or a cut link takes several seconds
+wait_long() { # wait_until, for up to 45 s: a start, a drain, a quiet period or a cut link takes many seconds
   local what="$1"; shift
-  for _ in $(seq 300); do "$@" && return 0; sleep 0.1; done
+  for _ in $(seq 450); do "$@" && return 0; sleep 0.1; done
   fail "timed out waiting until $what; the autoscaler says: $(view)"
 }
 # in_state <id> <cloud> <state>: the autoscaler's page shows that server so
 in_state() { local v; v="$(view)"; grep -q "\"id\":\"$1\",\"cloud\":\"$2\",\"state\":\"$3\"" <<<"$v"; }
 spent() { view | grep -o '"spent_dollars":[0-9.e+-]*' | cut -d: -f2; }
 
+# This autoscaler may run three servers and its quiet period is 15 s, many
+# times longer than a start takes here. The move back below must not use
+# that room: one server is enough for the one agent throughout.
 touch "$work/clouds/aws.full"
-start_clouds 2
+start_clouds 3 15s
 wait_until "the autoscaler with two clouds is looking" looking
 whole "$(ask "start in the other cloud $RANDOM")" 20 || fail "with aws out of machines a request was not answered whole; the autoscaler says: $(view)"
 in_state azure-1 azure ready || fail "with aws out of machines the server that answered is not azure-1: $(view)"
@@ -762,15 +765,22 @@ grep -q '"cloud":"azure","delay_ms":[4-9][0-9][.,]' <<<"$far" || fail "the gatew
 pass "with aws out of machines the autoscaler starts the server in azure, the request is answered whole, and aws is shown as left alone"
 
 # aws has machines again. A server is started there, and only once it is
-# ready is the one in azure drained and stopped.
+# ready is the one in azure drained and stopped. The autoscaler has only
+# just started, so it waits until it has watched a whole quiet period: only
+# then will it take the azure server away as soon as the aws one is ready.
+# One that did not wait kept both, and started a second server in aws.
 rm "$work/clouds/aws.full"
-moved() { in_state aws-1 aws ready && in_state azure-1 azure stopped && [ "$(servers_on)" = 1 ]; }
+moved() {
+  ! grep -q '"step":"start","server":"aws-2"' "$work/clouds.log" \
+    || fail "a second server was started in aws while one was enough: $(grep '"step"' "$work/clouds.log" | tail -n 8)"
+  in_state aws-1 aws ready && in_state azure-1 azure stopped && [ "$(servers_on)" = 1 ]
+}
 wait_long "the server has moved back to aws" moved
 for step in '"step":"start","server":"aws-1"}' '"step":"drain","server":"azure-1"' '"step":"stop","server":"azure-1"'; do
   grep -q "$step" "$work/clouds.log" || fail "the autoscaler's log has no $step: $(grep '"step"' "$work/clouds.log" | tail -n 8)"
 done
 whole "$(ask "after the move $RANDOM")" 20 || fail "a request after the move back to aws was not answered whole: $(view)"
-pass "once aws has machines again the autoscaler starts a server there, then drains and stops the one in azure, and requests are still answered whole"
+pass "once aws has machines again the autoscaler starts one server there and no second, then drains and stops the one in azure, and requests are still answered whole"
 
 # The autoscaler is stopped and started again. What was spent so far is in a
 # file, so the spending cap does not start from nothing. This time it may
