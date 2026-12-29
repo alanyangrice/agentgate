@@ -512,6 +512,74 @@ func Run(t *testing.T, newAdmitter Factory) {
 		on(t, next, "b", "a can no longer be holding x, so there is nothing to wait for")
 	})
 
+	// The promises about distance. Server b is 100 ms further away than a,
+	// as a server in another cloud is. The delay counts only for a request
+	// that takes less time to read than the delay itself. For a longer one
+	// the nearer server would have to make room in its memory, and reading
+	// again what it pushed out costs more than the delay saved.
+	apart := []core.Server{
+		{ID: "a", URL: "http://a", Slots: 2, CacheTokens: 100_000},
+		{ID: "b", URL: "http://b", Slots: 2, CacheTokens: 100_000, Delay: 100 * time.Millisecond},
+	}
+	// spread places 16 new agents and counts where they went.
+	spread := func(t *testing.T, a admission.Admitter) map[core.ServerID]int {
+		t.Helper()
+		done(read(t, a, turn("x", 1), "a")) // both servers have read the instructions
+		done(read(t, a, turn("y", 1), "b"))
+		got := map[core.ServerID]int{}
+		for i := range 16 {
+			l := admit(t, a, turn(fmt.Sprintf("new-%d", i), 1))
+			got[l.Server().ID]++
+			done(l)
+		}
+		return got
+	}
+
+	t.Run("a request that takes less time to read than the extra delay goes to the nearer server", func(t *testing.T) {
+		p := policy
+		p.PromptTokensPerSecond = 10_000 // a new agent's 100 tokens take 10 ms to read
+		if got := spread(t, build(t, apart, p)); got["b"] != 0 {
+			t.Fatalf("16 new agents were placed %v, want all on a: b is 100 ms further away and the reading takes 10 ms on either", got)
+		}
+	})
+
+	t.Run("a request that takes longer to read than the extra delay is not drawn to the nearer server", func(t *testing.T) {
+		p := policy
+		p.PromptTokensPerSecond = 100 // a new agent's 100 tokens take a second to read
+		if got := spread(t, build(t, apart, p)); got["a"] == 0 || got["b"] == 0 {
+			t.Fatalf("16 new agents were placed %v, want some on each server: the reading takes ten times the extra delay", got)
+		}
+	})
+
+	t.Run("a conversation held by the further server stays there", func(t *testing.T) {
+		p := policy
+		p.PromptTokensPerSecond = 2000
+		a := build(t, apart, p)
+		done(read(t, a, turn("y", 1), "a")) // a has read the instructions
+		done(read(t, a, turn("x", 5), "b")) // b holds x
+		// Of x's next turn b has 100 tokens left to read, which is 50 ms
+		// and then 100 ms of delay. a has 600 left, which is 300 ms.
+		on(t, admit(t, a, turn("x", 6)), "b", "b answers sooner even with its delay counted")
+	})
+
+	t.Run("servers a few milliseconds apart count as equally near, however far away both are", func(t *testing.T) {
+		p := policy
+		p.PromptTokensPerSecond = 1_000_000 // any reading here takes less than the 2 ms
+		level := []core.Server{
+			{ID: "a", URL: "http://a", Slots: 2, CacheTokens: 100_000, Delay: 100 * time.Millisecond},
+			{ID: "b", URL: "http://b", Slots: 2, CacheTokens: 100_000, Delay: 102 * time.Millisecond},
+		}
+		if got := spread(t, build(t, level, p)); got["a"] == 0 || got["b"] == 0 {
+			t.Fatalf("16 new agents were placed %v, want some on each server: the timing of one heartbeat differs from the next by more than 2 ms", got)
+		}
+	})
+
+	t.Run("with no reading speed set, the delay decides nothing", func(t *testing.T) {
+		if got := spread(t, build(t, apart, policy)); got["a"] == 0 || got["b"] == 0 {
+			t.Fatalf("16 new agents were placed %v, want some on each server: there is no reading time to weigh the delay against", got)
+		}
+	})
+
 	t.Run("the snapshot lists each conversation once, with the size of its latest prompt", func(t *testing.T) {
 		a := build(t, one, policy)
 		talk := func(id admission.RequestID, conversation uint64, prompt int) {

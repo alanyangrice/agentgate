@@ -25,7 +25,7 @@ import (
 //
 //	the wait for a slot and memory  +  the time to read what is not cached
 //
-// and picks the lowest. Four things keep that simple rule honest.
+// and picks the lowest. Five things keep that simple rule honest.
 //
 //  1. Choosing and reserving are one step. place runs with the line locked
 //     and its slot is counted before the next request is looked at, so
@@ -53,6 +53,19 @@ import (
 //     in reading time, and it never makes a server the home of an agent it
 //     has not served.
 //
+//  5. A server in another cloud is further away, and its heartbeats say by
+//     how much (core.Server.Delay). That delay is added to its estimate
+//     only for a request that takes less time to read there than the delay
+//     itself: a person's short question, say. Adding it for every request
+//     was measured and is worse. New agents then all pick the nearer
+//     servers, there is not room in those servers' memory for all of their
+//     conversations, and reading again what was pushed out costs more than
+//     the delay saved. A request that reads faster than the delay cannot
+//     do that harm, because what it pushes out is no bigger than itself.
+//     Servers within levelDelay of the nearest count as equally near, and
+//     with no reading speed set there is nothing to weigh the delay
+//     against, so it is left out.
+//
 // When servers are level, a hash of the conversation picks one (rank). The
 // same conversation always gets the same order of servers, and adding or
 // removing a server only moves the conversations that preferred it. That
@@ -62,6 +75,13 @@ import (
 //
 // What the gateway knows about a server's cache is its own bookkeeping, not
 // the server's word: see cache below.
+
+// levelDelay is how much further away than the nearest server a server
+// must be before its delay counts. Two servers in one building measure
+// delays that differ by a fraction of a millisecond from one heartbeat to
+// the next. Without this, that noise would pick the server for every short
+// request and the hash would no longer spread them.
+const levelDelay = 5 * time.Millisecond
 
 // holdWeight is how much the latest reply counts in the running average of
 // how long a request holds its slot.
@@ -129,6 +149,15 @@ func (m *Line) place(servers []core.Server, use map[core.ServerID]Usage, queued 
 		waited = now.Sub(w.declined).Seconds()
 	}
 
+	// nearest is the shortest delay to any server. Only the delay beyond
+	// it counts against a server, since every choice pays that much.
+	nearest := time.Duration(-1)
+	for _, s := range servers {
+		if nearest < 0 || s.Delay < nearest {
+			nearest = s.Delay
+		}
+	}
+
 	// best is the server expected to answer soonest. home is the server
 	// that holds the most of this conversation, if any holds it at all.
 	var best, home *option
@@ -147,6 +176,13 @@ func (m *Line) place(servers []core.Server, use map[core.ServerID]Usage, queued 
 		}
 		if m.policy.PromptTokensPerSecond > 0 {
 			o.est = float64(max(0, w.req.PromptTokens-o.cached)) / m.policy.PromptTokensPerSecond
+		}
+		// Reading this request here takes less time than the server's
+		// extra delay, so the delay is the larger part of the wait and it
+		// is counted. See point 5 above for why a longer request is not
+		// charged it.
+		if extra := s.Delay - nearest; extra >= levelDelay && m.policy.PromptTokensPerSecond > 0 && o.est < extra.Seconds() {
+			o.est += extra.Seconds()
 		}
 		room = room || o.room
 		if !o.room {

@@ -28,6 +28,7 @@ type known struct {
 	URL         string         `json:"url"`
 	Slots       int            `json:"slots"`
 	CacheTokens int            `json:"cache_tokens"`
+	DelayMS     float64        `json:"delay_ms"`
 	State       registry.State `json:"state"`
 	Running     int            `json:"running"`
 }
