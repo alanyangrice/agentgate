@@ -189,6 +189,9 @@ type StepStatus struct {
 	Step   string        `json:"step"`
 	Server core.ServerID `json:"server"`
 	Error  string        `json:"error,omitempty"`
+	// skipped says the step was not taken at all: the look had run out of
+	// time, or the claim to act had. Error then says which.
+	skipped bool
 }
 
 // Status returns the last look.
@@ -420,6 +423,11 @@ func (c *Controller) step(ctx context.Context, now time.Time) Status {
 		case a.Step != autoscale.Start:
 		case step.Error == "":
 			c.started[a.Server] = now
+		case step.skipped:
+			// The cloud was never asked: an earlier step of this look,
+			// such as stopping a server that hangs, used up its time.
+			// That says nothing against the cloud, and the next look
+			// asks it.
 		default:
 			// The cloud would not give a server, which is how a cloud
 			// that is out of GPUs answers. The next look starts one in
@@ -487,6 +495,7 @@ func (c *Controller) do(ctx context.Context, until time.Time, what string, serve
 	if err == nil && c.lease != nil && !time.Now().Before(until) {
 		err = errors.New("the claim to act ran out before this step")
 	}
+	out.skipped = err != nil
 	if err == nil {
 		err = step()
 	}

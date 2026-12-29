@@ -4,7 +4,9 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -268,6 +270,57 @@ func TestALostServerIsReplacedInItsOwnCloudWhenTheOtherHasNoMachine(t *testing.T
 	}
 	if len(last.Closed) != 2 {
 		t.Errorf("the look shows %+v as left alone, want both clouds: they were tried only for want of another", last.Closed)
+	}
+}
+
+// Both clouds are healthy and the one server, in the cheap cloud, hangs: it
+// runs, answers nothing, and takes a second to stop because it has to be
+// killed. That uses up the look, so the start of its replacement in the
+// other cloud is not made in that look. A start that was never made says
+// nothing against the cloud it was meant for: the other cloud is not left
+// alone, and the next look starts the replacement there.
+func TestAStartThatWasNeverMadeDoesNotCountAgainstItsCloud(t *testing.T) {
+	w := start(t, serverKey)
+	twoClouds(&w.cfg, w.pool.InClouds)
+	w.opt.ActiveFor, w.opt.StartTimeout, w.opt.LostAfter, w.opt.Retry = time.Minute, 30*time.Second, 300*time.Millisecond, time.Minute
+	f := newFront(t, w.gateway.URL)
+	c := w.autoscaler(t, nil, f.URL)
+	reply := w.ask(t, "fix the parser")
+	until(t, c, "the server in aws is ready", 10*time.Second, ready("fake-2"))
+	whole(t, reply, 10*time.Second)
+	hung := process(t, w.pool, "fake-2")
+	if hung == 0 {
+		t.Fatal("the server in aws has no process to freeze")
+	}
+	if err := syscall.Kill(hung, syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	f.mode.Store(justStarted) // the gateway answers and lists no server
+
+	// Each look is given less time than stopping the hung server takes.
+	var steps []string
+	var last control.Status
+	for deadline := time.Now().Add(15 * time.Second); process(t, w.pool, "fake-1") == 0; time.Sleep(look) {
+		if time.Now().After(deadline) {
+			t.Fatalf("no server was started in azure; the steps were %q and the last look was %+v", steps, last)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		last = c.Step(ctx, time.Now())
+		cancel()
+		for _, s := range last.Steps {
+			step := s.Step + " " + string(s.Server)
+			if s.Error != "" {
+				step += " (" + s.Error + ")"
+			}
+			steps = append(steps, step)
+		}
+	}
+	want := []string{"stop a server no gateway hears fake-2", "start fake-1 (context deadline exceeded)", "start fake-1"}
+	if !slices.Equal(steps, want) {
+		t.Errorf("the steps were %q, want %q", steps, want)
+	}
+	if len(last.Closed) != 1 || last.Closed[0].Cloud != "aws" {
+		t.Errorf("the look shows %+v as left alone, want aws only: azure was never asked and never refused", last.Closed)
 	}
 }
 
