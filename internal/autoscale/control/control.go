@@ -2,10 +2,12 @@ package control
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -33,6 +35,22 @@ type Options struct {
 	// not enough: a request handed to the server just before the drain
 	// is counted as running only once its try starts.
 	EmptyFor time.Duration
+	// LostAfter is how long a server that was serving may go unlisted by
+	// every gateway, while every gateway answers, before it is stopped as
+	// lost. It should be several times the gateways' own limit on missed
+	// heartbeats: a gateway that was just started lists no server for a
+	// moment. Zero means the limit on a start is used.
+	LostAfter time.Duration
+	// Retry is how long a cloud is left alone after it failed to give a
+	// server: the first time, and twice as long after each failure that
+	// follows (autoscale.Closures). Zero tries again at the next look.
+	Retry time.Duration
+	// BillFile is where the money spent is written at every look, so that
+	// the spending cap holds across a restart of the autoscaler and across
+	// a handover between two of them. Two autoscalers must be given the
+	// same file. With no file the bill is kept in memory, and is lost with
+	// the process.
+	BillFile string
 }
 
 // Check reports the first thing wrong with the options.
@@ -46,6 +64,8 @@ func (o Options) Check() error {
 		return errors.New("the limit on a start must be longer than the expected startup time")
 	case o.EmptyFor < 0:
 		return errors.New("the time a draining server must be seen empty cannot be below zero")
+	case o.LostAfter < 0 || o.Retry < 0:
+		return errors.New("the time before a lost server is stopped, and the time a failed cloud is left alone, cannot be below zero")
 	}
 	return nil
 }
@@ -75,11 +95,14 @@ type Controller struct {
 	since   map[core.ServerID]stamp     // the state it was last seen in
 	watch   map[core.ServerID]stamp     // see watched
 	started map[core.ServerID]time.Time // when this autoscaler started it, until it is seen ready
-	// startups are how long the last starts took, from the step that
-	// started the server to the look that first saw it ready.
-	startups []time.Duration
-	spent    autoscale.Dollars
-	billed   time.Time // when the bill was last added to
+	served  map[core.ServerID]bool      // seen serving since it was last stopped
+	// closed are the clouds that failed to give a server lately.
+	closed autoscale.Closures
+	// startups are how long the last starts took in each cloud, from the
+	// step that started the server to the look that first saw it ready.
+	startups map[core.CloudName][]time.Duration
+	// bill is the money spent, when there is no file to keep it in.
+	bill bill
 
 	mu     sync.Mutex
 	status Status
@@ -110,6 +133,9 @@ func New(cfg autoscale.Config, rule autoscale.Rule, opt Options, p *pool.Local, 
 		since:   map[core.ServerID]stamp{},
 		watch:   map[core.ServerID]stamp{},
 		started: map[core.ServerID]time.Time{},
+		served:  map[core.ServerID]bool{},
+
+		startups: map[core.CloudName][]time.Duration{},
 	}, nil
 }
 
@@ -132,6 +158,9 @@ type Status struct {
 	// average of the last starts that were timed, or the configured guess.
 	StartupSeconds float64        `json:"startup_seconds"`
 	Servers        []ServerStatus `json:"servers"`
+	// Closed are the clouds left alone for now because they failed to
+	// give a server, and for how much longer.
+	Closed []ClosedCloud `json:"closed_clouds,omitempty"`
 	// Steps are what this look asked for. A step that failed is asked
 	// for again at the next look.
 	Steps []StepStatus `json:"steps"`
@@ -141,10 +170,17 @@ type Status struct {
 
 // ServerStatus is one server at the last look.
 type ServerStatus struct {
-	ID           core.ServerID `json:"id"`
-	State        string        `json:"state"`
-	SinceSeconds float64       `json:"since_seconds"`
-	Busy         int           `json:"busy"`
+	ID           core.ServerID  `json:"id"`
+	Cloud        core.CloudName `json:"cloud,omitempty"`
+	State        string         `json:"state"`
+	SinceSeconds float64        `json:"since_seconds"`
+	Busy         int            `json:"busy"`
+}
+
+// ClosedCloud is one cloud that is not started in for now.
+type ClosedCloud struct {
+	Cloud          core.CloudName `json:"cloud"`
+	RetryInSeconds float64        `json:"retry_in_seconds"`
 }
 
 // StepStatus is one step and how it went.
@@ -186,10 +222,12 @@ func (c *Controller) step(ctx context.Context, now time.Time) Status {
 			// nothing until it has watched a whole quiet period itself,
 			// and it stops no server on what it saw before the other
 			// one was in charge.
-			c.mem, c.billed = autoscale.Memory{}, time.Time{}
+			c.mem, c.bill.At = autoscale.Memory{}, time.Time{}
 			clear(c.since)
 			clear(c.watch)
 			clear(c.started)
+			clear(c.served)
+			c.closed.Forget()
 			if err != nil {
 				return Status{Problem: err.Error()}
 			}
@@ -242,24 +280,55 @@ func (c *Controller) step(ctx context.Context, now time.Time) Status {
 		s.Since = old.at
 		if at, ok := c.started[s.ID]; ok && s.State != autoscale.Starting {
 			if s.State == autoscale.Ready {
-				c.startups = append(c.startups, now.Sub(at))
+				c.startups[s.Cloud] = append(c.startups[s.Cloud], now.Sub(at))
+				// The cloud gave a server that works.
+				c.closed.Worked(s.Cloud)
 			}
 			delete(c.started, s.ID)
 		}
+		switch s.State {
+		case autoscale.Ready, autoscale.Draining:
+			c.served[s.ID] = true
+		case autoscale.Stopped:
+			delete(c.served, s.ID)
+		case autoscale.Starting:
+		}
 
 		seen, watching := c.watched(*s, st.Stale, now)
-		// A server that has been starting for far too long is not
-		// going to make it. It is stopped, and the next look starts one
-		// again if the load still needs it. The same goes for a server
-		// that was serving and that no gateway has heard from since: it
-		// is running and of no use to anyone.
-		if s.State == autoscale.Starting && watching && now.Sub(seen) > c.opt.StartTimeout {
+		// A server that has been starting for far too long is not going
+		// to make it. It is stopped, and its cloud is left alone for a
+		// while, so that the next start is tried in another.
+		//
+		// A server that was serving and that no gateway lists any more
+		// looks the same from here: its process runs and nobody hears it.
+		// It is running, paid for and of no use, and the likeliest reason
+		// is that its cloud is cut off from the gateways. Its requests
+		// have already moved to other servers, because the gateways
+		// dropped it. It is given a shorter time than a start, since there
+		// is no model left to wait for, and then it is stopped and
+		// replaced like the first kind. Stopping goes through the pool,
+		// which on a real cloud is that cloud's own API and does not need
+		// the link the server was cut off from.
+		limit, what := c.opt.StartTimeout, "stop a server that did not start"
+		if c.served[s.ID] && c.opt.LostAfter > 0 {
+			limit, what = c.opt.LostAfter, "stop a server no gateway hears"
+		}
+		if s.State == autoscale.Starting && watching && now.Sub(seen) > limit {
 			c.log.Warn("no gateway has listed the model server as ready for too long; stopping it", "server", s.ID, "seconds", now.Sub(seen).Seconds())
-			st.Steps = append(st.Steps, c.do(ctx, until, "stop a server that did not start", s.ID, func() error { return c.pool.Stop(s.ID) }))
-			s.State, s.Since = autoscale.Stopped, now
-			c.since[s.ID] = stamp{autoscale.Stopped, now}
-			delete(c.watch, s.ID)
-			delete(c.started, s.ID)
+			step := c.do(ctx, until, what, s.ID, func() error { return c.pool.Stop(s.ID) })
+			st.Steps = append(st.Steps, step)
+			c.closed.Failed(s.Cloud, now, c.opt.Retry)
+			if step.Error == "" {
+				// Only a server that did stop counts as stopped. One
+				// that would not is asked again at the next look, and
+				// until then no other is started in its place, so that
+				// no more servers run than the limit allows.
+				s.State, s.Since = autoscale.Stopped, now
+				c.since[s.ID] = stamp{autoscale.Stopped, now}
+				delete(c.watch, s.ID)
+				delete(c.started, s.ID)
+				delete(c.served, s.ID)
+			}
 		}
 		// A draining server is not stopped at the first look that shows
 		// nothing running on it. It has to show that for EmptyFor, with
@@ -272,9 +341,22 @@ func (c *Controller) step(ctx context.Context, now time.Time) Status {
 		}
 		obs.Servers = append(obs.Servers, s.Server)
 	}
-	c.bill(obs.Servers, now)
-	obs.Spent = c.spent
-	obs.Startup = c.startup()
+	for i := range obs.Servers {
+		obs.Servers[i].Closed = c.closed.Closed(obs.Servers[i].Cloud, now)
+	}
+	spent, err := c.charge(obs.Servers, now)
+	if err != nil {
+		// The spending cap is a promise about money. With no bill to
+		// read there is no telling whether it has been reached, so no
+		// step is taken until someone has looked at the file.
+		st.Problem = err.Error()
+		return st
+	}
+	obs.Spent = spent
+	// The rule looks one start ahead, so it is told how long the next
+	// start is expected to take: that of the cloud it would go to.
+	next, _ := autoscale.Next(c.cfg, obs.Servers)
+	obs.Startup = c.startup(next.Cloud)
 	if !st.Stale {
 		track(&c.tracker, c.known, views, now)
 		obs.Agents = c.tracker.Agents(now, c.opt.ActiveFor)
@@ -303,19 +385,35 @@ func (c *Controller) step(ctx context.Context, now time.Time) Status {
 		}
 	}
 	where := urls(servers)
+	cloud := map[core.ServerID]core.CloudName{}
+	for _, s := range obs.Servers {
+		cloud[s.ID] = s.Cloud
+	}
 	for _, a := range actions {
 		step := c.do(ctx, until, a.Step.String(), a.Server, func() error { return c.act(ctx, a, where[a.Server]) })
-		if a.Step == autoscale.Start && step.Error == "" {
+		switch {
+		case a.Step != autoscale.Start:
+		case step.Error == "":
 			c.started[a.Server] = now
+		default:
+			// The cloud would not give a server, which is how a cloud
+			// that is out of GPUs answers. The next look starts one in
+			// another cloud if the load still needs it.
+			c.closed.Failed(cloud[a.Server], now, c.opt.Retry)
 		}
 		st.Steps = append(st.Steps, step)
 	}
 
 	st.Want, st.Need, st.Reason, st.Note = decision.Want.Int(), decision.Need, decision.Reason.String(), decision.Note
-	st.Waiting, st.Agents, st.Spent = obs.Waiting, len(obs.Agents), float64(c.spent)
+	st.Waiting, st.Agents, st.Spent = obs.Waiting, len(obs.Agents), float64(spent)
 	st.StartupSeconds = obs.Startup.Seconds()
+	listed := map[core.CloudName]bool{}
 	for _, s := range obs.Servers {
-		st.Servers = append(st.Servers, ServerStatus{ID: s.ID, State: s.State.String(), SinceSeconds: now.Sub(s.Since).Seconds(), Busy: s.Busy})
+		st.Servers = append(st.Servers, ServerStatus{ID: s.ID, Cloud: s.Cloud, State: s.State.String(), SinceSeconds: now.Sub(s.Since).Seconds(), Busy: s.Busy})
+		if !listed[s.Cloud] && c.closed.Closed(s.Cloud, now) {
+			st.Closed = append(st.Closed, ClosedCloud{Cloud: s.Cloud, RetryInSeconds: c.closed.Until(s.Cloud).Sub(now).Seconds()})
+		}
+		listed[s.Cloud] = true
 	}
 	return st
 }
@@ -378,34 +476,86 @@ func (c *Controller) act(ctx context.Context, a autoscale.Action, url string) er
 	return fmt.Errorf("unknown step %v", a.Step)
 }
 
-// bill adds what the servers have cost since the last look. A server is
-// paid for from the moment it is asked for until it is stopped.
-func (c *Controller) bill(servers []autoscale.Server, now time.Time) {
-	if !c.billed.IsZero() && now.After(c.billed) {
-		on := 0
-		for _, s := range servers {
-			if s.State.Billed() {
-				on++
-			}
-		}
-		c.spent += c.cfg.PricePerHour * autoscale.Dollars(float64(on)*now.Sub(c.billed).Hours())
-	}
-	c.billed = now
+// bill is the money spent so far, and the moment it was counted up to.
+type bill struct {
+	Spent autoscale.Dollars `json:"spent_dollars"`
+	At    time.Time         `json:"counted_until"`
 }
 
-// startup is how long a server takes to start: the average of the last
-// few starts that were timed, or the configured guess before any was.
-func (c *Controller) startup() time.Duration {
-	const last = 5
-	if n := len(c.startups); n > last {
-		c.startups = c.startups[n-last:]
+// charge adds what the servers have cost since the bill was last counted,
+// and returns the total. A server is paid for from the moment it is asked
+// for until it is stopped, at the price of its cloud.
+//
+// With a bill file, the file is the bill and nothing is carried in memory:
+// it is read, added to and written back at every look. So an autoscaler
+// that was started again, or one that takes over from another, carries on
+// from what was already spent. The time nobody was looking is charged too,
+// for the servers that are on now, because a server found running after an
+// hour's absence has been running for that hour.
+//
+// A file that cannot be written is reported and costs nothing: the next
+// look reads the old file and counts from the old moment again.
+func (c *Controller) charge(servers []autoscale.Server, now time.Time) (autoscale.Dollars, error) {
+	b := c.bill
+	if c.opt.BillFile != "" {
+		text, err := os.ReadFile(c.opt.BillFile)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			b = bill{}
+		case err != nil:
+			return 0, fmt.Errorf("the bill cannot be read: %w", err)
+		default:
+			if err := json.Unmarshal(text, &b); err != nil || b.Spent < 0 {
+				return 0, fmt.Errorf("the bill in %s cannot be understood; put it right, or remove it to start from nothing (%v)", c.opt.BillFile, err)
+			}
+		}
 	}
-	if len(c.startups) == 0 {
+	if !b.At.IsZero() && now.After(b.At) {
+		hours := now.Sub(b.At).Hours()
+		for _, s := range servers {
+			if s.State.Billed() {
+				b.Spent += c.cfg.Price(s.Cloud) * autoscale.Dollars(hours)
+			}
+		}
+	}
+	if b.At.IsZero() || now.After(b.At) {
+		b.At = now
+	}
+	c.bill = b
+	if c.opt.BillFile != "" {
+		// Written whole under another name and then renamed, so that a
+		// crash in the middle leaves the old bill and not half of one.
+		text, _ := json.Marshal(b)
+		err := os.WriteFile(c.opt.BillFile+".new", text, 0o644)
+		if err == nil {
+			err = os.Rename(c.opt.BillFile+".new", c.opt.BillFile)
+		}
+		if err != nil {
+			c.log.Warn("the bill could not be written; the next look counts from the last one that was", "error", err)
+		}
+	}
+	return b.Spent, nil
+}
+
+// startup is how long a server in that cloud takes to start: the average of
+// the last few starts that were timed there, or the configured guess before
+// any was.
+func (c *Controller) startup(cloud core.CloudName) time.Duration {
+	const last = 5
+	timed := c.startups[cloud]
+	if n := len(timed); n > last {
+		timed = timed[n-last:]
+		c.startups[cloud] = timed
+	}
+	if len(timed) == 0 {
+		if guess := c.cfg.Clouds[cloud].Startup; guess > 0 {
+			return guess
+		}
 		return c.opt.Startup
 	}
 	var sum time.Duration
-	for _, d := range c.startups {
+	for _, d := range timed {
 		sum += d
 	}
-	return sum / time.Duration(len(c.startups))
+	return sum / time.Duration(len(timed))
 }
