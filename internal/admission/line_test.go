@@ -17,8 +17,8 @@ import (
 )
 
 func TestMemoryConformance(t *testing.T) {
-	admissiontest.Run(t, func(_ *testing.T, servers []core.Server, p admission.Policy) admission.Admitter {
-		return admission.NewMemory(registry.Static(servers), p)
+	admissiontest.Run(t, func(_ *testing.T, servers registry.Registry, p admission.Policy) admission.Admitter {
+		return admission.NewMemory(servers, p)
 	})
 }
 
@@ -72,8 +72,8 @@ func TestAHungLedgerDelaysOneRequestAndNoneAfterIt(t *testing.T) {
 // its own slot counts. So a line that cannot reach its ledger must keep
 // every promise a lone gateway keeps, the order of the line included.
 func TestALineThatCannotReachItsLedgerPassesTheSharedSuite(t *testing.T) {
-	admissiontest.Run(t, func(_ *testing.T, servers []core.Server, p admission.Policy) admission.Admitter {
-		return admission.NewShared(registry.Static(servers), p, downLedger{}, 5*time.Millisecond, slog.New(slog.DiscardHandler))
+	admissiontest.Run(t, func(_ *testing.T, servers registry.Registry, p admission.Policy) admission.Admitter {
+		return admission.NewShared(servers, p, downLedger{}, 5*time.Millisecond, slog.New(slog.DiscardHandler))
 	})
 }
 
@@ -431,26 +431,6 @@ func refused(t *testing.T, what string, got <-chan answer, from time.Time, atLea
 
 var onlyServer = core.Server{ID: "a", URL: "http://a", Slots: 1, CacheTokens: 1_000}
 
-// Without a limit here, an agent whose request was in line when the last
-// server died would wait until its own client gave up.
-func TestARequestInLineWhenTheLastServerLeavesIsRefusedAfterTheWait(t *testing.T) {
-	reg := &listing{}
-	reg.set(onlyServer)
-	line := admission.NewMemory(reg, admission.Policy{ReplyReserveTokens: 100, Headroom: 0.1, WaitForServer: 400 * time.Millisecond})
-	defer func() { _ = line.Close() }()
-
-	running := held(t, line, "running")
-	second := queue(t, line, "second", 1)
-	// It has been in line longer than the wait allows, with a server
-	// listed all along. That alone refuses nothing.
-	unanswered(t, "while the server is listed", second, 600*time.Millisecond)
-
-	reg.set()
-	gone := time.Now()
-	refused(t, "after the server left", second, gone, 400*time.Millisecond)
-	running.Release(admission.Result{Outcome: admission.ServerFailed})
-}
-
 // The first server of the day registers, takes one request and dies. The
 // requests that saw it arrive must not wait for ever for it to come back.
 func TestARequestThatSawAServerComeAndGoIsRefusedAfterTheWait(t *testing.T) {
@@ -585,40 +565,6 @@ func served(t *testing.T, what string, got <-chan answer, d time.Duration) {
 	case <-time.After(d):
 		t.Fatalf("%s: still waiting after %v, want it served", what, d)
 	}
-}
-
-// The request at the head waits for the large server. When that server
-// leaves the list, nothing that could happen on the small one would make
-// room for it, so it must not keep the small server idle while others wait.
-func TestARequestWhoseOnlyServerLeftHoldsNobodyBack(t *testing.T) {
-	reg := &listing{}
-	line, running, large := stranding(t, reg, 0)
-	reg.set(smallServer)
-
-	small := queueSized(t, line, "small", 50, 1)
-	served(t, "a small request behind the stranded one", small, time.Second)
-	// No wait for a server is set, so the stranded request stays in
-	// line, as a request does when the whole list is empty.
-	unanswered(t, "the stranded request", large, 600*time.Millisecond)
-
-	// Its server comes back, and it is served there once there is room.
-	reg.set(largeServer, smallServer)
-	running.Release(admission.Result{Outcome: admission.Completed})
-	served(t, "the large request, once its server is back and free", large, 2*time.Second)
-}
-
-// The limit on waiting for a server is for every request with no server
-// to wait for, not only when the list is empty.
-func TestARequestWhoseOnlyServerLeftIsRefusedAfterTheWait(t *testing.T) {
-	reg := &listing{}
-	_, running, large := stranding(t, reg, 400*time.Millisecond)
-	// With its server listed it may wait as long as it likes.
-	unanswered(t, "while the large server is listed", large, 600*time.Millisecond)
-
-	reg.set(smallServer)
-	gone := time.Now()
-	refused(t, "after the large server left", large, gone, 400*time.Millisecond)
-	running.Release(admission.Result{Outcome: admission.ServerFailed})
 }
 
 func TestTheWaitStartsAgainWhenTheOnlyServerLargeEnoughComesBack(t *testing.T) {
