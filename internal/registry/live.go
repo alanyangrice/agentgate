@@ -34,9 +34,10 @@ import (
 // The price is the limit itself: a dead server is still offered requests
 // until the limit has passed, and those requests fail and are retried.
 //
-// Dropping a server only stops new requests going to it. Requests already
-// running there are left alone. They finish if the server is in fact
-// alive, and fail by themselves if it is not.
+// Dropping a server only stops new requests going to it. The list never
+// cuts a request that is running there. The gateway asks Silent about the
+// server of a request it has heard nothing on, and gives up on that one
+// request when the server's heartbeats have stopped as well.
 //
 // Being heard from is not enough to be given requests. A server also says
 // what state it is in, and only one that is serving gets work (State). And
@@ -182,6 +183,20 @@ func (r *Live) dropSilent(now time.Time) {
 		}
 	}
 }
+
+// Silent reports whether the server's heartbeats have stopped: it is not on
+// the list, or it sent its last one more than DropAfter ago. A server from
+// the config file sends none and is never silent.
+func (r *Live) Silent(id core.ServerID) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	m := r.members[id]
+	return m == nil || !m.fixed && time.Since(m.heard) > r.limits.DropAfter
+}
+
+// DropAfter is how long a server may send no heartbeat before it is
+// dropped.
+func (r *Live) DropAfter() time.Duration { return r.limits.DropAfter }
 
 // heartbeat is the body of a heartbeat. The server's ID is in the address:
 // PUT /servers/{id}.

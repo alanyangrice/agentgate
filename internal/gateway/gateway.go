@@ -33,6 +33,7 @@ import (
 	"mime"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -367,6 +368,10 @@ func (g *gateway) refuse(w http.ResponseWriter, r *http.Request, err error) stri
 // errQuiet is why a try is dropped when the model server stops sending.
 var errQuiet = errors.New("the model server went quiet")
 
+// errGone is why a try is dropped when the model server says nothing and
+// its heartbeats have stopped too.
+var errGone = errors.New("the model server's heartbeats stopped")
+
 // attempt runs the request once on the leased server and gives the slot
 // back before it returns. It reports what happened and, if the try failed,
 // why. What it wrote to the client is noted in out. Until out says
@@ -407,6 +412,8 @@ func (g *gateway) attempt(w http.ResponseWriter, r *http.Request, lease admissio
 	// The limit is long until the reply begins, because a server reads a
 	// long prompt in silence, and short from then on (began).
 	limit := g.IdleTimeout
+	// heardTimes counts how often the server has sent something.
+	var heardTimes atomic.Int64
 	listen, heard, began := func() {}, func() {}, func() {}
 	if streamed {
 		quiet := time.AfterFunc(time.Hour, func() { cancel(errQuiet) })
@@ -417,7 +424,10 @@ func (g *gateway) attempt(w http.ResponseWriter, r *http.Request, lease admissio
 				quiet.Reset(limit)
 			}
 		}
-		heard = func() { quiet.Stop() }
+		heard = func() {
+			heardTimes.Add(1)
+			quiet.Stop()
+		}
 		began = func() {
 			if g.StallTimeout > 0 {
 				limit = g.StallTimeout
@@ -427,12 +437,56 @@ func (g *gateway) attempt(w http.ResponseWriter, r *http.Request, lease admissio
 			}
 		}
 	}
+	// The limits above are long, because a healthy server is silent while
+	// it reads a long prompt. A server that registered itself gives a
+	// second sign of life, its heartbeats. When those have stopped and
+	// the server says nothing on this try either, the server is gone or
+	// the way to it is, as when the link between two clouds breaks: the
+	// connection stays open and nothing arrives on it. Then the try is
+	// given up within three times drop_after, and not after minutes.
+	//
+	// The list is asked once every drop_after, and it takes two answers
+	// in a row that the heartbeats have stopped, with nothing heard on
+	// the try in between. Two, because a gateway that was itself held up
+	// for a few seconds finds every heartbeat late when it runs on, and
+	// the heartbeats that arrive next put that right. A reply that keeps
+	// arriving from a server whose heartbeats have stopped is left to
+	// finish: that server is plainly alive. This holds for an unstreamed
+	// reply too, which has no limit on its silence at all.
+	if g.Servers != nil && g.Servers.DropAfter() > 0 {
+		go func() {
+			ask := time.NewTicker(g.Servers.DropAfter())
+			defer ask.Stop()
+			var stopped int
+			var last int64
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ask.C:
+				}
+				now := heardTimes.Load()
+				if g.Servers.Silent(server.ID) && now == last {
+					stopped++
+				} else {
+					stopped = 0
+				}
+				last = now
+				if stopped == 2 {
+					cancel(errGone)
+					return
+				}
+			}
+		}()
+	}
 	// broke names what went wrong when talking to the server failed.
 	broke := func(what string, err error) string {
 		switch {
 		case r.Context().Err() != nil:
 			res.Outcome = admission.Canceled
 			return ""
+		case context.Cause(ctx) == errGone:
+			return "its heartbeats stopped and it sent nothing"
 		case context.Cause(ctx) == errQuiet:
 			return "it sent nothing for " + limit.String()
 		default:

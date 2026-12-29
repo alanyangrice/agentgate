@@ -417,7 +417,9 @@ func startCluster(t *testing.T, s setup) *cluster {
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
 	// The servers above are on the list for good, as servers in the config
 	// file are. A test adds others with join.
-	s.setAside.DropAfter = dropAfter
+	if s.setAside.DropAfter == 0 {
+		s.setAside.DropAfter = dropAfter
+	}
 	live := registry.NewLive(servers, s.setAside, quiet)
 	c.admitter = admission.NewMemory(live, s.policy)
 	c.gateway = httptest.NewUnstartedServer(gateway.New(gateway.Deps{
