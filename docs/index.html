@@ -29,40 +29,35 @@
   @font-face { font-family: "Barlow Condensed"; font-weight: 500; font-display: swap; src: url(fonts/barlow-condensed-500.woff2) format("woff2"); }
   @font-face { font-family: "Barlow Condensed"; font-weight: 600; font-display: swap; src: url(fonts/barlow-condensed-600.woff2) format("woff2"); }
 
+  /* The whole page is three colors. Blue is the ground, white is the
+     lettering, the linework and one band, and yellow is kept for the two
+     things a reader should not miss: the button, and the reply in the
+     diagram. Anything quieter is one of these at part strength. */
   :root {
-    --sheet: #163a7d;        /* the blue of a plan drawing */
-    --sheet-line: #f2f6ff;   /* linework and lettering on the blue */
-    --sheet-soft: #b9c9ea;   /* quieter lettering on the blue */
-    --marker: #ffd23f;       /* the reply being followed */
-    --dead: #ff9d92;         /* a server that failed */
-    --paper: #ffffff;
-    --ink: #14213d;
-    --soft: #55627a;
-    --rule: #d5dbe6;
+    --blue: #163a7d;
+    --white: #ffffff;
+    --yellow: #ffd23f;
     --text: "Barlow", system-ui, -apple-system, "Segoe UI", sans-serif;
     --display: "Barlow Condensed", "Arial Narrow", system-ui, sans-serif;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root { --paper: #0c1830; --ink: #e8edf8; --soft: #a3b0c9; --rule: #263759; }
   }
 
   * { box-sizing: border-box; }
   html { -webkit-text-size-adjust: 100%; }
-  body { margin: 0; background: var(--paper); color: var(--ink); font: 400 1.0625rem/1.55 var(--text); }
+  body { margin: 0; background: var(--white); color: var(--blue); font: 400 1.0625rem/1.55 var(--text); }
   a { color: inherit; text-underline-offset: 0.15em; }
-  a:focus-visible { outline: 3px solid var(--marker); outline-offset: 3px; }
+  a:focus-visible { outline: 3px solid var(--yellow); outline-offset: 3px; }
   h1, h2, p, dl, dd { margin: 0; }
   .wrap { max-width: 1120px; margin: 0 auto; padding-left: max(22px, env(safe-area-inset-left)); padding-right: max(22px, env(safe-area-inset-right)); }
 
   /* ---------- The blue sheet ---------- */
   .sheet {
-    background-color: var(--sheet);
+    background-color: var(--blue);
     /* the faint squares of drawing paper */
     background-image:
-      linear-gradient(rgba(242, 246, 255, 0.07) 1px, transparent 1px),
-      linear-gradient(90deg, rgba(242, 246, 255, 0.07) 1px, transparent 1px);
+      linear-gradient(rgba(255, 255, 255, 0.07) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255, 255, 255, 0.07) 1px, transparent 1px);
     background-size: 28px 28px;
-    color: var(--sheet-line);
+    color: var(--white);
   }
   .name { display: block; padding-top: 22px; font: 600 1.6rem/1 var(--display); letter-spacing: 0.01em; }
 
@@ -71,7 +66,7 @@
   .lead { font-size: clamp(1.1rem, 3.2vw, 1.25rem); line-height: 1.5; max-width: 33em; }
   .button {
     display: inline-flex; align-items: center; min-height: 48px; margin-top: 26px; padding: 0 22px;
-    background: var(--marker); color: #14213d; font-weight: 600; text-decoration: none; border-radius: 2px;
+    background: var(--yellow); color: var(--blue); font-weight: 600; text-decoration: none; border-radius: 2px;
     touch-action: manipulation;
   }
 
@@ -80,22 +75,22 @@
   .diagram svg { display: block; width: 100%; height: auto; }
   .diagram figcaption { margin-top: 14px; font: 500 1.35rem/1.2 var(--display); letter-spacing: 0.01em; }
 
-  .wire { fill: none; stroke: var(--sheet-line); stroke-width: 1; opacity: 0.45; }
-  .box { fill: var(--sheet); stroke: var(--sheet-line); stroke-width: 1.5; }
-  .lbl { fill: var(--sheet-line); font: 600 17px var(--display); letter-spacing: 0.02em; text-anchor: middle; }
+  .wire { fill: none; stroke: var(--white); stroke-width: 1; opacity: 0.45; }
+  .box { fill: var(--blue); stroke: var(--white); stroke-width: 1.5; }
+  .lbl { fill: var(--white); font: 600 17px var(--display); letter-spacing: 0.02em; text-anchor: middle; }
   /* A line of round dots: requests in white going in, the reply in yellow
      coming back. Moving the dash pattern makes the dots travel. */
   .dots { fill: none; stroke-width: 5; stroke-linecap: round; stroke-dasharray: 0.1 16; }
-  .req { stroke: var(--sheet-line); opacity: 0.6; }
-  .reply { stroke: var(--marker); }
+  .req { stroke: var(--white); opacity: 0.6; }
+  .reply { stroke: var(--yellow); }
 
   /* When nothing moves (the phone is set to reduce motion), the diagram
      shows the moment after the failure: the middle server is out and the
      bottom one is writing the reply. */
-  .s2 { stroke: var(--dead); stroke-dasharray: 5 4; }
-  .s2-x { fill: none; stroke: var(--dead); stroke-width: 2; stroke-linecap: round; }
+  .s2 { stroke-opacity: 0.6; stroke-dasharray: 5 4; }
+  .s2-x { fill: none; stroke: var(--white); stroke-width: 2; stroke-linecap: round; }
   .s2-reply, .s3-req { opacity: 0; }
-  .s3 { stroke: var(--marker); stroke-width: 2.5; }
+  .s3 { stroke: var(--yellow); stroke-width: 2.5; }
 
   /* The story, every ten seconds: the middle server writes the reply, it
      fails, the bottom server carries the reply on, and it starts again. */
@@ -110,32 +105,32 @@
   }
   @keyframes flow { to { stroke-dashoffset: -16.1; } }
   @keyframes s2 {
-    0%, 38% { stroke: var(--marker); stroke-width: 2.5; stroke-dasharray: none; }
-    42%, 93% { stroke: var(--dead); stroke-width: 1.5; stroke-dasharray: 5 4; }
-    100% { stroke: var(--marker); stroke-width: 2.5; stroke-dasharray: none; }
+    0%, 38% { stroke: var(--yellow); stroke-opacity: 1; stroke-width: 2.5; stroke-dasharray: none; }
+    42%, 93% { stroke: var(--white); stroke-opacity: 0.6; stroke-width: 1.5; stroke-dasharray: 5 4; }
+    100% { stroke: var(--yellow); stroke-opacity: 1; stroke-width: 2.5; stroke-dasharray: none; }
   }
   @keyframes s2-x { 0%, 38% { opacity: 0; } 42%, 93% { opacity: 1; } 100% { opacity: 0; } }
   @keyframes s2-reply { 0%, 38% { opacity: 1; } 42%, 93% { opacity: 0; } 100% { opacity: 1; } }
   @keyframes s3-req { 0%, 44% { opacity: 0.6; } 48%, 93% { opacity: 0; } 100% { opacity: 0.6; } }
   @keyframes s3-reply { 0%, 48% { opacity: 0; } 54%, 93% { opacity: 1; } 100% { opacity: 0; } }
   @keyframes s3 {
-    0%, 48% { stroke: var(--sheet-line); stroke-width: 1.5; }
-    54%, 93% { stroke: var(--marker); stroke-width: 2.5; }
-    100% { stroke: var(--sheet-line); stroke-width: 1.5; }
+    0%, 48% { stroke: var(--white); stroke-width: 1.5; }
+    54%, 93% { stroke: var(--yellow); stroke-width: 2.5; }
+    100% { stroke: var(--white); stroke-width: 1.5; }
   }
 
   /* ---------- What it does: four points along the bottom of the sheet ---------- */
-  .does { border-top: 1.5px solid var(--sheet-line); padding-top: 26px; padding-bottom: 34px; }
+  .does { border-top: 1.5px solid var(--white); padding-top: 26px; padding-bottom: 34px; }
   h2 { font: 600 1.9rem/1.05 var(--display); }
   .does dl { display: grid; margin-top: 8px; }
-  .does dl > div { padding: 14px 0; border-bottom: 1px solid rgba(242, 246, 255, 0.3); }
+  .does dl > div { padding: 14px 0; border-bottom: 1px solid rgba(255, 255, 255, 0.3); }
   .does dl > div:last-child { border-bottom: 0; }
-  .does dt { font: 600 1.45rem/1.15 var(--display); color: var(--marker); }
+  .does dt { font: 600 1.45rem/1.15 var(--display); }
   .does dd { line-height: 1.4; }
 
   /* ---------- Results ---------- */
   .results { padding-top: 44px; padding-bottom: 52px; }
-  .results .label { color: var(--soft); margin-top: 4px; }
+  .results .label { opacity: 0.75; margin-top: 4px; }
   .results dl { display: grid; gap: 26px; margin-top: 26px; }
   .results dt { font: 600 clamp(3.6rem, 14vw, 5rem)/0.9 var(--display); font-variant-numeric: tabular-nums; }
   .results dd { margin-top: 8px; max-width: 17em; line-height: 1.4; }
