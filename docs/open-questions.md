@@ -518,7 +518,7 @@ A is taken because the front door already keeps one gateway in use, and for that
 - The autoscaler's keys are flags (`-key`, `-server-key`), which every user of the machine can read in the process list, and the server key is copied onto each server's command line and into the pool's records. That is fine for the fake servers. Before a real key they have to come from environment variables, as the gateway's do.
 - The plan's exit test, a week with no orphaned servers, has not been run as a week. `make soak` runs it short: the autoscaler, the gateway and servers are killed at random under load and the server processes are counted from outside (docs/autoscaling.md, "A long run with everything killed"). It found no server left behind, and it does not cover what only goes wrong over days.
 - An autoscaler killed in the instant between starting a server's process and writing down its number leaves a process the pool does not know: an orphan. Nothing finds it today. On AWS the same gap is closed by tagging the instance in the call that starts it and listing by tag, which is how the pool should work there.
-- *Closed with the two-cloud work:* a server that never came up was tried again at once, for ever. Its cloud is now left alone for a minute, then two, and so on up to 32 (question 23).
+- *Changed with the two-cloud work, for two clouds only:* a server that never came up was tried again at once, for ever. With more than one cloud its cloud is now left alone for a minute, then two, and so on up to 32, and the next start goes to another (question 23). With one cloud it is still tried again at once, for ever: question 23 has why.
 
 ## 21. On Kubernetes, how many gateway pods run, and how is one replaced?
 
@@ -609,7 +609,7 @@ No request failed under either, because a model server that is removed drains fi
 | Clouds | Dollars | Server hours in Azure | Requests unfinished | A person's first token | A swarm request |
 | --- | --- | --- | --- | --- | --- |
 | AWS alone | $92.92 | 0 | 0 | 16.1 s | 19.8 s |
-| AWS alone, and it has no machine for 30 minutes | $85.41 | 0 | 298 | 477.7 s | 47.4 s |
+| AWS alone, and it has no machine for 30 minutes | $88.96 | 0 | 0 | 188.4 s | 37.8 s |
 | AWS and Azure, AWS has no machine for 30 minutes | $130.23 | 11.3 (40%) | 0 | 16.3 s | 20.0 s |
 | The same without moving servers back | $155.23 | 20.6 (75%) | 0 | 16.3 s | 19.9 s |
 | Both have machines | $92.92 | 0 | 0 | 16.1 s | 19.8 s |
@@ -623,7 +623,7 @@ No request failed under either, because a model server that is removed drains fi
 | How long a failed cloud is left alone | 1 minute, doubling to 32 | A fixed time, or until told | A cloud out of machines is usually out for a while, and each try on a real cloud costs an API call and sometimes minutes of a machine that never comes up |
 | A server that dies while serving | Started again in the same cloud at once | Close the cloud | The cloud gave a working machine. Closing it would send work to the dear cloud for one crash |
 | When the replacement of a dear server is started | Only once the decision would take a spare server away at its next look: a whole quiet period watched, and no more servers asked for during it than are on | As soon as the cheap cloud is open | Started at once, the replacement and the dear server both stay on until the quiet period is over, and each look in between starts another replacement. Measured on the real programs with the default five-minute quiet period: three servers on for a load that needed one. The wait costs 0.2 Azure hours in the simulator ($130.23 against $129.54) |
-| A lost server when there is one cloud | Stopped and started again in the same look | Leave the cloud alone as with two | There is nowhere else to start it, and the server had worked. Left alone, an agent waited 68 s against 13 s (the review measured it). A server that never came up still closes the cloud, or it would be tried at every look for ever |
+| With one cloud, a start that is refused, a server that never comes up, a server that is lost | Tried again at the next look. Nothing is left alone | Leave the cloud alone as with two | Leaving a cloud alone decides where the next server goes, and with one cloud there is nowhere else: it only makes agents wait. Measured three ways. The simulator, AWS alone with no machine for 30 minutes: left alone with a doubling wait, 298 requests were never finished and a person waited 478 s, and asked again at every look, none and 188 s. The real programs, the only server hung: an agent waited 68 s against 13 s (the review). The soak, which now freezes servers: its last request was not answered in 30 s. The price: a cloud that can give no working server is asked for ever, one start timeout apart, until the spending cap. That is what the code did before there were clouds |
 | Where the bill lives | A file, written at every look | Redis beside the claim, or the cloud's billing API | A file needs nothing new and is tested across a restart and a handover. See below for its limit |
 
 **Still open.**
