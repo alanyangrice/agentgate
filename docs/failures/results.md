@@ -8,6 +8,8 @@ Scenarios 1, 6, 7 and 8 were observed again after failover was added in phase 3,
 
 Scenarios 14 to 21 were added with the second gateway, and observed with failover in place.
 
+Scenario 22 was added with model servers in two clouds, and observed on 29 Dec 2026. Scenarios 1 to 21 were run again that day, because the gateway gained a rule about servers whose heartbeats stop: every one passed, and the times of scenarios 16 and 21, where a gateway is frozen and wakes to find its servers' heartbeats late, are as written here.
+
 <br><br><br><br><br><br><br><br><br><br><br><br><br><br><br><br><br><br><br><br>
 
 ## 1. A model server is killed while replies stream from it
@@ -330,6 +332,28 @@ All eight clients got a whole reply and none saw an error. The four whose replie
 **The first version got this wrong.** It ended running replies after two silent checks. A review of the pull request measured it: after a pause of 350 ms, 4 of 4 replies through the front door were cut, and the same 4 sent straight to the gateway arrived whole. A piece added for safety made its clients worse off than not having it.
 
 **It is not free.** The four moved requests ran beside the four that were still being written, so for a moment a server ran 4 replies with 2 slots, as in scenario 16. And when the gateway is truly frozen, a client waits those ten checks, fifteen seconds with the real settings, before it is told.
+
+## 22. The link between two clouds breaks under load
+
+All twelve clients got a whole reply and none saw an error, in three runs with the same times.
+
+| Client | Saw |
+| --- | --- |
+| 4 whose replies were streaming from the servers beside the gateway | A whole reply after 3.1 seconds, as if nothing had happened |
+| 4 whose replies were streaming from the far servers | The start of the reply, a pause, and the rest of it written by a server beside the gateway |
+| 4 that were waiting in line | A whole reply from a server beside the gateway |
+
+The eight in the last two rows all needed the two near servers, which have four slots between them. They were served four at a time as the slots came free: four replies were complete 6.2 seconds after they were asked for and four after 9.3 seconds. Which four went first was not looked at. The gateway ended with only the two near servers on its list and nothing held. The far servers were found turned off when the last reply ended, 9.3 seconds after the cut. They are set to do so after three seconds without a gateway.
+
+**The gateway was told nothing, so it had to notice.** No connection was closed and no error came back. Left to its limits on silence, the gateway would have waited 30 seconds for each reply that had begun. What it noticed was two things together: the far servers' heartbeats had stopped, and the replies it was reading from them had brought nothing new, at two looks a second apart. That is enough to give a reply to another server. With a server dropped after one second, as here, that comes two to three seconds after the last heartbeat. The scenario does not time it apart from the wait for a slot that follows. On the real settings, where a server is dropped after three seconds, one request sent into a cut link was answered after 6.1 seconds. Before this rule it was answered after 2 minutes and 1 second.
+
+**Neither sign is enough alone.** A server that is reading a long prompt sends nothing for a long time, and its heartbeats keep coming: it keeps its request. A reply that keeps arriving while the heartbeats have stopped is left to finish: the heartbeat and the reply travel on different connections, and the one that matters works. One late heartbeat is one look, not two. Each of these is a test in `test/e2e/gone_test.go`.
+
+**Most of the waiting was for slots, not for the gateway to notice.** The replies were moved before the near servers had a free slot. Half the servers were gone and the work of four was done by two. That is the autoscaler's part: it stops a server no gateway has listed for a while and starts one in the other cloud (`make verify` shows it). This scenario has no autoscaler, to show what the gateway does alone.
+
+**A server nobody can reach still costs money.** The gateway dropping it changes nothing about the bill. Here each far server turned itself off after three seconds of no gateway taking its heartbeats. On a real cloud that needs care: an Azure machine that shuts itself down is still billed until it is deallocated (design note 31).
+
+**What this cannot show.** The stand-in for the link accepts new connections while it is cut and holds them. A real dead path would not answer the connect at all, and the gateway's own limit on connecting, 30 seconds, would come into play for a request sent there in the second before the server is dropped.
 
 ## What the fake model server assumes
 

@@ -19,6 +19,7 @@ This is the skeleton. One request can travel the whole path, and the seams where
 - Model servers register themselves with the gateway and send a heartbeat every second that says whether they are starting, serving or draining. One that goes silent is dropped from the list, and one that comes back is listed again. A draining server gets no new requests and finishes the replies it is writing.
 - Each request goes to the server expected to start its reply soonest: the wait for a slot, plus the time to read what that server has not already cached. An agent's next turn goes back to the server that read the earlier ones.
 - Two gateways, so that no single machine can stop the agents. One takes the requests and the other stands by. A small program beside each client, the front door, sends each request to the first healthy gateway. When a gateway dies, the requests it had not begun to answer move to the other with no error, and a planned restart costs no client anything.
+- Model servers in two clouds behind one gateway. Routing counts a far server's extra network delay for the requests short enough for it to matter. The autoscaler starts the next server in the cheapest cloud that has a machine, moves it back when the cheaper cloud has machines again, and holds both clouds to one spending cap that outlasts a restart. If the link between the clouds breaks, the requests on the far servers move to the near ones, and the far servers are stopped by the autoscaler and turn themselves off. Proven on two groups of fake servers and a stand-in for the link, not on real clouds.
 - A model of how two gateways share slots through Redis, checked in every order of events (TLA+).
 - Prometheus metrics from the first request: queue wait, time to first token, tokens, outcomes.
 - A fake model server whose speed, reply length, memory and failures can be changed while it runs.
@@ -54,7 +55,7 @@ The keys in `config.example.yaml` are for local use only. For real keys, copy th
 | `make test` | Unit and end-to-end tests with the race detector |
 | `make verify` | Starts the real programs, then checks them from outside with `curl`, including killing a model server mid-reply and killing the gateway in use |
 | `make load` | Starts the real programs and runs a k6 load test against them: 20 agents and one person. The first run builds k6, which takes a minute or two. `scripts/local.sh` lists the settings that give it another shape, for comparing routing settings |
-| `make scale` | Plays ten simulated loads against each scaling rule and prints what each cost and how long requests took. Starts nothing |
+| `make scale` | Plays ten simulated loads against each scaling rule and prints what each cost and how long requests took, and then the same loads with servers in two clouds. Starts nothing |
 | `make scale-real` | Plays two loads against the simulator and against the real gateway, autoscaler and fake servers, request for request, and fails where the two differ. Takes six minutes |
 | `make lint` | Formatting, `go vet` and golangci-lint |
 | `make check` | All of the above, as CI runs them |
@@ -69,7 +70,7 @@ The keys in `config.example.yaml` are for local use only. For real keys, copy th
 | --- | --- |
 | `cmd/gateway`, `cmd/fakeserver` | The gateway and the fake model server |
 | `cmd/frontdoor` | The program a client runs when there are two gateways |
-| `cmd/autoscaler` | Starts and stops fake model servers to follow the load, from the gateways' counts |
+| `cmd/autoscaler` | Starts and stops fake model servers to follow the load, from the gateways' counts. With `-cloud` given more than once the servers are in several clouds, each with its own price, and the next one starts in the cheapest that has a machine |
 | `cmd/scalesim` | Compares scaling rules on simulated load (`make scale`) |
 | `cmd/link` | Stands in for the network between two clouds: it holds what passes for a set time, and can be cut |
 | `internal/gateway` | The gateway's HTTP handlers and the path of one request |

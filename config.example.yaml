@@ -42,8 +42,11 @@ sources:
 #   key:        what a model server must send to be listed. Whoever is
 #               listed is sent prompts, so this is not a source's key
 #   drop_after: a server that has sent no heartbeat for this long is given
-#               no new requests until it is heard from again. A placeholder
-#               (docs/open-questions.md, question 10)
+#               no new requests until it is heard from again. A request
+#               already sent to it is given to another server once the
+#               silence has lasted about twice this long and the server has
+#               sent that request nothing in the meantime. A placeholder
+#               (docs/open-questions.md, questions 10 and 24)
 registration:
   key: dev-server-key
   # key_env: GATEWAY_SERVER_KEY
