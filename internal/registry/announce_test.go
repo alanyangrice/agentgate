@@ -156,3 +156,59 @@ func TestAddressesPutsEachIPInPlaceOfTheName(t *testing.T) {
 		}
 	}
 }
+
+// Each gateway is told how far the server is from that gateway, not from
+// the nearest one. With one measurement shared by every sender, a server in
+// another cloud would look as near to the far gateway as to the near one.
+func TestEachGatewayIsToldTheDelayToItself(t *testing.T) {
+	// A heartbeat is given one interval to be answered, so the interval
+	// is well above the far gateway's delay.
+	const interval, added = 200 * time.Millisecond, 50 * time.Millisecond
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+	gateway := func(wait time.Duration) (*Live, string) {
+		live := NewLive(nil, Limits{DropAfter: 10 * interval}, quiet)
+		heartbeats := live.Handler("server-key")
+		mux := http.NewServeMux()
+		mux.HandleFunc("PUT /servers/{id}", func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(wait)
+			heartbeats.ServeHTTP(w, r)
+		})
+		ts := httptest.NewServer(mux)
+		t.Cleanup(ts.Close)
+		return live, ts.URL
+	}
+	near, nearURL := gateway(0)
+	far, farURL := gateway(added)
+
+	old := resolve
+	resolve = func(context.Context, string) ([]string, error) { return []string{nearURL, farURL}, nil }
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		self := core.Server{ID: "s1", URL: "http://s1:8000", Slots: 2, CacheTokens: 1000}
+		Announce(ctx, "http://gateway:8080", "server-key", self, func() State { return Serving }, interval, quiet)
+	}()
+	t.Cleanup(func() { cancel(); <-done; resolve = old })
+
+	// The first heartbeat has nothing to report. From the second on each
+	// gateway shows what the server measured on the way to it.
+	delay := func(live *Live) time.Duration {
+		known := live.Known()
+		if len(known) != 1 {
+			return 0
+		}
+		return time.Duration(known[0].DelayMS * float64(time.Millisecond))
+	}
+	for deadline := time.Now().Add(5 * time.Second); delay(near) == 0 || delay(far) == 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("after 5 s the near gateway shows a delay of %v and the far one %v, want both measured", delay(near), delay(far))
+		}
+	}
+	if got := delay(far); got < added {
+		t.Errorf("the gateway that takes %v to answer is told the server is %v away, want at least %v", added, got, added)
+	}
+	if got := delay(near); got >= added {
+		t.Errorf("the gateway that answers at once is told the server is %v away, want less than %v", got, added)
+	}
+}
