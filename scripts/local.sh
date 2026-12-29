@@ -85,6 +85,9 @@ if [ "$mode" = verify ]; then
   # Let a request wait for a server when none is listed, for the last check.
   sed -i "s/# wait_for_server_seconds: 240/wait_for_server_seconds: 30/" "$work/config.yaml"
   grep -q "^  wait_for_server_seconds: 30" "$work/config.yaml" || { echo "config.example.yaml has no wait_for_server_seconds line to switch on" >&2; exit 1; }
+  # A gateway told to stop takes new requests for two more seconds, not
+  # five, so that the checks which stop one do not wait long.
+  echo "shutdown_handover: 2s" >> "$work/config.yaml"
   fake+=(-heartbeat 200ms)
 fi
 if [ "$mode" = load ]; then
@@ -654,9 +657,87 @@ grep -q '"step":"drain"' "$work/autoscaler.log" \
   || fail "a second model server was started on the port of one that runs; the autoscaler's log has: $(grep -m 3 'address already in use' "$work/autoscaler.log")"
 pass "once the agent has gone quiet the autoscaler drains the server, stops it, and leaves no server process behind"
 
+# The autoscaler has done its part. The checks below start and stop model
+# servers by hand again, so it must not start any of its own meanwhile.
+kill "$as_pid"; wait "$as_pid" 2>/dev/null || true
+start_fake 1 "$f1"
+wait_until "the first model server is on the list again" listed fake-1
+
+# Told to stop. A program that is asked to stop (SIGTERM, which is what
+# Ctrl-C, a process manager and Kubernetes all send) finishes what it has
+# before it leaves. First a model server: it drains itself, so the reply it
+# is writing arrives from that same server and nobody has to carry it on.
+start_fake 2 "$f2"; stopped_pid=$fake_pid
+wait_until "both model servers are on the list" eval "listed fake-1 && listed fake-2"
+two_seconds "$f1"; two_seconds "$f2"
+resumes() { curl -s "$url/metrics" | awk '/^gateway_reply_resumes_total/ { n += $NF } END { print n + 0 }'; }
+carried="$(resumes)"
+# Sent until one lands on the server that will be stopped.
+for i in 1 2 3 4; do
+  ask "before the stop $i" > "$work/stop-$i.txt" & stop_clients+=($!)
+  busy "$f2" && break; sleep 0.2; busy "$f2" && break
+done
+busy "$f2" || fail "no request reached the model server that is to be stopped"
+kill -TERM "$stopped_pid"
+wait_until "the gateway shows the stopping model server as draining" shows fake-2 draining
+wait "${stop_clients[@]}" || true
+for file in "$work"/stop-*.txt; do
+  whole "$(cat "$file")" 100 || fail "a reply that was running when its model server was told to stop is not whole; it ends: $(tail -c 300 "$file")"
+done
+[ "$(resumes)" = "$carried" ] || fail "a reply was carried on by another server ($carried -> $(resumes)); the stopping server should have finished its own"
+wait "$stopped_pid" || fail "the model server that was told to stop did not exit cleanly"
+pass "a model server told to stop says it is draining, finishes the reply it is writing, and then exits"
+
 wait_until "no slot is held at the end" idle
 ! curl -s "$url/metrics" | grep -q '^gateway_requests_total{outcome="server_failed"' \
   || fail "/metrics counts a failed request, and no client saw one"
 pass "through all of it no request failed, and no slot is held"
+
+# Then the gateway itself, with no front door before it this time, two
+# replies running on the one model server left and a third request waiting
+# in line. It must finish all three: it
+# keeps taking heartbeats, or it would drop the server its line is waiting
+# for, and it answers its health check with 503 so that nothing new is sent.
+# Replies of three seconds: longer than the two seconds after which a
+# server that is not heard from is dropped.
+#
+# A client that checks no health keeps sending to it all the same. For the
+# two seconds of the handover such a request is still taken, and after that
+# it is refused and told to come back, so that the gateway is sure to empty.
+curl -sf -X PUT "http://127.0.0.1:$f1/fake/behavior" -d '{"reply_tokens":150,"tokens_per_second":50,"prompt_tokens_per_second":5000}'
+for i in 1 2 3; do ask "before the gateway stops $i" > "$work/last-$i.txt" & last_clients+=($!); done
+in_line() { local snap; snap="$(snapshot)"; grep -q '"waiting":1' <<<"$snap"; }
+wait_until "two replies run and a third request waits in line" in_line
+first_gateway="$(pgrep -f "$work/gateway -config $work/config.yaml")"
+kill -TERM "$first_gateway"
+ask "in the moment the gateway is told to stop" > "$work/last-4.txt" & last_clients+=($!)
+closed() { [ "$(curl -s -o /dev/null -w '%{http_code}' "$url/healthz")" = 503 ]; }
+wait_until "the stopping gateway answers its health check with 503" closed
+sleep 2.2 # the handover is over
+# Two seconds at most: a request that is let in would take six.
+late="$(curl -s --max-time 2 -o /dev/null -D - "$url/v1/chat/completions" -H "Authorization: Bearer $key" \
+  -d '{"model":"fake-model","stream":true,"messages":[{"role":"user","content":"after the handover"}]}' || true)"
+grep -q '^HTTP/1.1 503' <<<"$late" && grep -qi '^retry-after: ' <<<"$late" \
+  || fail "a chat request sent to a stopping gateway after its handover was not refused with 503 and a time to come back; it was answered: $(head -n 5 <<<"$late")"
+wait "${last_clients[@]}" || true
+for file in "$work"/last-*.txt; do
+  whole "$(cat "$file")" 150 || fail "a request the gateway had when it was told to stop did not get a whole reply; it ends: $(tail -c 300 "$file")"
+done
+wait "$first_gateway" || fail "the gateway that was told to stop did not exit cleanly"
+pass "a gateway told to stop finishes its running replies and its waiting line, refuses new requests after the handover, then exits"
+
+# Whoever pressed Ctrl-C and does not want to wait presses it again: a
+# second signal ends a stopping gateway at once, whatever it still has.
+"$work/gateway" -config "$work/config.yaml" 2>> "$work/gateway.log" & again=$!
+wait_until "the gateway that was started again lists the model server" listed fake-1
+ask "before the second signal" > "$work/cut.txt" & cut=$!
+running() { local snap; snap="$(snapshot)"; grep -q '"slots_in_use":1' <<<"$snap"; }
+wait_until "a reply runs through the gateway that was started again" running
+kill -TERM "$again"
+wait_until "the stopping gateway answers its health check with 503" closed
+kill -TERM "$again"; sleep 0.5
+! kill -0 "$again" 2>/dev/null || fail "half a second after a second signal the gateway still runs; its three-second reply should not hold it"
+wait "$again" 2>/dev/null || true; wait "$cut" || true
+pass "a second signal stops a stopping gateway at once"
 
 echo "verify: all checks passed"

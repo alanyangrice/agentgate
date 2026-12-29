@@ -1,0 +1,52 @@
+# A ConfigMap holds the gateway's config file. The gateway's pod sees it as
+# an ordinary file at /etc/gateway/config.yaml. What each setting means is
+# explained in config.example.yaml at the top of the repository.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gateway-config
+data:
+  config.yaml: |
+    listen: ":8080"
+    # How long a gateway that is told to stop may take to finish its
+    # requests. A little under what Kubernetes allows the pod, so that the
+    # gateway ends them itself and is not killed in the middle.
+    shutdown_timeout: {{ sub (int .Values.gateway.terminationGraceSeconds) 10 }}s
+    # For the first seconds of that time it still takes new requests: the
+    # cluster needs a moment to stop sending them to a pod that is going
+    # away. After it a new chat request is refused.
+    shutdown_handover: {{ .Values.gateway.handoverSeconds }}s
+    # The keys themselves are in the Secret. key_env names the environment
+    # variable each one arrives in.
+    sources:
+      - {name: laptop, priority: interactive, key_env: GATEWAY_KEY_LAPTOP}
+      - {name: phone, priority: interactive, key_env: GATEWAY_KEY_PHONE}
+      - {name: swarm, priority: background, key_env: GATEWAY_KEY_SWARM}
+      - {name: scaler, priority: background, key_env: GATEWAY_KEY_SCALER}
+    registration:
+      key_env: GATEWAY_SERVER_KEY
+      drop_after: 3s
+    models: {{ toJson .Values.gateway.models }}
+    admission:
+      reply_reserve_tokens: 1024
+      headroom: 0.10
+      interactive_slots: 1
+      promote_after_seconds: 60
+      small_prompt_tokens: 2000
+      small_head_start_seconds: 10
+      wait_for_server_seconds: {{ .Values.gateway.waitForServerSeconds }}
+    routing:
+      prompt_tokens_per_second: {{ .Values.gateway.promptTokensPerSecond }}
+      move_margin: 3
+    # "redis" is the name of the Service in front of Redis. Inside the
+    # cluster a Service's name works as a host name.
+    redis:
+      url: redis://redis:6379/0
+      lease_ttl_seconds: 15
+    upstream:
+      max_attempts: 3
+      retry_backoff: 250ms
+      idle_timeout: 2m
+      stall_timeout: 30s
+      set_aside_after: 3
+      set_aside_for: 5s

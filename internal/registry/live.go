@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -240,16 +241,125 @@ func (r *Live) Handler(key string) http.Handler {
 // model says Starting, and one that has been told to wind down says
 // Draining.
 //
+// The gateway's name may stand for several gateways: on Kubernetes one name
+// lists every gateway pod, and while the gateway is being replaced there
+// are two. Each gateway keeps its own list, so each must hear the
+// heartbeat. Announce looks the name up again every interval and keeps one
+// sender going for each address it finds. A gateway that has just started
+// is on the list before it takes its first request, and one that is
+// finishing its last replies still knows the servers it needs for them.
+//
+// Each sender still asks for the gateway by its name. Only the connection
+// is made to that sender's address. So a gateway reached over https is
+// checked against the name on its certificate, and a proxy in front of the
+// gateways that tells sites apart by name sees the name.
+//
 // Each heartbeat also says how long the last ones took to go to the gateway
 // and come back. The gateway cannot time that itself, because it is the
 // server that calls. It is the shortest of the last few round trips: the
 // network's delay is the part no heartbeat can go under, and a slow one
 // only shows that something else was busy for a moment.
+// Each gateway is told the delay to itself: every sender keeps its own
+// round trips, so a gateway far away is not told the delay to a near one.
 //
 // vLLM does not do this by itself. On a real GPU machine a small program
 // beside vLLM would call Announce. The fake model server calls it directly.
 func Announce(ctx context.Context, gatewayURL, key string, self core.Server, state func() State, interval time.Duration, log *slog.Logger) {
-	client := &http.Client{Timeout: interval}
+	senders := map[string]context.CancelFunc{} // by the address each one connects to
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+	lost := false
+	for {
+		found, err := resolve(ctx, gatewayURL)
+		// A name that cannot be looked up for a moment changes nothing:
+		// the senders there are carry on. Otherwise a hiccup of the name
+		// service would take every model server off every gateway's list.
+		if (err != nil) != lost && ctx.Err() == nil {
+			lost = err != nil
+			if lost {
+				log.Warn("cannot look up the gateway's name; trying again", "gateway", gatewayURL, "error", err)
+			}
+		}
+		if err == nil {
+			for addr, stop := range senders {
+				if !slices.Contains(found, addr) {
+					stop()
+					delete(senders, addr)
+				}
+			}
+			for _, addr := range found {
+				if _, ok := senders[addr]; !ok {
+					one, stop := context.WithCancel(ctx)
+					senders[addr] = stop
+					go announceTo(one, gatewayURL, addr, key, self, state, interval, log)
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+// resolve says where to connect for every gateway the name in gatewayURL
+// stands for: one "ip:port" each. Tests replace it.
+var resolve = func(ctx context.Context, gatewayURL string) ([]string, error) {
+	u, err := url.Parse(gatewayURL)
+	if err != nil || u.Hostname() == "" {
+		// Not an address this can take apart. Send to it as it is, and
+		// let the sender report what is wrong with it.
+		return []string{""}, nil
+	}
+	ips, err := net.DefaultResolver.LookupHost(ctx, u.Hostname())
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		out = append(out, net.JoinHostPort(ip, port(u)))
+	}
+	return out, nil
+}
+
+// port is the port a connection to u goes to: the one written in it, or the
+// usual one for http or https.
+func port(u *url.URL) string {
+	switch {
+	case u.Port() != "":
+		return u.Port()
+	case u.Scheme == "https":
+		return "443"
+	default:
+		return "80"
+	}
+}
+
+// newTransport makes the connections of one sender. Each sender has its
+// own, so that the connections to one gateway are never reused for
+// another. Tests replace it.
+var newTransport = func() *http.Transport { return http.DefaultTransport.(*http.Transport).Clone() }
+
+// announceTo sends heartbeats to one gateway until ctx ends. The requests
+// are for gatewayURL, and the connection is made to connectTo, one of the
+// addresses its name stands for. An empty connectTo leaves the connection
+// to gatewayURL as well.
+func announceTo(ctx context.Context, gatewayURL, connectTo, key string, self core.Server, state func() State, interval time.Duration, log *slog.Logger) {
+	transport := newTransport()
+	defer transport.CloseIdleConnections()
+	if u, err := url.Parse(gatewayURL); err == nil && connectTo != "" {
+		byName, dial := net.JoinHostPort(u.Hostname(), port(u)), transport.DialContext
+		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			// Only the connection to the gateway is redirected. One to
+			// a proxy named in the environment goes where it says.
+			if addr == byName {
+				addr = connectTo
+			}
+			return dial(ctx, network, addr)
+		}
+	}
+	client := &http.Client{Timeout: interval, Transport: transport}
 	var trips roundTrips
 	beat := func() error {
 		body, _ := json.Marshal(heartbeat{
@@ -283,9 +393,9 @@ func Announce(ctx context.Context, gatewayURL, key string, self core.Server, sta
 		if err := beat(); (err != nil) != refused && ctx.Err() == nil {
 			refused = err != nil
 			if refused {
-				log.Warn("heartbeat to the gateway failed; trying again", "error", err)
+				log.Warn("heartbeat to the gateway failed; trying again", "gateway", gatewayURL, "address", connectTo, "error", err)
 			} else {
-				log.Info("the gateway has this model server on its list", "server", self.ID)
+				log.Info("the gateway has this model server on its list", "gateway", gatewayURL, "address", connectTo, "server", self.ID)
 			}
 		}
 		select {

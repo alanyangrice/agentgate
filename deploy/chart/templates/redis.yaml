@@ -1,0 +1,53 @@
+# Redis: the shared count of slots in use, and the dead letters.
+#
+# It is a StatefulSet and not a Deployment because it keeps data on disk. A
+# StatefulSet gives its pod a fixed name (redis-0) and its own disk, and a
+# replacement pod gets the same disk back.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: redis
+spec:
+  serviceName: redis
+  replicas: 1
+  selector:
+    matchLabels: {app: redis}
+  template:
+    metadata:
+      labels: {app: redis}
+    spec:
+      containers:
+        - name: redis
+          image: {{ .Values.redis.image | quote }}
+          # Write every change to a file on the disk, so a restart loses
+          # at most the last second.
+          args: ["--appendonly", "yes"]
+          ports:
+            - {name: redis, containerPort: 6379}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+          readinessProbe:
+            exec: {command: ["redis-cli", "ping"]}
+            periodSeconds: 2
+          livenessProbe:
+            exec: {command: ["redis-cli", "ping"]}
+            periodSeconds: 10
+            failureThreshold: 3
+          resources: {{ toJson .Values.redis.resources }}
+  # One disk per pod, asked for from the cluster's storage.
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests: {storage: {{ .Values.redis.storage }}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+spec:
+  selector: {app: redis}
+  ports:
+    - {name: redis, port: 6379, targetPort: redis}
