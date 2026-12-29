@@ -196,6 +196,17 @@ Still open here: both numbers on a real GPU, where the pause of a preempted requ
 
 A is taken because it is the only one that works alone, and because the failure B adds, a server that heartbeats and cannot serve, already shows up as failed requests, which the failover piece has to handle anyway.
 
+**Who measures how far away a server is (29 Dec 2026).** A heartbeat also carries the server's cloud and its delay to this gateway, which routing counts (question 11). The server measures it, by timing its own heartbeats and reporting the shortest of the last eight.
+
+| Option | Good | Costs |
+| --- | --- | --- |
+| **A. The server times its heartbeats** (taken) | No new traffic and no new connection. It measures the direction that already exists, to each gateway separately | The gateway takes the server's word, and learns the number one heartbeat late. Nothing measures the gateway-to-server direction, which is assumed to be as long |
+| **B. The gateway times its requests to the server** | Measures the direction requests travel in | The time to a first token is mostly reading and queueing, so the network's part cannot be read out of it. It also says nothing about a server that has had no request yet |
+| **C. The gateway pings each server** | The gateway trusts its own clock | A second mechanism beside heartbeats, with its own timeouts and its own way to fail |
+| **D. An operator writes the delay in the config** | Nothing to measure | Wrong the day the link changes path. Tailscale moves a connection from a relay to a direct path and back by itself |
+
+A is taken because it costs nothing and follows the path as it changes. The shortest of eight, and not the average or the latest, because the network's delay is the part no heartbeat can go under: one slow heartbeat only shows a busy machine. Not measured against the alternatives. The server key already lets a server put any address on the list, so trusting its delay adds no new risk, and the gateway refuses a delay below zero or above a minute.
+
 **Since failover was added (28 Dec 2026).** It does handle it: a server whose requests keep failing is set aside, whatever its heartbeats say (question 16). And a heartbeat now carries the server's state, so being heard from is no longer the same as being sent requests (question 17).
 
 **Still open.**
@@ -219,6 +230,7 @@ A is taken because it is the only one that works alone, and because the failure 
 | The margin | 3 times the extra reading | 0 loses a third of the cache under load. A fixed 2 seconds made a person's short question take five to ten times longer to start. 3 and 7 measure the same |
 | Tie-break | Rendezvous hashing of the conversation | Not measured against a hash ring. It needs no ring to keep in step between gateways, and the load is already in the estimate, so "bounded load" variants add nothing here |
 | What is cached where | The gateway's own account of what it sent | Not measured against asking the server. Whether vLLM can list what it holds was not checked |
+| A far server's delay | Added only for a request that takes less time to read than the delay | Added for every request, as the plan had it: 24% found cached against 78%, and agents' replies start in 64 ms against 38. Left out: a person's short question starts in 31 ms against 7. Design note 16 has the table for links of 15, 30 and 50 ms |
 
 **Still open.**
 
@@ -229,6 +241,8 @@ A is taken because it is the only one that works alone, and because the failure 
 - *Correcting the account.* A reply's usage block can say how many prompt tokens the server found cached, and the gateway already counts that in `gateway_cached_prompt_tokens_total`. It is not used to correct what the gateway believes.
 - *Two gateways.* Each knows only what it sent, and only one is in use at a time (question 18), so in normal running there is one account. The gateway that takes over starts with an empty one. The hash then sends a conversation it does not know to the server the conversation was most likely on. Measured across a takeover: 79% of prompt tokens found cached at the second gateway afterwards, against 78% at the first before. That is with conversations of six turns. An agent's much longer conversation is the case that matters, and it is not measured. If it turns out to cost, the account can be rebuilt from the cached-token counts replies report, without Redis.
 - *The wait estimate* is simple: the average time a request holds a slot, divided among the busy slots, times the place in line. It ignores that requests on one server finish at different times. No measurement so far shows it matters.
+- *Nearer memory that has room.* The delay rule sends a long new conversation to a far server as readily as to a near one, even while the near ones have memory to spare. With three servers near and one far that cost the agents about 3 ms a reply. The gateway's account knows how full each server's memory is, so it could prefer a nearer server until that memory is full. Not built: the account cannot tell a conversation that is still going from one that ended, and a server's memory is always full of both once it has run for a while, so the rule would stop firing unless the account also learned how old each entry is.
+- *The delay rule on a real GPU.* It compares a round trip of tens of milliseconds with reading that takes seconds, so it should move short questions and little else. That is reasoning from the fake servers' numbers scaled up, and is to be checked with phase 2's benchmarks. The 5 ms within which servers count as equally near is a guess that fits two servers in one building.
 - *Memory too small for the agents.* With 20 agents and 8,000 tokens of memory per server, 1% is found cached under any rule. There the order of the line, and judging "small" by the uncached part (question 6), would matter more than routing, and adding a server matters most.
 
 ## 12. When is a server added, and when is one removed?

@@ -31,7 +31,7 @@
 #       reached over a link that holds everything for LOAD_DELAY_MS
 #       (default 15) in each direction, and they put themselves on the
 #       gateway's list with heartbeats that cross it, so the gateway learns
-#       how far away they are (docs/design.md, "Two clouds")
+#       how far away they are (docs/design.md, note 16)
 #
 #   scripts/local.sh run      start them and leave them running until Ctrl-C
 #   scripts/local.sh verify   start them, check the request path from outside
