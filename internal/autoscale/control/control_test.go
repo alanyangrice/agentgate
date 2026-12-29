@@ -74,6 +74,7 @@ func TestMain(m *testing.M) {
 type world struct {
 	gateway *httptest.Server
 	pool    *pool.Local
+	dir     string // the pool's directory
 	ids     []core.ServerID
 	cfg     autoscale.Config
 	opt     control.Options
@@ -119,7 +120,8 @@ func start(t *testing.T, key string) *world {
 			"-startup-delay", startupDelay.String(), "-slots", "2", "-cache-tokens", "10000",
 			"-reply-tokens", "5", "-tokens-per-second", "0")
 	}
-	if w.pool, err = pool.NewLocal(t.TempDir(), w.ids, command, time.Second); err != nil {
+	w.dir = t.TempDir()
+	if w.pool, err = pool.NewLocal(w.dir, w.ids, command, time.Second); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {

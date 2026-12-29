@@ -1,0 +1,478 @@
+package control_test
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/alanyangrice/agentgate/internal/autoscale"
+	"github.com/alanyangrice/agentgate/internal/autoscale/control"
+	"github.com/alanyangrice/agentgate/internal/autoscale/leader"
+	"github.com/alanyangrice/agentgate/internal/core"
+	"github.com/alanyangrice/agentgate/internal/redistest"
+	"github.com/alanyangrice/agentgate/internal/registry"
+)
+
+// These tests are about servers in two clouds: where one is started, what
+// happens when a cloud has no machine to give or cannot be heard, and what
+// the servers cost together.
+//
+// fake-1 stands in "azure" at $6 an hour and fake-2 in "aws" at $3. The
+// dearer one comes first by name, so an autoscaler that went by the names
+// would start it first and fail.
+
+func twoClouds(cfg *autoscale.Config, place func(map[core.ServerID]core.CloudName)) {
+	cfg.Clouds = map[core.CloudName]autoscale.Cloud{
+		"aws":   {PricePerHour: 3, Startup: startupDelay},
+		"azure": {PricePerHour: 6, Startup: startupDelay},
+	}
+	place(map[core.ServerID]core.CloudName{"fake-1": "azure", "fake-2": "aws"})
+}
+
+// full makes the cloud refuse every start, as a cloud does that has no
+// GPU machine left. The returned function gives it machines again.
+func full(t *testing.T, dir string, cloud core.CloudName) (again func()) {
+	t.Helper()
+	file := filepath.Join(dir, string(cloud)+".full")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return func() { _ = os.Remove(file) }
+}
+
+// attempt is one step of one look, with whether it worked.
+type attempt struct {
+	at   time.Time
+	step string
+	ok   bool
+}
+
+// watchSteps makes the autoscaler look until ok, and returns every step it
+// asked for, failed ones included.
+func watchSteps(t *testing.T, c *control.Controller, what string, limit time.Duration, ok func(control.Status) bool) []attempt {
+	t.Helper()
+	var out []attempt
+	for deadline := time.Now().Add(limit); ; time.Sleep(look) {
+		st := c.Step(context.Background(), time.Now())
+		for _, s := range st.Steps {
+			out = append(out, attempt{time.Now(), s.Step + " " + string(s.Server), s.Error == ""})
+		}
+		if ok(st) {
+			return out
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("gave up after %v waiting until %s; the last look was %+v", limit, what, st)
+		}
+	}
+}
+
+func names(steps []attempt) string {
+	var out []string
+	for _, s := range steps {
+		if s.ok {
+			out = append(out, s.step)
+		} else {
+			out = append(out, s.step+" (failed)")
+		}
+	}
+	return strings.Join(out, ", ")
+}
+
+func TestTheFirstServerIsStartedInTheCheaperCloud(t *testing.T) {
+	w := start(t, serverKey)
+	twoClouds(&w.cfg, w.pool.InClouds)
+	c := w.autoscaler(t, nil)
+	reply := w.ask(t, "fix the parser")
+	var last control.Status
+	steps := watchSteps(t, c, "a server is ready", 10*time.Second, func(st control.Status) bool { last = st; return state(st, "fake-2") == "ready" })
+	whole(t, reply, 10*time.Second)
+	if got, want := names(steps), "start fake-2"; got != want {
+		t.Errorf("the steps were %q, want %q: fake-2 is in the cheaper cloud", got, want)
+	}
+	for _, s := range last.Servers {
+		if want := map[core.ServerID]core.CloudName{"fake-1": "azure", "fake-2": "aws"}[s.ID]; s.Cloud != want {
+			t.Errorf("the autoscaler's page shows %s in %q, want %q", s.ID, s.Cloud, want)
+		}
+	}
+}
+
+// AWS has no GPU machine to give. The start there is refused, the next look
+// starts a server in Azure, and the request that was waiting is answered.
+// AWS is then left alone for the retry time and shown as closed.
+func TestWhenTheCheaperCloudHasNoMachineTheServerIsStartedInTheOther(t *testing.T) {
+	w := start(t, serverKey)
+	twoClouds(&w.cfg, w.pool.InClouds)
+	w.opt.Retry = time.Minute
+	full(t, w.dir, "aws")
+	c := w.autoscaler(t, nil)
+	reply := w.ask(t, "fix the parser")
+	var last control.Status
+	steps := watchSteps(t, c, "a server is ready", 10*time.Second, func(st control.Status) bool { last = st; return state(st, "fake-1") == "ready" })
+	whole(t, reply, 10*time.Second)
+	if got, want := names(steps), "start fake-2 (failed), start fake-1"; got != want {
+		t.Errorf("the steps were %q, want %q", got, want)
+	}
+	if len(last.Closed) != 1 || last.Closed[0].Cloud != "aws" || last.Closed[0].RetryInSeconds < 30 || last.Closed[0].RetryInSeconds > 60 {
+		t.Errorf("the page shows the closed clouds %+v, want aws for most of a minute more", last.Closed)
+	}
+	if w.running(t) != 1 {
+		t.Errorf("%d servers run, want the one in azure", w.running(t))
+	}
+}
+
+// Both clouds refuse. Each is asked once, and then not again until its wait
+// is over, and the wait after the second refusal is twice the first. With
+// no wait set, a start would be asked for at every look.
+func TestACloudThatRefusedIsLeftAloneForLongerEachTime(t *testing.T) {
+	w := start(t, serverKey)
+	twoClouds(&w.cfg, w.pool.InClouds)
+	w.opt.Retry = time.Second
+	full(t, w.dir, "aws")
+	full(t, w.dir, "azure")
+	c := w.autoscaler(t, nil)
+	w.ask(t, "fix the parser")
+
+	began := time.Now()
+	steps := watchSteps(t, c, "3.6 seconds have passed", 6*time.Second, func(control.Status) bool { return time.Since(began) > 3600*time.Millisecond })
+	// Tried at 0 s, again after 1 s, and again 2 s after that: three
+	// times for each cloud in 3.6 seconds, the dearer one a look later.
+	var aws, azure []time.Duration
+	for _, s := range steps {
+		if s.ok || !strings.HasPrefix(s.step, "start ") {
+			t.Fatalf("the steps were %q, want only refused starts", names(steps))
+		}
+		if s.step == "start fake-2" {
+			aws = append(aws, s.at.Sub(began).Round(100*time.Millisecond))
+		} else {
+			azure = append(azure, s.at.Sub(began).Round(100*time.Millisecond))
+		}
+	}
+	if len(aws) != 3 || len(azure) != 3 {
+		t.Fatalf("aws was asked at %v and azure at %v, want each asked three times in 3.6 s", aws, azure)
+	}
+	if gap1, gap2 := aws[1]-aws[0], aws[2]-aws[1]; gap1 < time.Second || gap1 > 1500*time.Millisecond || gap2 < 2*time.Second || gap2 > 2500*time.Millisecond {
+		t.Errorf("aws was asked at %v, want the second try a second after the first and the third two seconds after that", aws)
+	}
+}
+
+// A cloud opens again once its wait is over, and a server that becomes
+// ready there ends the count: the next refusal is waited for as a first.
+func TestACloudIsUsedAgainOnceItHasMachines(t *testing.T) {
+	w := start(t, serverKey)
+	twoClouds(&w.cfg, w.pool.InClouds)
+	w.opt.ActiveFor, w.opt.Retry = time.Minute, 400*time.Millisecond
+	awsAgain := full(t, w.dir, "aws")
+	full(t, w.dir, "azure")
+	c := w.autoscaler(t, nil)
+	reply := w.ask(t, "fix the parser")
+	// Refused twice, so aws is now left alone for 0.8 s and would next be
+	// left alone for 1.6 s.
+	refused := 0
+	watchSteps(t, c, "aws has refused twice", 5*time.Second, func(st control.Status) bool {
+		for _, s := range st.Steps {
+			if s.Server == "fake-2" && s.Error != "" {
+				refused++
+			}
+		}
+		return refused == 2
+	})
+	awsAgain()
+	steps := watchSteps(t, c, "a server is ready in aws", 10*time.Second, func(st control.Status) bool { return state(st, "fake-2") == "ready" })
+	whole(t, reply, 10*time.Second)
+	if n := len(steps); n == 0 || steps[n-1].step != "start fake-2" || !steps[n-1].ok {
+		t.Errorf("the steps were %q, want them to end with fake-2 started", names(steps))
+	}
+
+	// The server dies and aws is out of machines again. The agent is
+	// still active, so a start is asked for and refused.
+	full(t, w.dir, "aws")
+	if err := w.pool.Stop("fake-2"); err != nil {
+		t.Fatal(err)
+	}
+	var last control.Status
+	watchSteps(t, c, "aws refuses again", 5*time.Second, func(st control.Status) bool {
+		last = st
+		return len(st.Steps) > 0 && st.Steps[0].Server == "fake-2" && st.Steps[0].Error != ""
+	})
+	for _, closed := range last.Closed {
+		if closed.Cloud == "aws" && closed.RetryInSeconds > 0.4 {
+			t.Errorf("after aws had given a server that became ready, its next refusal closes it for %.1f s, want the first wait of 0.4 s", closed.RetryInSeconds)
+		}
+	}
+}
+
+// A server was serving and no gateway lists it any more, though every
+// gateway answers: its cloud is cut off. It is stopped after the short
+// limit for a lost server, long before the limit on a start, and since the
+// agent is still active another is started, in the other cloud.
+func TestAServerNoGatewayHearsIsStoppedSoonAndReplacedInTheOtherCloud(t *testing.T) {
+	w := start(t, serverKey)
+	twoClouds(&w.cfg, w.pool.InClouds)
+	w.opt.ActiveFor, w.opt.StartTimeout, w.opt.LostAfter, w.opt.Retry = time.Minute, 30*time.Second, 500*time.Millisecond, time.Minute
+	f := newFront(t, w.gateway.URL)
+	c := w.autoscaler(t, nil, f.URL)
+	reply := w.ask(t, "fix the parser")
+	until(t, c, "the server in aws is ready", 10*time.Second, ready("fake-2"))
+	whole(t, reply, 10*time.Second)
+
+	f.mode.Store(justStarted) // the gateway answers and lists no server
+	lost := time.Now()
+	steps := watchSteps(t, c, "a server is started in azure", 10*time.Second, func(st control.Status) bool {
+		return process(t, w.pool, "fake-1") != 0
+	})
+	took := time.Since(lost)
+	if got, want := names(steps), "stop a server no gateway hears fake-2, start fake-1"; got != want {
+		t.Errorf("the steps were %q, want %q", got, want)
+	}
+	if took < w.opt.LostAfter || took > 5*time.Second {
+		t.Errorf("the lost server was replaced after %v, want no sooner than %v and long before the %v a start is given", took.Round(time.Millisecond), w.opt.LostAfter, w.opt.StartTimeout)
+	}
+	if process(t, w.pool, "fake-2") != 0 {
+		t.Error("the lost server still runs")
+	}
+}
+
+// A gateway that was just started lists no server for a moment. A server
+// that goes unlisted for less than the limit for a lost server is left on.
+func TestAServerUnlistedForAMomentIsNotTakenForLost(t *testing.T) {
+	w, f, c := served(t, func(w *world) { w.opt.LostAfter = 2 * time.Second })
+	before := process(t, w.pool, "fake-1")
+	f.mode.Store(justStarted)
+	end := time.Now().Add(700 * time.Millisecond)
+	until(t, c, "0.7 seconds unlisted", 3*time.Second, func(control.Status) bool { return time.Now().After(end) })
+	f.mode.Store(passOn)
+	end = time.Now().Add(2500 * time.Millisecond)
+	steps := until(t, c, "2.5 seconds listed again", 5*time.Second, func(control.Status) bool { return time.Now().After(end) })
+	if now := process(t, w.pool, "fake-1"); now != before || len(steps) != 0 {
+		t.Errorf("the server's process went from %d to %d with the steps %v, want it left alone", before, now, steps)
+	}
+}
+
+// A server that never became ready is not "lost": it gets the whole limit
+// on a start, however short the limit for a lost server is.
+func TestAServerStillStartingIsGivenTheStartLimitNotTheShortOne(t *testing.T) {
+	w := start(t, "wrong-key") // the servers run and the gateway never lists them
+	w.opt.StartTimeout, w.opt.LostAfter = 1500*time.Millisecond, 100*time.Millisecond
+	c := w.autoscaler(t, nil)
+	w.ask(t, "fix the parser")
+	began := time.Now()
+	steps := watchSteps(t, c, "the server is given up on", 10*time.Second, func(st control.Status) bool {
+		return len(st.Steps) > 0 && strings.HasPrefix(st.Steps[0].Step, "stop ")
+	})
+	if took := time.Since(began); took < w.opt.StartTimeout || !strings.Contains(names(steps), "stop a server that did not start fake-1") {
+		t.Errorf("the steps were %q after %v, want the server given the whole %v and then stopped as one that did not start", names(steps), took.Round(time.Millisecond), w.opt.StartTimeout)
+	}
+}
+
+// A server that does not start closes its cloud too, so the next try is in
+// the other one.
+func TestAServerThatNeverBecomesReadyIsReplacedInTheOtherCloud(t *testing.T) {
+	w := start(t, "wrong-key")
+	twoClouds(&w.cfg, w.pool.InClouds)
+	w.opt.StartTimeout, w.opt.Retry = time.Second, time.Minute
+	c := w.autoscaler(t, nil)
+	w.ask(t, "fix the parser")
+	steps := watchSteps(t, c, "a server is started in azure", 10*time.Second, func(control.Status) bool { return process(t, w.pool, "fake-1") != 0 })
+	if got, want := names(steps), "start fake-2, stop a server that did not start fake-2, start fake-1"; got != want {
+		t.Errorf("the steps were %q, want %q", got, want)
+	}
+}
+
+// The rule is told how long the next start is expected to take. That is
+// the startup time of the cloud the start would go to.
+func TestTheStartupTimeGivenIsThatOfTheCloudTheNextStartGoesTo(t *testing.T) {
+	b := newBench(t)
+	twoClouds(&b.cfg, b.pool.InClouds)
+	b.cfg.Clouds["aws"] = autoscale.Cloud{PricePerHour: 3, Startup: 7 * time.Second}
+	b.cfg.Clouds["azure"] = autoscale.Cloud{PricePerHour: 6, Startup: 11 * time.Second}
+	b.opt.Retry = time.Minute
+	full(t, b.dir, "aws")
+	c := b.controller(t, nil, canned(t, oneAgent()))
+	// The first look expects to start a server in aws, and is refused.
+	if st := c.Step(context.Background(), time.Now()); st.StartupSeconds != 7 || len(st.Steps) != 1 || st.Steps[0].Error == "" {
+		t.Fatalf("with both clouds open the startup time given is %v s and the steps are %+v, want the 7 s of aws and one refused start", st.StartupSeconds, st.Steps)
+	}
+	// The second knows aws is closed, so the next start is one in azure.
+	if st := c.Step(context.Background(), time.Now()); st.StartupSeconds != 11 {
+		t.Errorf("with aws closed the startup time given is %v s, want the 11 s of azure", st.StartupSeconds)
+	}
+}
+
+// ---- the bill ----
+
+// dollarASecond prices a server in aws at a dollar a second and one in
+// azure at two.
+func dollarASecond(b *bench) {
+	twoClouds(&b.cfg, b.pool.InClouds)
+	b.cfg.Clouds["aws"] = autoscale.Cloud{PricePerHour: 3600}
+	b.cfg.Clouds["azure"] = autoscale.Cloud{PricePerHour: 7200}
+}
+
+func bothServing(t *testing.T) string {
+	return canned(t, oneAgent(), listed("fake-1", anyServer(t), registry.Serving, 0), listed("fake-2", anyServer(t), registry.Serving, 0))
+}
+
+// Each server is charged at the price of its own cloud, and one bill adds
+// them up.
+func TestOneBillAddsUpWhatTheServersOfBothCloudsCost(t *testing.T) {
+	b := newBench(t)
+	dollarASecond(b)
+	b.start(t, "fake-1", "fake-2")
+	c := b.controller(t, nil, bothServing(t))
+	t0 := time.Now()
+	c.Step(context.Background(), t0)
+	if st := c.Step(context.Background(), t0.Add(10*time.Second)); st.Spent < 29.9 || st.Spent > 30.1 {
+		t.Errorf("after 10 s with one server at $1 a second and one at $2, $%.2f is spent, want $30", st.Spent)
+	}
+}
+
+// The bill is kept in a file. An autoscaler that is started again carries
+// on from what was spent before, and it also charges the time nobody was
+// looking, because the servers it finds running were running then too.
+func TestTheBillSurvivesARestartOfTheAutoscaler(t *testing.T) {
+	b := newBench(t)
+	dollarASecond(b)
+	b.opt.BillFile = filepath.Join(b.dir, "bill")
+	b.start(t, "fake-2") // aws: a dollar a second
+	gateway := canned(t, oneAgent(), listed("fake-2", anyServer(t), registry.Serving, 0))
+	t0 := time.Now()
+	first := b.controller(t, nil, gateway)
+	first.Step(context.Background(), t0)
+	if st := first.Step(context.Background(), t0.Add(5*time.Second)); st.Spent < 4.9 || st.Spent > 5.1 {
+		t.Fatalf("after 5 s, $%.2f is spent, want $5", st.Spent)
+	}
+
+	// The autoscaler is gone for 20 seconds. The server runs on.
+	second := b.controller(t, nil, gateway)
+	if st := second.Step(context.Background(), t0.Add(25*time.Second)); st.Spent < 24.9 || st.Spent > 25.1 {
+		t.Errorf("a new autoscaler's first look, 20 s later, shows $%.2f spent; want the $5 from before and $20 for the time between", st.Spent)
+	}
+	if st := second.Step(context.Background(), t0.Add(26*time.Second)); st.Spent < 25.9 || st.Spent > 26.1 {
+		t.Errorf("a second later $%.2f is spent, want $26", st.Spent)
+	}
+}
+
+// The spending cap holds across a restart: an autoscaler started after the
+// cap was reached stops every server at its first look.
+func TestTheSpendingCapHoldsAcrossARestart(t *testing.T) {
+	b := newBench(t)
+	dollarASecond(b)
+	b.cfg.SpendingCap = 10
+	b.opt.BillFile = filepath.Join(b.dir, "bill")
+	b.start(t, "fake-2")
+	gateway := canned(t, oneAgent(), listed("fake-2", anyServer(t), registry.Serving, 0))
+	t0 := time.Now()
+	first := b.controller(t, nil, gateway)
+	first.Step(context.Background(), t0)
+	if st := first.Step(context.Background(), t0.Add(8*time.Second)); st.Reason == autoscale.CapReached.String() {
+		t.Fatalf("the cap of $10 was reached at $%.2f", st.Spent)
+	}
+	second := b.controller(t, nil, gateway)
+	st := second.Step(context.Background(), t0.Add(11*time.Second))
+	if st.Reason != autoscale.CapReached.String() || st.Want != 0 {
+		t.Errorf("a new autoscaler with $%.2f spent of a $10 cap decided %q and wants %d servers, want the cap reached and none", st.Spent, st.Reason, st.Want)
+	}
+}
+
+// Two autoscalers share one bill file. Whichever is in charge adds to it,
+// so time is charged once: not twice, and not left out while they change
+// over.
+func TestTwoAutoscalersThatTakeTurnsChargeEachSecondOnce(t *testing.T) {
+	b := newBench(t)
+	dollarASecond(b)
+	b.opt.BillFile = filepath.Join(b.dir, "bill")
+	b.start(t, "fake-2")
+	gateway := canned(t, oneAgent(), listed("fake-2", anyServer(t), registry.Serving, 0))
+	one, two := b.controller(t, nil, gateway), b.controller(t, nil, gateway)
+	t0 := time.Now()
+	at := func(s int) time.Time { return t0.Add(time.Duration(s) * time.Second) }
+	one.Step(context.Background(), at(0))
+	one.Step(context.Background(), at(3))
+	two.Step(context.Background(), at(4))
+	two.Step(context.Background(), at(9))
+	if st := one.Step(context.Background(), at(10)); st.Spent < 9.9 || st.Spent > 10.1 {
+		t.Errorf("after 10 s shared between two autoscalers, $%.2f is spent, want $10", st.Spent)
+	}
+}
+
+// With no bill file each autoscaler keeps a bill of its own, in memory.
+// While another autoscaler holds the claim, that one counts what the
+// servers cost. The one standing by must not add the same time to its own
+// bill when it gets the claim back, or the spending cap would be reached
+// early. (With a bill file there is one bill, and the test above this one
+// holds it to charging each second once.)
+func TestTheTimeSpentStandingByIsNotBilledWhenTheClaimComesBack(t *testing.T) {
+	rdb := redistest.ClientDB(t, 5)
+	claim := func(name string) *leader.Lease {
+		id, err := leader.ParseID(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease, err := leader.New(rdb, id, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return lease
+	}
+	one, two := claim("one"), claim("two")
+	b := newBench(t)
+	b.cfg.PricePerHour = 3600 // a dollar a second for each server
+	b.start(t, "fake-1")
+	c := b.controller(t, one, canned(t, oneAgent(), listed("fake-1", anyServer(t), registry.Serving, 0)))
+
+	ctx := context.Background()
+	end := time.Now().Add(500 * time.Millisecond)
+	var before control.Status
+	until(t, c, "the first has been in charge for half a second", 3*time.Second, func(st control.Status) bool { before = st; return time.Now().After(end) })
+	if !before.Acting || before.Spent < 0.3 || before.Spent > 2 {
+		t.Fatalf("after half a second in charge with one server on, acting=%v and $%.2f is spent; want about $0.50", before.Acting, before.Spent)
+	}
+
+	// The other is in charge for three seconds: three dollars, on its bill.
+	if err := one.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for away := time.Now().Add(3 * time.Second); time.Now().Before(away); time.Sleep(look) {
+		if until, err := two.Hold(ctx); err != nil || until.IsZero() {
+			t.Fatalf("the second could not hold the claim: %v", err)
+		}
+		if st := c.Step(ctx, time.Now()); st.Acting {
+			t.Fatal("the first acted while the second held the claim")
+		}
+	}
+	if err := two.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var after control.Status
+	until(t, c, "the first is in charge again", 3*time.Second, func(st control.Status) bool { after = st; return st.Acting })
+	if added := after.Spent - before.Spent; added > 1 {
+		t.Fatalf("$%.2f was spent before the first stood by and $%.2f at its first look back; the three seconds the other was in charge must not be on its bill", before.Spent, after.Spent)
+	}
+}
+
+// A bill that cannot be understood stops the autoscaler from acting: with
+// no bill there is no telling whether the cap was reached. It says so, and
+// it changes nothing until the file is put right or removed.
+func TestWithABillItCannotReadTheAutoscalerChangesNothing(t *testing.T) {
+	b := newBench(t)
+	dollarASecond(b)
+	b.opt.BillFile = filepath.Join(b.dir, "bill")
+	if err := os.WriteFile(b.opt.BillFile, []byte("not a bill"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b.start(t, "fake-2")
+	c := b.controller(t, nil, canned(t, oneAgent())) // no gateway lists the server, and an agent is waiting
+	st := c.Step(context.Background(), time.Now())
+	if !strings.Contains(st.Problem, "bill") || len(st.Steps) != 0 || process(t, b.pool, "fake-2") == 0 {
+		t.Fatalf("the look reports %q and took the steps %+v, want a problem with the bill and no step", st.Problem, st.Steps)
+	}
+	if err := os.Remove(b.opt.BillFile); err != nil {
+		t.Fatal(err)
+	}
+	if st := c.Step(context.Background(), time.Now()); st.Problem != "" || st.Spent != 0 {
+		t.Errorf("with the file removed the look reports %q and $%.2f, want no problem and a bill that starts at nothing", st.Problem, st.Spent)
+	}
+}
