@@ -1,6 +1,6 @@
 # Everyday commands. "make check" is what CI runs.
 
-.PHONY: build test test-redis redis redis-down lint verify verify-redis load scale scale-real model check run
+.PHONY: build test test-redis redis redis-down lint verify verify-redis load scale scale-real soak model check run
 
 build: ## Build both programs into bin/
 	go build -o bin/ ./cmd/...
@@ -36,6 +36,9 @@ scale: ## Compare the scaling rules on simulated load (docs/autoscaling.md)
 
 scale-real: ## Play the same load against the simulator and the real programs, and compare (six minutes)
 	SCALE_REAL=1 go test -count=1 -timeout 15m -v ./test/scale
+
+soak: ## Kill the autoscaler, the gateway and servers at random under load, and count the servers left behind (SOAK=8m by default)
+	SOAK=$${SOAK:-8m} go test -count=1 -timeout 0 -v -run TestNoServerIsLeftBehind ./test/scale
 
 model: ## Check the model of two gateways sharing slots, in every order of steps (needs Java)
 	scripts/model.sh

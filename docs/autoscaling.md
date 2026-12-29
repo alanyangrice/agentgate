@@ -59,6 +59,12 @@ All ten together, averaged over five seeds, three minutes to start a server, the
 
 No rule cut a reply, left a request unfinished, or left a server on after the work was over.
 
+The same numbers as a picture, with each rule that has a dial drawn at all five settings. It is the plan's cost-versus-wait chart. The time is the whole time a swarm request takes and not only its wait in line, because a server that is too full makes requests slower by reading conversations again before anyone waits. `go run ./cmd/scalesim -chart docs/autoscaling-cost.svg` draws it again.
+
+![What each scaling rule costs, against how long a swarm request takes](autoscaling-cost.svg)
+
+Read from the bottom left. The what-if rule and the reacting rule trade cost for time along their dials and end close together, near $88 to $91 and 20.6 s. The forecast starts where they end and its dial buys nothing more: from cheapest to fastest it costs $92 to $112 and a request takes 19.8 or 19.9 s at every setting. Keeping a spare, or never going below one server, moves the point to the right and not down.
+
 What the numbers say:
 
 - **The forecast is the default, by a small margin.** Against the best reacting rule it is 4% faster for 3% more money, and it reads a tenth of the tokens twice. Against Redshift's rule at its fastest it is 4% faster for 6% more. None of the three is better than another on both cost and time, so this is a choice of where to sit, and a reacting rule with a 3-second limit would be a defensible default too. The forecast was taken for the three reasons that follow.
@@ -195,7 +201,9 @@ The program is tested against a real gateway and real fake-server processes (`in
 
 `make verify` runs the real `autoscaler` program: with no server on, a request starts one server and is answered whole, and once the agent has gone quiet the server is drained, stopped, and no server process is left.
 
-Not tested yet: an autoscaler killed in mid-step, a week of running with no orphaned server (the plan's exit test), and anything on AWS.
+`make soak` kills the real autoscaler, the gateway and single servers at random while agents come and go, and counts the server processes from outside. It is described under "A long run with everything killed" below.
+
+Not tested yet: a run of days, an autoscaler killed in the instant between starting a server and writing it down (see the same section), and anything on AWS.
 
 ## What the model is and is not
 
@@ -246,3 +254,33 @@ Where they differ, and why:
 The comparison fails when the simulator is given a wrong picture. Each of these, alone, fails it on at least one of the two loads: a server that takes 13 or 20 seconds to start in place of 10, a quiet period of 30 seconds, an agent that counts for 60, a server with twice the memory, with 8 slots or with 2, replies written half again as fast, prompts read at a fifth of the speed, the rule that reacts to the wait, the forecast with a spare, and an autoscaler that looks every 5 seconds.
 
 What this does not show. The servers are fakes, so nothing here says the reading speed, the startup time or the memory of a GPU is right. Only the default rule and setting were played, on two loads of six and eight agents and four to five minutes. There is one gateway and no person among the agents. The parts of the gateway's line that the simulator leaves out (a small request's head start, promoting a request that has waited long) are switched off in the gateway's config for the run. The run takes six minutes, so it is not part of `make check` or of the build on GitHub.
+
+## A long run with everything killed
+
+The plan's exit test for autoscaling is a week with no orphaned server: no server that is running, and paid for, with nobody to stop it. A week was not run. What was run is the same question made short, with `make soak` (`test/scale/soak_test.go`).
+
+Agents arrive in waves of one to ten, with silences of up to twelve seconds between waves, some long enough for every server to be stopped and some not. Every time is short, so that minutes hold what weeks would: a server starts in one second, an agent counts for four, the quiet period is three seconds and the autoscaler looks four times a second. Every one to five seconds something is killed with `kill -9`, which gives a program no chance to tidy up: the autoscaler (half of the time; it is started again within a second and a half), one server, as a machine that is lost (three times in ten), or the gateway (two in ten, started again the same way).
+
+The servers are counted five times a second from outside, with `ps`, the way a bill counts machines and not the way the autoscaler reports itself. Three promises are held:
+
+| Promise | How it is checked |
+| --- | --- |
+| Never more than three servers | The count of server processes at every look |
+| No server the autoscaler has no record of | Every server process has its number in the autoscaler's directory within three seconds of being seen |
+| Nothing is left on when the work is over | After the last wave nothing more is killed, and within 37 seconds no server process is running and no record is left |
+
+What it found:
+
+| Run | The autoscaler killed | A server killed | The gateway killed | Servers started | Most at once | Left behind |
+| --- | --- | --- | --- | --- | --- | --- |
+| 7.5 minutes | 57 times | 39 | 26 | 62 | 3 | none |
+| 25 minutes | 201 times | 121 | 90 | 185 | 3 | none |
+
+Broken on purpose, the run fails each time. With the record of a server written one second after its start, an autoscaler killed in that second leaves a server nobody knows, and the run reports it at 63 seconds. With a drained server never stopped, two servers are still on 37 seconds after the work ended. With one server more than the limit allowed, four are counted at once in the first second.
+
+What this does not show:
+
+- **Not a week.** Anything that goes wrong only with time (a disk that fills, a number that wraps, a record that goes stale over days) is not covered. The 247 server starts of the two runs are about what a real swarm would make in weeks, and that is all the two have in common.
+- **The one known way to leave a server behind was not hit.** An autoscaler killed in the instant between starting a server's process and writing its number down leaves an orphan (open question 20). Here that instant is well under a millisecond, and no kill landed in it. With the instant made a second long, the run found the orphan in about a minute. On a cloud the instant is the length of the call that starts a machine, so the fix there is to tag the machine in that same call and list by tag.
+- **One autoscaler, one gateway, fake servers.** Two autoscalers handing over under kills, and a second gateway, were not in this run.
+

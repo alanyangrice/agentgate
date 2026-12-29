@@ -55,6 +55,7 @@ The keys in `config.example.yaml` are for local use only. For real keys, copy th
 | `make load` | Starts the real programs and runs a k6 load test against them: 20 agents and one person. The first run builds k6, which takes a minute or two. `scripts/local.sh` lists the settings that give it another shape, for comparing routing settings |
 | `make scale` | Plays ten simulated loads against each scaling rule and prints what each cost and how long requests took. Starts nothing |
 | `make scale-real` | Plays two loads against the simulator and against the real gateway, autoscaler and fake servers, request for request, and fails where the two differ. Takes six minutes |
+| `make soak` | Kills the autoscaler, the gateway and servers at random under load and counts the servers from outside. Fails if one is left running with nobody to stop it. Eight minutes, or `SOAK=1h make soak` |
 | `make lint` | Formatting, `go vet` and golangci-lint |
 | `make check` | All of the above, as CI runs them |
 | `make model` | Checks the model of two gateways sharing slots, in every order of events. Needs Java, and downloads the TLA+ checker once. About half a minute |
