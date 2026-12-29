@@ -450,6 +450,16 @@ What stands in for a cloud here: a group of fake server processes with the cloud
 
 On a real cloud "turns itself off" has a trap that the fake server cannot show. An Azure machine shut down from inside is "stopped" and still billed. Only deallocating it ends the bill, so there the server must ask Azure to deallocate it, using the machine's own identity. On AWS an instance set to stop or terminate on shutdown ends its bill when the system halts. Open question 24 has the choices and their alternatives.
 
+**32. The dashboards read what the debug pages read, and Prometheus finds the model servers through the gateway.** A dashboard is drawn by Prometheus, which collects each program's `/metrics` page every five seconds, and Grafana, which draws what Prometheus kept (`docs/monitoring.md`). Three choices shape what the programs report.
+
+*The state of things is read when the page is asked for.* How many requests wait, which servers are in which state, how full each one is, what the autoscaler wants and what it has spent are not counted as things happen. Each `/metrics` page reads them from the same place its debug page does: the waiting line's snapshot, the server list, the autoscaler's last look. A counter that is raised and lowered in the code has to be kept right at every place a request can end, and a missed one shows a slot as held for ever. A number that is read cannot drift from the truth, the dashboard cannot disagree with `/debug/admission`, and a server that has gone leaves the page instead of standing there at its last value. A state with no server in it is still reported, as 0, because an alert for "no server is serving" has to read a 0. A number that is missing never fires it.
+
+*The gateway tells Prometheus where the model servers are.* The autoscaler starts and stops them, so their addresses cannot be written into a config file. The gateway knows each one from its heartbeats, and `GET /debug/targets` serves that list in the form Prometheus asks for. A server that stops leaves the list when it leaves the gateway's, and Prometheus stops asking it. With a fixed list, every stopped server would show as broken.
+
+*The fake model server reports under vLLM's names.* `vllm:num_requests_running`, `vllm:kv_cache_usage_perc` and the others, as vLLM v0.36.0 spells them. A dashboard built against the fake servers then shows the same panels on a real one. The numbers of the GPU itself come from NVIDIA's exporter beside each real server. There is none beside a fake one, so those four panels are empty until the first real GPU.
+
+The bill is kept by cloud as well as in total, in the same file, because "what has Azure cost" would otherwise have to be worked out from prices and server states that Prometheus sampled, and would drift from the bill the spending cap goes by. The alerts are Prometheus rules, each held to its limit by a test just under and just over it. Open questions 25 and 26 have the alternatives.
+
 ## What the skeleton does not do
 
 These are deliberate gaps, each owned by one of the next pieces.
@@ -488,7 +498,9 @@ These are deliberate gaps, each owned by one of the next pieces.
 | A server in a dear cloud when every allowed server is running | It stays. The move back starts the cheap server first, and at the limit there is no room for one more (note 30) | Open question 23 |
 | A cut-off server on Azure turning itself off | The fake server exits. A real Azure machine must ask to be deallocated or it is still billed (note 31) | Phase 2 (open question 24) |
 | The bill of two autoscalers on two machines | The bill is a file, so both must see the same folder (note 30) | Open question 23 |
-| Prometheus and Grafana containers, dashboards | `/metrics` only | Not assigned yet |
+| Sending an alert to someone | The alerts show on the dashboard and on Prometheus's own page. Nothing sends them (note 32) | Open question 26 |
+| Dashboards on Kubernetes | The chart starts no Prometheus or Grafana. They run beside the local programs only (`docs/monitoring.md`) | Open question 25 |
+| The numbers of a real GPU | The panels and the job that collects them are written from NVIDIA's documented names and have never met a GPU | Phase 2 |
 
 ## Who owns what
 
@@ -505,12 +517,13 @@ Three pieces are built next, in parallel. Each has its own folders, so they shou
 | Two clouds | `internal/link`, `cmd/link`, `internal/autoscale/clouds.go`, `cmd/autoscaler/clouds.go`, `test/failure/two_clouds_test.go` | `link.Link` holds what passes for a set time in each direction and can be cut. `autoscale.Cloud` and `Closures` for where the next server starts, `pool.Local.InClouds` for two groups of fake servers, `registry.Live.Silent` for a try whose server has stopped being heard. `make load` with `LOAD_FAR` and six checks of `make verify` run model servers behind the link |
 | The second gateway (phase 3) | `internal/frontdoor`, `cmd/frontdoor`, `formal/`, `scripts/model.sh` | `frontdoor.New` and its `-gateways` list for what stands in front, `formal/Slots.tla` and `make model` for the rules two gateways share slots by |
 | Kubernetes (phase 5) | `deploy/`, `scripts/k8s.sh`, `.github/workflows/k8s.yml`, `internal/gateway/stop.go`, `docs/kubernetes.md` | The chart's `values.yaml` for every setting, `gateway.Stoppable` for what a gateway does when told to stop, `registry.Announce` for where heartbeats go, `make k8s-verify` for the checks |
+| Dashboards and alerts | `deploy/monitoring`, `scripts/monitoring.sh`, `test/monitoring`, `internal/metrics/state.go`, `internal/fakeserver/metrics.go`, `internal/autoscale/control/metrics.go`, `docs/monitoring.md` | `metrics.State` for what the gateway's page reads at the moment it is asked for, `GET /debug/targets` for where Prometheus finds the model servers, `Controller.Metrics` for the autoscaler's page, `make dashboards-verify` for the checks |
 
 Shared contracts. A change to any of these changes what the other pieces rely on, so it goes in its own small pull request first:
 
 - `internal/core` (Source, Priority, Server, and the types of their names: `ServerID`, `SourceName`, `CloudName`)
 - `internal/admission/admission.go` (the interface, and `RequestID`, `LeaseID`, `GatewayID`) and `admissiontest` (what it promises)
 - `internal/openai` (the wire format, which is also the contract between the gateway and any model server)
-- `internal/metrics` (metric names)
+- `internal/metrics` (metric names), and with them the autoscaler's in `internal/autoscale/control/metrics.go` and the fake server's in `internal/fakeserver/metrics.go`. The dashboards and alerts in `deploy/monitoring` read them by name, and a name that changes leaves a panel empty without an error. `make dashboards-verify` is what notices
 
 Files more than one piece will need to edit: `cmd/gateway/main.go`, `internal/config`, and `admissiontest/suite.go` when new promises such as priorities are added. Keep edits there small.
