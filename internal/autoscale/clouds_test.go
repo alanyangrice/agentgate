@@ -62,14 +62,59 @@ func TestACloudThatIsClosedIsPassedOver(t *testing.T) {
 	if got, want := steps(Reconcile(cfg, servers, spare(cfg, 1), t0)), []string{"start east-1"}; !slices.Equal(got, want) {
 		t.Errorf("with the cheap cloud closed the steps are %v, want %v", got, want)
 	}
-	// With every cloud closed there is nowhere to start one. Nothing is
-	// asked for, and the next look tries again.
-	servers[0].Closed = true
-	if got := Reconcile(cfg, servers, spare(cfg, 2), t0); len(got) != 0 {
-		t.Errorf("with every cloud closed the steps are %v, want none", steps(got))
+	// The open cloud has one server to give. A second server has nowhere
+	// else to go, so it is started in the closed cloud: leaving that alone
+	// would only keep the agents waiting.
+	if got, want := steps(Reconcile(cfg, servers, spare(cfg, 2), t0)), []string{"start east-1", "start west-1"}; !slices.Equal(got, want) {
+		t.Errorf("with the cheap cloud closed and two servers wanted the steps are %v, want %v", got, want)
 	}
-	// A server that runs in a closed cloud is not touched by that.
-	servers = []Server{closed(in("west", 1, Ready)), in("east", 1, Stopped)}
+}
+
+// When every cloud is closed, a server that is needed is still started: in
+// the cloud that may be tried again soonest, which failed the fewest times
+// in a row or longest ago. The case this is for: the cheap cloud has had no
+// machine for hours, and the one server in the dear cloud hangs. The dear
+// cloud could give another at once.
+func TestWithEveryCloudClosedAServerIsStartedInTheOneThatReopensSoonest(t *testing.T) {
+	cfg := twoClouds(t)
+	closed := func(s Server, reopens time.Duration) Server {
+		s.Closed, s.Reopens = true, t0.Add(reopens)
+		return s
+	}
+	servers := []Server{
+		closed(in("east", 1, Stopped), time.Minute), closed(in("east", 2, Stopped), time.Minute),
+		closed(in("west", 1, Stopped), 32*time.Minute), closed(in("west", 2, Stopped), 32*time.Minute),
+	}
+	for want, expect := range map[int][]string{
+		1: {"start east-1"},
+		3: {"start east-1", "start east-2", "start west-1"},
+	} {
+		if got := steps(Reconcile(cfg, servers, spare(cfg, want), t0)); !slices.Equal(got, expect) {
+			t.Errorf("for %d servers with every cloud closed the steps are %v, want %v", want, got, expect)
+		}
+	}
+	if next, ok := Next(cfg, servers); !ok || next.ID != "east-1" {
+		t.Errorf("the next start would go to %q (%v), want east-1", next.ID, ok)
+	}
+	// Closed until the same moment, the cheaper cloud comes first.
+	for i := range servers {
+		servers[i].Reopens = t0.Add(time.Minute)
+	}
+	if got, want := steps(Reconcile(cfg, servers, spare(cfg, 1), t0)), []string{"start west-1"}; !slices.Equal(got, want) {
+		t.Errorf("with both clouds closed until the same moment the steps are %v, want %v", got, want)
+	}
+	// A dear server that runs is not replaced in a closed cloud: the move
+	// back is not a need, and it waits until the cheap cloud is open.
+	servers = []Server{in("east", 1, Ready), closed(in("east", 2, Stopped), time.Minute), closed(in("west", 1, Stopped), time.Minute)}
+	if got := Reconcile(cfg, servers, spare(cfg, 1), t0); len(got) != 0 {
+		t.Errorf("with the cheap cloud closed and enough servers on, the steps are %v, want none", steps(got))
+	}
+}
+
+func TestAServerThatRunsInAClosedCloudIsLeftAlone(t *testing.T) {
+	cfg := twoClouds(t)
+	closed := func(s Server) Server { s.Closed = true; return s }
+	servers := []Server{closed(in("west", 1, Ready)), in("east", 1, Stopped)}
 	if got := Reconcile(cfg, servers, spare(cfg, 1), t0); len(got) != 0 {
 		t.Errorf("a ready server whose cloud is closed got the steps %v, want none", steps(got))
 	}
@@ -191,9 +236,15 @@ func TestNextIsTheServerAStartWouldGoTo(t *testing.T) {
 	if next, ok := Next(cfg, servers); !ok || next.ID != "east-1" {
 		t.Errorf("with west closed, next is %q (%v), want east-1", next.ID, ok)
 	}
+	// With no stopped server in an open cloud, the next start goes to the
+	// closed one.
 	servers[0].State = Ready
+	if next, ok := Next(cfg, servers); !ok || next.ID != "west-2" {
+		t.Errorf("with no stopped server in an open cloud, next is %q (%v), want west-2", next.ID, ok)
+	}
+	servers[2].State = Ready
 	if next, ok := Next(cfg, servers); ok {
-		t.Errorf("with no stopped server in an open cloud, next is %q, want none", next.ID)
+		t.Errorf("with no server stopped, next is %q, want none", next.ID)
 	}
 }
 

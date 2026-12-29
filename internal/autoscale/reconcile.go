@@ -66,7 +66,8 @@ type Action struct {
 // More servers: a draining server is resumed before a stopped one is
 // started, because it is already paid for and still holds its agents'
 // conversations. A stopped server is started in the cheapest cloud that is
-// not closed (clouds.go).
+// not closed, and in a closed one only when no open cloud has a server
+// left to give (clouds.go).
 //
 // Fewer servers: a server that is still starting is stopped first, because
 // it holds nothing. Then the ready server that costs the most is drained,
@@ -121,9 +122,9 @@ func Reconcile(cfg Config, servers []Server, d Decision, now time.Time) []Action
 			out = append(out, Action{Stop, s.ID})
 		}
 	}
-	startOrder(cfg, stopped)
+	toStart(cfg, stopped)
 	for _, s := range stopped {
-		if more > 0 && !s.Closed {
+		if more > 0 {
 			out = append(out, Action{Start, s.ID})
 			more--
 		}

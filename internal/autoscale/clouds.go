@@ -17,7 +17,8 @@ import (
 //
 //   - A server is started in the cheapest cloud that is open. A cloud that
 //     is closed is passed over, so when AWS has no GPUs the next start goes
-//     to Azure at once.
+//     to Azure at once. Only when no open cloud has a server left to give
+//     is one started in a closed cloud.
 //   - The first server to go is the one that costs the most.
 //   - A server left running in a dear cloud is moved back when a cheaper
 //     cloud opens again: one server is started in the cheaper cloud, and
@@ -58,20 +59,42 @@ func startOrder(cfg Config, stopped []Server) {
 	})
 }
 
+// toStart puts stopped servers in the order they are started in. Those in
+// open clouds come first, as startOrder has them. Those in closed clouds
+// come after: a cloud is left alone so that the next server starts in
+// another, and once no other cloud has a server left to give, leaving it
+// alone only keeps the agents waiting. Among closed clouds the one that
+// may be tried again soonest comes first. It failed the fewest times in a
+// row, or longest ago.
+func toStart(cfg Config, stopped []Server) {
+	startOrder(cfg, stopped)
+	slices.SortStableFunc(stopped, func(a, b Server) int {
+		switch {
+		case !a.Closed && !b.Closed:
+			return 0
+		case !a.Closed:
+			return -1
+		case !b.Closed:
+			return 1
+		}
+		return a.Reopens.Compare(b.Reopens)
+	})
+}
+
 // Next is the server that would be started first if one more were wanted
 // now. The caller uses it to tell a rule how long that start is expected to
-// take. ok is false when no stopped server is in an open cloud.
+// take. ok is false when no server is stopped.
 func Next(cfg Config, servers []Server) (next Server, ok bool) {
 	var stopped []Server
 	for _, s := range servers {
-		if s.State == Stopped && !s.Closed {
+		if s.State == Stopped {
 			stopped = append(stopped, s)
 		}
 	}
 	if len(stopped) == 0 {
 		return Server{}, false
 	}
-	startOrder(cfg, stopped)
+	toStart(cfg, stopped)
 	return stopped[0], true
 }
 

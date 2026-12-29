@@ -550,7 +550,7 @@ func (w *world) observe() autoscale.Observation {
 			obs.Spent += autoscale.Dollars(w.billed[s.in.Name].Hours()) * s.in.PricePerHour
 		}
 		obs.Servers = append(obs.Servers, autoscale.Server{
-			ID: s.id, Cloud: s.in.Name, Closed: w.closed.Closed(s.in.Name, w.now),
+			ID: s.id, Cloud: s.in.Name, Closed: w.closed.Closed(s.in.Name, w.now), Reopens: w.closed.Until(s.in.Name),
 			State: s.state, Since: s.since, Busy: s.busy, Held: s.held, Cached: s.cached,
 		})
 	}

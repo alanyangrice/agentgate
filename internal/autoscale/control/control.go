@@ -288,7 +288,7 @@ func (c *Controller) step(ctx context.Context, now time.Time) Status {
 			// A server that was serving when it died is another matter.
 			// That says nothing against its cloud, and it is started
 			// again at once.
-			c.log.Warn("a model server that no gateway listed has gone away; leaving its cloud alone for a while", "server", s.ID, "cloud", s.Cloud)
+			c.log.Warn("a model server that no gateway listed has gone away; that counts against its cloud as a start that failed", "server", s.ID, "cloud", s.Cloud)
 			c.failed(s.Cloud, now)
 		}
 		if !known || old.state != s.State {
@@ -363,6 +363,7 @@ func (c *Controller) step(ctx context.Context, now time.Time) Status {
 	}
 	for i := range obs.Servers {
 		obs.Servers[i].Closed = c.closed.Closed(obs.Servers[i].Cloud, now)
+		obs.Servers[i].Reopens = c.closed.Until(obs.Servers[i].Cloud)
 	}
 	spent, err := c.charge(obs.Servers, now)
 	if err != nil {
