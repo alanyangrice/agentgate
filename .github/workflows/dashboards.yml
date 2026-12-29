@@ -1,0 +1,41 @@
+name: Dashboards
+
+# Runs the real programs with Prometheus and Grafana beside them, and
+# checks from outside that every panel draws something and every alert
+# goes off (docs/monitoring.md). It is its own workflow so that the
+# quicker checks in ci.yml do not wait for the two images to be pulled.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      # With Redis the two gateways share their slot counts, and the
+      # panel that says whether Redis answers has something to draw.
+      redis:
+        image: redis:8
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
+    env:
+      REDIS_URL: redis://localhost:6379/0
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      # GitHub's Linux machines come with Docker and Compose.
+      - name: Verify the dashboards and the alerts
+        run: make dashboards-verify
