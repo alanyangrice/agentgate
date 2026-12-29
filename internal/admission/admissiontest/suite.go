@@ -207,8 +207,11 @@ func Run(t *testing.T, newAdmitter Factory) {
 		// That alone refuses nothing.
 		unanswered(t, "while the server is listed", second, 600*time.Millisecond)
 
+		// The time is taken before the list changes, so that the line's
+		// own count of the wait can only start later than this one.
+		gone := time.Now()
 		list.set()
-		refused(t, "after the last server left", second, time.Now(), p.WaitForServer)
+		refused(t, "after the last server left", second, gone, p.WaitForServer)
 		waitFor(t, a, func(s admission.Snapshot) bool { return s.Waiting == 0 })
 		running.Release(admission.Result{Outcome: admission.ServerFailed})
 	})
@@ -271,8 +274,35 @@ func Run(t *testing.T, newAdmitter Factory) {
 
 		// The limit is for every request with no server to wait for,
 		// not only when the whole list is empty.
+		gone := time.Now()
 		list.set(small)
-		refused(t, "after the large server left", stranded, time.Now(), p.WaitForServer)
+		refused(t, "after the large server left", stranded, gone, p.WaitForServer)
+		running.Release(admission.Result{Outcome: admission.ServerFailed})
+	})
+
+	t.Run("the wait starts again when the only server large enough comes back", func(t *testing.T) {
+		p := policy
+		p.WaitForServer = 400 * time.Millisecond
+		list := &listing{}
+		list.set(large, small)
+		a := buildOn(t, list, p)
+		running := admit(t, a, req("running", 5_000))
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		stranded := admitAsyncCtx(ctx, a, req("stranded", 5_000))
+		waitFor(t, a, func(s admission.Snapshot) bool { return s.Waiting == 1 })
+
+		list.set(small)
+		unanswered(t, "while its server is away the first time", stranded, 250*time.Millisecond)
+		list.set(large, small)
+		unanswered(t, "while its server is back and busy", stranded, 300*time.Millisecond)
+
+		// 250 ms were spent the first time. They do not count now: a
+		// server that keeps coming back would otherwise use the wait up
+		// in pieces, and the request would be refused the moment it left.
+		gone := time.Now()
+		list.set(small)
+		refused(t, "after the large server left again", stranded, gone, p.WaitForServer)
 		running.Release(admission.Result{Outcome: admission.ServerFailed})
 	})
 

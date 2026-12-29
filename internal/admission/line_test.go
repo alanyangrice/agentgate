@@ -540,20 +540,6 @@ var (
 	smallServer = core.Server{ID: "small", URL: "http://small", Slots: 1, CacheTokens: 1_000}
 )
 
-// stranding returns a line where one large request runs on the large
-// server and another waits for it, and the answer the waiting one gets.
-func stranding(t *testing.T, reg *listing, wait time.Duration) (*admission.Line, admission.Lease, <-chan answer) {
-	t.Helper()
-	reg.set(largeServer, smallServer)
-	line := admission.NewMemory(reg, admission.Policy{ReplyReserveTokens: 100, Headroom: 0.1, WaitForServer: wait})
-	t.Cleanup(func() { _ = line.Close() })
-	running, err := line.Admit(context.Background(), admission.Request{ID: "running", Attempt: 1, PromptTokens: 5_000})
-	if err != nil || running.Server().ID != largeServer.ID {
-		t.Fatalf("the first large request: lease %v, error %v; want it on the large server", running, err)
-	}
-	return line, running, queueSized(t, line, "large", 5_000, 1)
-}
-
 // served fails the test unless the request is given a server within d.
 func served(t *testing.T, what string, got <-chan answer, d time.Duration) {
 	t.Helper()
@@ -565,22 +551,6 @@ func served(t *testing.T, what string, got <-chan answer, d time.Duration) {
 	case <-time.After(d):
 		t.Fatalf("%s: still waiting after %v, want it served", what, d)
 	}
-}
-
-func TestTheWaitStartsAgainWhenTheOnlyServerLargeEnoughComesBack(t *testing.T) {
-	reg := &listing{}
-	_, running, large := stranding(t, reg, 400*time.Millisecond)
-
-	reg.set(smallServer)
-	unanswered(t, "while its server is away the first time", large, 250*time.Millisecond)
-	reg.set(largeServer, smallServer)
-	unanswered(t, "while its server is back and busy", large, 300*time.Millisecond)
-
-	reg.set(smallServer)
-	gone := time.Now()
-	// 250 ms were spent the first time. They do not count now.
-	refused(t, "after the large server left again", large, gone, 400*time.Millisecond)
-	running.Release(admission.Result{Outcome: admission.ServerFailed})
 }
 
 // ask is queueSized for a request from the given source. With waiting
