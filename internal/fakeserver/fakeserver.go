@@ -214,6 +214,13 @@ func (s *Server) Draining() bool {
 	return s.draining
 }
 
+// Drain starts a drain, as PUT /fake/drain does.
+func (s *Server) Drain() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.draining = true
+}
+
 // handleDrain starts a drain, or with false calls it off.
 func (s *Server) handleDrain(w http.ResponseWriter, r *http.Request) {
 	var body struct {

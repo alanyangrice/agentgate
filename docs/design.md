@@ -327,7 +327,7 @@ A reply that has its `[DONE]` is whole. If the gateway dies in the moment after,
 
 Fifteen seconds is the default lease, and that is the reason for the number. With Redis, a frozen gateway's slots stay booked for one lease, so a reply ended sooner and asked for again would only wait in the other gateway's line for the rest of it. Without Redis the other gateway would start it at once, on servers that are still writing the frozen gateway's replies. Reasoned, not measured, and the gateway itself gives a silent model server thirty seconds (`stall_timeout`).
 
-*A planned restart costs no client an error.* A gateway that is told to stop (`SIGTERM`) closes its door to new connections and finishes the replies it has begun, for up to 30 seconds. The front door sees the closed door, sends new requests to the other gateway, and moves the requests that were still waiting in the stopping gateway's line, which have been sent nothing. So the gateways can be upgraded one at a time while agents run. Without the front door the waiting requests are not so lucky (see the table of gaps).
+*A planned restart costs no client an error.* A gateway that is told to stop (`SIGTERM`) answers its health check with `503` and finishes what it has (note 28). The front door sees the refused checks, sends new requests to the other gateway, and moves the requests that were still waiting in the stopping gateway's line, which have been sent nothing. So the gateways can be upgraded one at a time while agents run. Without the front door the waiting requests stay where they are, and the stopping gateway serves them before it leaves.
 
 *When the first gateway comes back* it is used again after three good checks, about three seconds. Replies running through the second gateway finish there, and new requests go to the first. The front door goes back, and does not stay where it is, because every client has its own front door and they do not talk to each other. A fixed order is what makes them all pick the same gateway. If each stayed with whichever gateway it last used, a laptop and a swarm that saw the failure at different moments would end up on different gateways for good, which is the case this note sets out to avoid.
 
@@ -377,6 +377,55 @@ The model leaves out tokens (a reply may grow past its reservation on purpose, s
 
 It also assumes that a call to Redis which fails has either run by then or never will. A call that timed out can in fact still run in Redis later, after newer ones. The review added that step to a copy of the model, and `InStep` then breaks in 11 steps: a call fails, the gateway finds Redis again and takes a slot, and then the old call runs and leaves Redis with an empty list for a gateway that holds one. The harm ends at that gateway's next call, which sends its whole list, so it is the size of "Redis forgets" above. It could not be produced on a real Redis. So `InStep` holds always, if a failed call does not run late. The skill in `.claude/skills/check-slot-model` says when the model must change with the code, and how to tell a real finding from a mistake in the model.
 
+**27. A heartbeat goes to every gateway its name stands for.** A model server is given a gateway's address, such as `http://gateway-pods:8080`. That name can stand for more than one gateway: on Kubernetes, for a moment during every upgrade, the old gateway and the new one both run. A program that sends to a name normally opens one connection and keeps it, so every heartbeat would reach the same one gateway, and the other would list no servers. It is like posting a notice to "the office" and having it pinned in one of two rooms.
+
+So once every heartbeat interval the model server looks the name up, and keeps one sender going for each address the lookup returns (`registry.Announce`). A gateway that appears is told within an interval. One that leaves the list is no longer written to. If the lookup itself fails, the senders carry on as they are, so that a hiccup of the name service does not take every server off every gateway's list. A plain address such as `http://localhost:8080` is one name with one address behind it, so nothing changes there, and `-register a,b` (note 24) still names two.
+
+Each sender still asks for the gateway by its name, and only its connection goes to its one address. The first version put the address into the request in place of the name. That works inside a cluster, and breaks the day the gateway is reached over `https`: the gateway's certificate is made out to its name, so a request for `https://10.0.0.7` is refused, and with it the heartbeat that carries the server key. A proxy in front of the gateways that tells sites apart by name would be lost in the same way. The review found it with a stand-in gateway whose certificate names only `gateway.test`. It is like a courier sent to "Dr. Lee, room 4": the room number says which door, and the name is still what is checked at the door.
+
+The other ways considered. *Ask Kubernetes for the list of gateway pods*: exact and immediate, and it would put a Kubernetes client and its permissions into the model server, which a vLLM sidecar on a plain machine does not have. *Keep the list of servers in Redis for every gateway to read*: rejected in note 24, because a Redis outage would take the list with it. *Have the gateways pass heartbeats on to each other*: a new link between gateways with its own ways to fail. A name lookup works the same on a laptop, on Kubernetes and on plain machines with a DNS name.
+
+A name can also list an address where no gateway listens. On a Mac `localhost` stands for `127.0.0.1` and `::1`, and a gateway told to listen on `127.0.0.1` only is not behind the second. The sender for that address logs one warning and keeps trying, which costs a refused connection per interval and nothing else.
+
+Its limit: the list is as fresh as the name service. Kubernetes' own DNS answers for its Services without caching, so a new gateway is found within a second there. A DNS that caches for 30 seconds would delay it by that long (open question 21).
+
+**28. A program told to stop finishes what it has.** `SIGTERM` is the polite request to stop. Ctrl-C sends its cousin, and a process manager or Kubernetes sends it before every upgrade, so it happens far more often than a crash. A program that treats it as a crash turns every upgrade into a small outage.
+
+*The gateway* used to close its door at once and give running replies 30 seconds. Closing the door also shut out the heartbeats, so three seconds later the gateway had dropped every model server, and the requests in its line waited for nothing until the 30 seconds were over and were answered `500`. Now a gateway that is told to stop (`gateway.Stoppable`, in `internal/gateway/stop.go`):
+
+- answers `/healthz` with `503`, which tells a front door or Kubernetes to send it nothing new,
+- adds `Connection: close` to every answer, so that a client which keeps its connection open makes its next request on a new one, and that one is led to another gateway,
+- keeps taking heartbeats and keeps serving: the replies it is writing and every request in its line,
+- still takes new requests for a short handover (`shutdown_handover`, 5 seconds by default), because a front door needs a moment to see the failed checks,
+- after the handover serves no new connection: a chat request on one is refused with `503` and `Retry-After`. A connection that was already open may bring one last request,
+- and leaves as soon as no chat request is left, or when `shutdown_timeout` is over (30 seconds by default, counted from the signal; replies still running then are cut). A second signal ends it at once.
+
+It is a shop at closing time: the sign is turned to closed and the last people through the door are still let in, then the door is locked, and everyone inside is served, which needs the tills to stay on.
+
+The locked door is what makes it sure to end. The first version never locked it: "the sign says closed" was taken to mean nobody new comes. That holds for a front door and for Kubernetes, which read the sign. A client that sends straight to a gateway reads no sign. The review ran six such clients against one gateway and told it to stop: it served 71 more requests, never emptied, and at the 30 seconds cut the replies that had begun a moment before. With the door locked the same run ends 6.9 seconds after the signal, the handover and one reply of two seconds, and no reply is cut.
+
+Two details of the lock were settled by measuring.
+
+*Why a handover at all.* Refusing at once would be simpler. It would hand an error to every client whose request the front door passes on in the two seconds before it has noticed: the front door passes a `503` answer on as it is, and moves a request only when the gateway cannot be reached. On Kubernetes the handover is the moment the cluster needs to stop sending requests to a pod that is going away (note 29).
+
+*Why a connection that is already open gets one last request.* Refusing by the clock alone failed 3 of 135 requests in the cluster's check of a replacement under load. An agent that was reading a long reply when the gateway was told to stop could not be asked to close its connection, because that reply's headers had been sent before. Its next request arrives on the same connection, after the handover, at the old gateway. Refusing it would punish a client for doing nothing wrong. So the rule is by connection: one opened after the handover is refused, and one opened before brings one more request, which is answered with `Connection: close`. No more requests can arrive than there are such connections, so the gateway still ends.
+
+*The fake model server* used to exit at once and cut its replies, which the gateway then had to carry on elsewhere (note 19). Now it drains itself (note 22): its next heartbeats say `draining`, the gateway sends it nothing new, and it exits when its last reply is done. How long that may take is decided by whoever told it to stop. A real vLLM server will need the same, done by the program beside it that sends its heartbeats.
+
+Both are checked on the real programs in `make verify`, and each check was seen to fail with the change taken out.
+
+**29. On Kubernetes the cluster keeps the programs running, and the gateway still decides what they do.** `deploy/chart` describes the gateway, Redis and the fake model servers to Kubernetes, and `docs/kubernetes.md` explains each part. The division of work:
+
+| Kubernetes does | The gateway still does |
+| --- | --- |
+| Starts each program, and starts it again when it dies or hangs | Notices within 3 seconds that a model server is gone (note 15), because requests are being sent there |
+| Gives the gateway one address that survives its replacement | Picks the model server for each request (note 16). There is no Kubernetes Service in front of the model servers, because a Service would pick one at random |
+| Replaces the gateway with a new version: new one first, old one told to stop | Finishes what the old one has (note 28), and keeps two gateways from overfilling a server meanwhile (note 25) |
+| Starts a replacement for a model server that died | Finishes the reply that server was writing (note 19) |
+| Changes the number of model servers, through KEDA | Reports the numbers that is decided from (note 23), and holds a request in line while the first server starts (note 18) |
+
+One gateway pod runs, and a rolling update starts the new one before the old one is told to stop. With 20 agents sending requests through that swap, no request fails (`make k8s-verify`). The first measurement, before notes 27 and 28, lost 456 of 583 requests. Why one pod and not the standby and front door of note 24 is open question 21, and the scaling rule is open question 22.
+
 ## What the skeleton does not do
 
 These are deliberate gaps, each owned by one of the next pieces.
@@ -402,7 +451,10 @@ These are deliberate gaps, each owned by one of the next pieces.
 | The reading speed of a server | One number in the config for all servers | Phase 2 benchmarks (open question 11) |
 | Idempotency keys | No key is read. The gateway's own retries never run twice (note 13) | Open question 4 |
 | A model server whose machine vanishes without closing its connections | Cannot be staged on one laptop. `kill -9` still lets the kernel close them | Phase 2 |
-| A gateway told to stop, with no front door | The replies it has begun finish. A stopping gateway takes no heartbeats, so `drop_after` (3 seconds) later it lists no model server. A request still waiting in its line by then is held until the 30 seconds are over and answered `500`. With the front door the waiting requests move to the other gateway at once (note 24) | Not assigned yet |
+| A reply that outlasts `shutdown_timeout` when its gateway is told to stop | Cut when the time is up, with no closing event: 30 seconds by default, a little under 15 minutes in the Kubernetes chart (note 28). The gateway could end it with the error event first, so that an agent can tell a cut from a hang | Not assigned yet |
+| A client that sends straight to a gateway told to stop, with no front door | Served for the handover (5 seconds by default), then refused with `503` and `Retry-After` until the gateway has left. The client has to send the request again (note 28) | Phase 2, with real OpenCode |
+| A gateway that crashes on Kubernetes | Started again in about six seconds. Requests sent in between are refused, and the replies that were running are cut. The standby gateway and the front door are not in the chart | Open question 21 |
+| How many model servers run on Kubernetes | KEDA, from two numbers of the gateway's report, or our autoscaler. Not both, and not yet compared on the same load | Open question 22 |
 | A client that cannot run the front door | A phone has nowhere to run it, so it is given one gateway's address and has no second one. One name for several machines on the private network (Tailscale Services) could do it and cannot be tried on one laptop | Phase 2 (open question 18) |
 | The front door with real OpenCode | Checked with `curl` and the load test only. That OpenCode sends a request again after the error event is still unchecked (note 7) | Phase 2 |
 | A reply cut off because its gateway died | Ended with the error event, and the client must ask again. Only a model server's death is hidden by carrying the reply on (note 19) | Open question 18 |
@@ -425,6 +477,7 @@ Three pieces are built next, in parallel. Each has its own folders, so they shou
 | Autoscaling (phase 4) | `internal/autoscale`, `cmd/scalesim`, `cmd/autoscaler`, `test/scale` | `autoscale.Decide` and `autoscale.Reconcile` for the decision, `sim.Run` to try a rule on simulated load, `control.Controller.Step` for one look at the real programs, `pool.Local` for the servers and `leader.Lease` for which autoscaler acts. `docs/autoscaling.md` has the design and the measurements |
 | The link between two clouds | `internal/link`, `cmd/link` | `link.Link` holds what passes for a set time in each direction and can be cut. `make load` with `LOAD_FAR` and one check of `make verify` run model servers behind it |
 | The second gateway (phase 3) | `internal/frontdoor`, `cmd/frontdoor`, `formal/`, `scripts/model.sh` | `frontdoor.New` and its `-gateways` list for what stands in front, `formal/Slots.tla` and `make model` for the rules two gateways share slots by |
+| Kubernetes (phase 5) | `deploy/`, `scripts/k8s.sh`, `.github/workflows/k8s.yml`, `internal/gateway/stop.go`, `docs/kubernetes.md` | The chart's `values.yaml` for every setting, `gateway.Stoppable` for what a gateway does when told to stop, `registry.Announce` for where heartbeats go, `make k8s-verify` for the checks |
 
 Shared contracts. A change to any of these changes what the other pieces rely on, so it goes in its own small pull request first:
 

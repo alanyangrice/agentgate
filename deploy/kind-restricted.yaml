@@ -1,0 +1,27 @@
+# The same cluster as kind.yaml, for a machine where Docker runs inside a
+# locked-down container, such as a cloud coding session. Use
+# it with: KIND_CONFIG=deploy/kind-restricted.yaml make k8s-verify
+#
+# Two things differ there, and without these settings no pod starts:
+#   - the machine keeps process groups the old way (cgroup v1), which the
+#     kubelet refuses by default since Kubernetes 1.35
+#   - nothing may lower a process's "kill me last" score, which Kubernetes
+#     does for its own parts
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+featureGates:
+  KubeletInUserNamespace: true
+kubeadmConfigPatches:
+  - |
+    kind: KubeletConfiguration
+    failCgroupV1: false
+containerdConfigPatches:
+  - |
+    [plugins."io.containerd.cri.v1.runtime"]
+      restrict_oom_score_adj = true
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - containerPort: 30080
+        hostPort: 8480
+        listenAddress: "127.0.0.1"

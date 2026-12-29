@@ -37,9 +37,9 @@
 // checks in a row. Replies already running through the other one finish
 // there.
 //
-// A gateway that is told to stop (SIGTERM) closes its door and finishes the
-// replies it has. The front door sends it nothing new and leaves those
-// replies alone, so a planned restart costs no client an error.
+// A gateway that is told to stop (SIGTERM) answers its health check with
+// 503 and finishes what it has. The front door sends it nothing new and
+// leaves its replies alone, so a planned restart costs no client an error.
 package frontdoor
 
 import (

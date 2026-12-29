@@ -1,0 +1,69 @@
+# The fake model servers: a Deployment of identical pods.
+#
+# There is no Service in front of them, on purpose. A Service would pick a
+# pod for each request, and picking the server is the gateway's whole job
+# (which one has this conversation cached, which has a free slot). So each
+# pod tells the gateway its own address, and the gateway calls pods directly.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fakeserver
+spec:
+  {{- if not .Values.keda.enabled }}
+  replicas: {{ .Values.fakeserver.replicas }}
+  {{- end }}
+  selector:
+    matchLabels: {app: fakeserver}
+  template:
+    metadata:
+      labels: {app: fakeserver}
+    spec:
+      terminationGracePeriodSeconds: {{ .Values.fakeserver.terminationGraceSeconds }}
+      containers:
+        - name: fakeserver
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          command: ["/fakeserver"]
+          args:
+            - -addr=:9001
+            # The pod registers under its own name and address. Kubernetes
+            # fills both in below.
+            - -id=$(POD_NAME)
+            - -url=http://$(POD_IP):9001
+            # Heartbeats go to every gateway pod (the gateway-pods Service).
+            - -register=http://gateway-pods:8080
+            - -server-key=$(GATEWAY_SERVER_KEY)
+            - -slots={{ .Values.fakeserver.slots }}
+            - -cache-tokens={{ .Values.fakeserver.cacheTokens }}
+            - -reply-tokens={{ .Values.fakeserver.replyTokens }}
+            - -tokens-per-second={{ .Values.fakeserver.tokensPerSecond }}
+            - -prompt-tokens-per-second={{ .Values.fakeserver.promptTokensPerSecond }}
+            - -startup-delay={{ .Values.fakeserver.startupDelay }}
+          env:
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - name: POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+            - name: GATEWAY_SERVER_KEY
+              valueFrom: {secretKeyRef: {name: gateway-keys, key: GATEWAY_SERVER_KEY}}
+          ports:
+            - {name: http, containerPort: 9001}
+          # A model server needs time to load its model. The startup probe
+          # waits for that, up to a minute here, and the other two probes
+          # only begin once it has passed.
+          startupProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 1
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 2
+          livenessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 5
+            failureThreshold: 3
+          resources: {{ toJson .Values.fakeserver.resources }}
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}

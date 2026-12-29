@@ -111,6 +111,9 @@ func run(configPath string, log *slog.Logger) error {
 		ReadHeaderTimeout: 10 * time.Second,
 		// No WriteTimeout: it would cut long streamed replies.
 	}
+	// Wrapped so that the gateway can be stopped without dropping anyone.
+	stopper := gateway.Stoppable(srv.Handler)
+	srv.Handler, srv.ConnContext = stopper, stopper.Connection
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -123,10 +126,19 @@ func run(configPath string, log *slog.Logger) error {
 		return err
 	case <-ctx.Done():
 	}
-	// Stop taking new requests and give running replies time to finish.
-	log.Info("shutting down")
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// Told to stop. Whoever sends requests is told to send them elsewhere
+	// and given the handover time to do so. After it no new connection is
+	// served, and the requests already here, waiting ones included, are
+	// finished (gateway.Stopper). Only then is the door closed. Requests
+	// still running at the time limit are cut.
+	//
+	// From here on a second signal ends the program at once, for someone
+	// who pressed Ctrl-C and does not want to wait.
+	stop()
+	log.Info("shutting down; a second signal stops at once", "handover", cfg.ShutdownHandover.String(), "timeout", cfg.ShutdownTimeout.String())
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
+	stopper.Stop(shutdownCtx, cfg.ShutdownHandover)
 	if err := srv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}

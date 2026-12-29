@@ -1,0 +1,88 @@
+# Settings for the chart. Change one for a single install with
+#   helm upgrade --install gateway deploy/chart --set fakeserver.replicas=3
+# or keep your own in a file and pass it with -f.
+# docs/kubernetes.md explains each Kubernetes part used here.
+
+# The image that holds both programs. scripts/k8s.sh builds it and loads it
+# into the cluster, so nothing is pulled from a registry.
+image:
+  repository: gateway
+  tag: dev
+
+# Keys, kept in a Kubernetes Secret and handed to the programs as
+# environment variables. These are the local development keys of
+# config.example.yaml. The repository is public: put real keys in a file of
+# your own that git ignores, and pass it with -f.
+keys:
+  laptop: dev-laptop-key
+  phone: dev-phone-key
+  swarm: dev-swarm-key
+  # What the scaler (KEDA) reads the gateway's report with.
+  scaler: dev-scaler-key
+  # What a model server must send to be put on the gateway's list.
+  server: dev-server-key
+
+gateway:
+  # The port on the cluster's node that reaches the gateway from outside.
+  # deploy/kind.yaml maps it to port 8480 on your machine.
+  nodePort: 30080
+  # Model names reported by GET /v1/models.
+  models: [fake-model]
+  # A request that arrives while no model server is listed waits this long
+  # for one before it is refused. Needed when the scaler stops every server.
+  waitForServerSeconds: 240
+  # How fast the gateway expects a model server to read prompt it has not
+  # cached. Keep it equal to fakeserver.promptTokensPerSecond.
+  promptTokensPerSecond: 5000
+  # When Kubernetes replaces the gateway's pod, the old one is given this
+  # long to finish the replies it is writing before it is killed.
+  terminationGraceSeconds: 900
+  # A gateway that is told to stop still takes new requests for this long,
+  # so that the cluster has stopped sending it any by the time it refuses
+  # them. It is the gateway's own shutdown_handover. Kubernetes has a pause
+  # of its own for programs that close at once (a preStop sleep). The
+  # gateway does the waiting itself, so the chart needs none.
+  handoverSeconds: 5
+  resources:
+    requests: {cpu: 100m, memory: 64Mi}
+    limits: {cpu: "1", memory: 256Mi}
+
+redis:
+  image: redis:8
+  # Disk for Redis's data, so that the dead letters survive a restart.
+  storage: 256Mi
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {cpu: 500m, memory: 256Mi}
+
+# The stand-ins for GPU model servers.
+fakeserver:
+  # How many run. Ignored when keda.enabled is true: the scaler decides.
+  replicas: 2
+  # What each one tells the gateway about itself.
+  slots: 2
+  cacheTokens: 200000
+  # How it behaves.
+  replyTokens: 64
+  tokensPerSecond: 50
+  promptTokensPerSecond: 5000
+  # How long it "loads its model" before it serves. A real one takes minutes.
+  startupDelay: 5s
+  # How long a server that is being removed may take to finish its replies.
+  terminationGraceSeconds: 900
+  resources:
+    requests: {cpu: 50m, memory: 32Mi}
+    limits: {cpu: 500m, memory: 128Mi}
+
+# KEDA changes the number of fake model servers to fit the load. It must be
+# installed in the cluster first (scripts/k8s.sh does that).
+keda:
+  enabled: false
+  # 0 lets it stop every server when nobody is asking.
+  minReplicas: 0
+  # The plan's hard maximum is three GPUs.
+  maxReplicas: 3
+  # How often KEDA reads the gateway's report.
+  pollingSeconds: 2
+  # How long the need must stay lower before servers are removed.
+  scaleDownAfterSeconds: 30
