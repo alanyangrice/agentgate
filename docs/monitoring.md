@@ -21,7 +21,7 @@ It needs Docker.
 | `make dashboards` | Starts only Prometheus and Grafana, beside programs that are already running (`make run`). `make run` has no autoscaler, so the cost and autoscaler rows stay empty |
 | `make dashboards-down` | Stops Prometheus and Grafana. What Prometheus collected is kept for next time |
 | `make dashboards-test` | Checks the Prometheus config and holds each alert to its limit. Starts nothing but one short-lived container |
-| `make dashboards-verify` | Runs everything on ports of its own for about three minutes and checks from outside that every panel draws something and every alert goes off. Listed below |
+| `make dashboards-verify` | Runs everything on ports of its own for about three minutes and checks from outside that every panel draws something and that the alerts that can be staged in that time fire or go pending. Listed below |
 
 Grafana asks for no sign-in and lets anyone who can open it change the dashboards. Both pages are published on `127.0.0.1` only, so that is this machine and nobody else. Do not publish those ports as they are.
 
@@ -63,14 +63,19 @@ They are Prometheus rules in `deploy/monitoring/rules/alerts.yml`. Each is a que
 | Alert | Fires when | After | Why this limit |
 | --- | --- | --- | --- |
 | `WaitInLineHigh` | The slowest 1 in 100 requests of a person waited more than 5 s in line over five minutes. For the swarm, more than 60 s | 5 minutes, 10 for the swarm | A placeholder: how fast a person's question must start is open question 8 |
-| `NoServerForWaitingRequests` | Requests are waiting and no model server is serving | 5 minutes | Longer than a server takes to start (about 3 minutes), so a normal start from zero does not fire it |
+| `NoServerForWaitingRequests` | There is work and no model server is serving. Work is a request waiting in line, or requests refused because no server is on | 5 minutes | Longer than a server takes to start (about 3 minutes), so a normal start from zero does not fire it |
+| `RequestStuckInLine` | Somebody has been in line for more than 2 minutes although a model server is serving | 2 minutes | Not asked for, and added: it is how a slot that is never given back looks from outside, and `WaitInLineHigh` cannot see it. A placeholder, well under the 5 minutes after which a coding agent gives up |
 | `SpendPast50PercentOfCap`, `…75…`, `…90…` | The bill has passed that share of the spending cap | At once | The bill only grows, so there is nothing to wait out. One of the three shows at a time |
 | `GPUIdle` | A model server has had nothing running or waiting and has written no token | 30 minutes | Twice the fifteen quiet minutes after which the autoscaler removes a server |
 | `TargetDown` | A gateway or the autoscaler does not answer Prometheus | 1 minute | Not asked for, and added: every other alert reads their numbers, so a dead gateway would otherwise look like a quiet one |
 
 Nothing sends an alert anywhere yet. They show on the overview dashboard and on Prometheus's `/alerts` page. Where they should go is open question 26.
 
-`deploy/monitoring/rules/alerts_test.yml` holds each alert to its limit: a case just under it that must stay quiet, a case just over it that must fire, and for an alert that waits, the minute before it fires and the minute it does. `make dashboards-test` runs it.
+**Work with no server shows in two ways.** With `admission.wait_for_server_seconds` set, a request that finds no server waits in line. Without it, which is the default in `config.example.yaml`, the request is refused at once with a 503 and nobody ever waits. An alert that only looked at the line would stay silent through a whole outage with the default settings. So the requests refused for want of a server (`outcome="no_servers"`) count as work too. The line is taken as the most seen within a minute, so that one reading of an empty line between two requests does not start the five minutes again.
+
+**One failed reading does not restart an alert.** `GPUIdle` and the spending alerts take the last value seen within a minute or two, not only the value of this moment. A model server whose page could not be read once is still the same idle server.
+
+`deploy/monitoring/rules/alerts_test.yml` holds each alert to its limit: a case just under it that must stay quiet, a case just over it that must fire, and for an alert that waits, the minute before it fires and the minute it does. `alerts_fine_test.yml` has the cases that need Prometheus's real pace of five seconds, such as a line read empty once between two requests. `make dashboards-test` runs both.
 
 A limit on a wait is only as fine as the buckets the wait is counted in. The gateway counts waits in buckets that double (… 2.56 s, 5.12 s …), and Prometheus places the 1-in-100 wait inside a bucket by assuming the waits in it are spread evenly. So "more than 5 s" can be off by a second or so either way. To make it finer, add buckets near the limit once the limit is decided.
 
@@ -135,7 +140,11 @@ It starts the real programs on ports of their own, with a spending cap of 25 cen
 | Every panel of both dashboards draws something | Each query is asked through Grafana, as a browser asks it, over the time of the run. A panel with nothing to draw fails, but for the four GPU hardware panels, which must be empty, and the Redis panel when no `REDIS_URL` is set |
 | Every number a panel or an alert reads is one a program reported | The names in the queries against the names Prometheus collected. A misspelt name draws an empty panel and never an error, so nothing else would notice |
 
-The alerts that wait before they fire are seen pending here and not firing: nobody wants a check that takes half an hour. That they fire when their time is up, and not a minute sooner, is what `alerts_test.yml` holds.
+The alerts that wait before they fire are seen pending here and not firing: nobody wants a check that takes half an hour. That they fire when their time is up, and not a minute sooner, is what the two rule test files hold.
+
+Three alerts are not staged on the real programs at all: the two `WaitInLineHigh` and `RequestStuckInLine`. Each needs minutes of a line that is slow or stuck. They are held by made-up numbers in the rule tests only.
+
+**What this check does not catch.** A wrong label value in a query that ends in `or vector(0)`, such as a misspelt `outcome`: the check of names holds metric names and not label values, and such a query always draws its 0. Every label value in the dashboards and the rules was read against the code once, by a reviewer, on 2026-12-29.
 
 ## Not built
 
