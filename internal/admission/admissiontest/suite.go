@@ -5,8 +5,8 @@
 // To use it from an implementation's tests:
 //
 //	func TestConformance(t *testing.T) {
-//		admissiontest.Run(t, func(t *testing.T, servers []core.Server, p admission.Policy) admission.Admitter {
-//			return mypkg.New(...)
+//		admissiontest.Run(t, func(t *testing.T, servers registry.Registry, p admission.Policy) admission.Admitter {
+//			return mypkg.New(servers, ...)
 //		})
 //	}
 package admissiontest
@@ -24,19 +24,26 @@ import (
 
 	"github.com/alanyangrice/agentgate/internal/admission"
 	"github.com/alanyangrice/agentgate/internal/core"
+	"github.com/alanyangrice/agentgate/internal/registry"
 )
 
-// Factory builds a fresh, empty Admitter over the given servers. The suite
-// closes it when the test ends.
-type Factory func(t *testing.T, servers []core.Server, policy admission.Policy) admission.Admitter
+// Factory builds a fresh, empty Admitter over the servers the registry
+// lists. The list can change while requests wait, as it does when an
+// autoscaler stops a server, so the Admitter must read it from the
+// registry and not copy it. The suite closes the Admitter when the test ends.
+type Factory func(t *testing.T, servers registry.Registry, policy admission.Policy) admission.Admitter
 
 // Run runs the whole suite against the implementation built by newAdmitter.
 func Run(t *testing.T, newAdmitter Factory) {
-	build := func(t *testing.T, servers []core.Server, p admission.Policy) admission.Admitter {
+	buildOn := func(t *testing.T, servers registry.Registry, p admission.Policy) admission.Admitter {
 		t.Helper()
 		a := newAdmitter(t, servers, p)
 		t.Cleanup(func() { _ = a.Close() })
 		return a
+	}
+	build := func(t *testing.T, servers []core.Server, p admission.Policy) admission.Admitter {
+		t.Helper()
+		return buildOn(t, registry.Static(servers), p)
 	}
 	one := []core.Server{{ID: "a", URL: "http://a", Slots: 2, CacheTokens: 1000}}
 	two := []core.Server{
@@ -177,6 +184,96 @@ func Run(t *testing.T, newAdmitter Factory) {
 			t.Fatalf("refused after %v, want about %v", waited, p.WaitForServer)
 		}
 		waitFor(t, a, func(s admission.Snapshot) bool { return s.Waiting == 0 })
+	})
+
+	// The servers can change while requests wait: an autoscaler stops
+	// one, or one dies. A request with no server left to wait for is in
+	// the same place as one that arrived with none listed.
+	large := core.Server{ID: "large", URL: "http://large", Slots: 1, CacheTokens: 10_000}
+	small := core.Server{ID: "small", URL: "http://small", Slots: 1, CacheTokens: 1_000}
+
+	t.Run("a request in line when the last server leaves is refused after the wait, and not while the server is listed", func(t *testing.T) {
+		p := policy
+		p.WaitForServer = 400 * time.Millisecond
+		list := &listing{}
+		list.set(two[0])
+		a := buildOn(t, list, p)
+		running := admit(t, a, req("running", 10))
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		second := admitAsyncCtx(ctx, a, req("second", 10))
+		waitFor(t, a, func(s admission.Snapshot) bool { return s.Waiting == 1 })
+		// It waits longer than the limit with a server listed all along.
+		// That alone refuses nothing.
+		unanswered(t, "while the server is listed", second, 600*time.Millisecond)
+
+		list.set()
+		refused(t, "after the last server left", second, time.Now(), p.WaitForServer)
+		waitFor(t, a, func(s admission.Snapshot) bool { return s.Waiting == 0 })
+		running.Release(admission.Result{Outcome: admission.ServerFailed})
+	})
+
+	t.Run("a request whose only server large enough has left holds nobody back, and is served when the server returns", func(t *testing.T) {
+		list := &listing{}
+		list.set(large, small)
+		a := buildOn(t, list, policy)
+		running := admit(t, a, req("running", 5_000))
+		if running.Server().ID != large.ID {
+			t.Fatalf("the first large request is on %s, want the large server", running.Server().ID)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		stranded := admitAsyncCtx(ctx, a, req("stranded", 5_000))
+		waitFor(t, a, func(s admission.Snapshot) bool { return s.Waiting == 1 })
+
+		// Nothing that happens on the small server makes room for the
+		// request at the head, so it must not keep that server idle.
+		list.set(small)
+		behind := admitAsync(a, req("behind", 50))
+		select {
+		case got := <-behind:
+			if got.err != nil || got.lease.Server().ID != small.ID {
+				t.Fatalf("the small request behind the stranded one: lease %v, error %v; want it on the small server", got.lease, got.err)
+			}
+			got.lease.Release(admission.Result{Outcome: admission.Completed})
+		case <-time.After(2 * time.Second):
+			t.Fatal("the small request behind the stranded one is still waiting after 2 s, with the small server free")
+		}
+		// No wait for a server is set, so the stranded request stays in
+		// line, as a request does when no server is listed at all.
+		unanswered(t, "the stranded request", stranded, 600*time.Millisecond)
+
+		list.set(large, small)
+		running.Release(admission.Result{Outcome: admission.Completed})
+		select {
+		case got := <-stranded:
+			if got.err != nil || got.lease.Server().ID != large.ID {
+				t.Fatalf("the stranded request, once its server is back and free: lease %v, error %v; want it on the large server", got.lease, got.err)
+			}
+			got.lease.Release(admission.Result{Outcome: admission.Completed})
+		case <-time.After(3 * time.Second):
+			t.Fatal("the stranded request is still waiting 3 s after its server came back and was free")
+		}
+	})
+
+	t.Run("a request whose only server large enough has left is refused after the wait", func(t *testing.T) {
+		p := policy
+		p.WaitForServer = 400 * time.Millisecond
+		list := &listing{}
+		list.set(large, small)
+		a := buildOn(t, list, p)
+		running := admit(t, a, req("running", 5_000))
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		stranded := admitAsyncCtx(ctx, a, req("stranded", 5_000))
+		waitFor(t, a, func(s admission.Snapshot) bool { return s.Waiting == 1 })
+		unanswered(t, "while the large server is listed", stranded, 600*time.Millisecond)
+
+		// The limit is for every request with no server to wait for,
+		// not only when the whole list is empty.
+		list.set(small)
+		refused(t, "after the large server left", stranded, time.Now(), p.WaitForServer)
+		running.Release(admission.Result{Outcome: admission.ServerFailed})
 	})
 
 	t.Run("a caller that gives up while waiting for a server leaves the line", func(t *testing.T) {
@@ -779,6 +876,51 @@ func Run(t *testing.T, newAdmitter Factory) {
 		}
 		want(t, a, 0, usage{"a", 0, 0}, usage{"b", 0, 0})
 	})
+}
+
+// listing is a registry whose list a case can change.
+type listing struct {
+	mu      sync.Mutex
+	servers []core.Server
+}
+
+func (l *listing) Servers(context.Context) ([]core.Server, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.servers), nil
+}
+
+func (l *listing) set(servers ...core.Server) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.servers = servers
+}
+
+// unanswered fails the test if the request is answered within d.
+func unanswered(t *testing.T, what string, got <-chan admitted, d time.Duration) {
+	t.Helper()
+	select {
+	case a := <-got:
+		t.Fatalf("%s: answered with lease %v and error %v, want it still waiting", what, a.lease, a.err)
+	case <-time.After(d):
+	}
+}
+
+// refused fails the test unless the request is refused for want of a
+// server, no sooner than atLeast after from and within five seconds.
+func refused(t *testing.T, what string, got <-chan admitted, from time.Time, atLeast time.Duration) {
+	t.Helper()
+	select {
+	case a := <-got:
+		if !errors.Is(a.err, admission.ErrNoServers) {
+			t.Fatalf("%s: got %v, want ErrNoServers", what, a.err)
+		}
+		if waited := time.Since(from); waited < atLeast {
+			t.Fatalf("%s: refused after %v, want no sooner than %v", what, waited, atLeast)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s: still waiting after 5 s, want it refused", what)
+	}
 }
 
 type usage struct {

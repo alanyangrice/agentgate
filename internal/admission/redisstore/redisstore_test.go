@@ -50,11 +50,11 @@ func gatewayRenewing(t *testing.T, rdb redis.Scripter, servers []core.Server, tt
 }
 
 func TestRedisLinePassesTheSharedSuite(t *testing.T) {
-	admissiontest.Run(t, func(t *testing.T, servers []core.Server, p admission.Policy) admission.Admitter {
+	admissiontest.Run(t, func(t *testing.T, servers registry.Registry, p admission.Policy) admission.Admitter {
 		// A fresh, empty database for every case: slots that an earlier
 		// case left held must not count against this one.
 		rdb := redistest.ClientDB(t, 2)
-		return admission.NewShared(registry.Static(servers), p, redisstore.NewSlots(rdb, 5*time.Second), every, quiet)
+		return admission.NewShared(servers, p, redisstore.NewSlots(rdb, 5*time.Second), every, quiet)
 	})
 }
 
