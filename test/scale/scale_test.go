@@ -223,6 +223,14 @@ func compare(t *testing.T, simulated, real outcome) {
 	near("seconds until the last reply ended", simulated.done, real.done, 0.05)
 	near("seconds from request to end of reply", simulated.total, real.total, 0.10)
 	near("seconds to the first token", simulated.firstMean, real.firstMean, 0.25)
+	// The gateway sends a conversation back to the server that read it.
+	// The real servers read somewhat fewer tokens again than the
+	// simulator says, 80 to 88% in every run so far (docs/autoscaling.md
+	// says why). A gateway that stops routing by what each server holds
+	// reads more than the simulator says, and nothing above notices it.
+	if share := float64(real.reread) / float64(simulated.reread); share < 0.70 || share > 1.05 {
+		t.Errorf("prompt tokens read again: the simulator says %d and the real servers read %d, which is %.0f%% of it and outside 70%% to 105%%", simulated.reread, real.reread, share*100)
+	}
 }
 
 // play runs the gateway and the autoscaler as programs of their own, sends
