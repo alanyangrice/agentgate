@@ -17,9 +17,14 @@ groups:
       # group, before the alerts, because the rules of one group run in
       # order: in a group of its own the alerts would read the value of
       # the look before.
+      #
+      # The last amount reported within a minute is taken, not only the
+      # one of this moment. A look that cannot list its servers reports
+      # no amount, and without this the alerts below would go out and
+      # come back.
       - record: gateway:spend_share_of_cap:ratio
         expr: |
-          max(gateway_autoscaler_spent_dollars_total)
+          max(last_over_time(gateway_autoscaler_spent_dollars_total[1m]))
           /
           (max(gateway_autoscaler_spending_cap_dollars) > 0)
 
@@ -29,7 +34,8 @@ groups:
       #
       # The wait is counted when a request gets its slot. A request that
       # is still waiting is not in this number, so a line that has stopped
-      # moving altogether shows as NoServerForWaitingRequests, not here.
+      # moving altogether shows as NoServerForWaitingRequests or as
+      # RequestStuckInLine, not here.
       - alert: WaitInLineHigh
         expr: |
           histogram_quantile(0.99, sum by (le, priority) (rate(gateway_queue_wait_seconds_bucket{priority="interactive"}[5m]))) > 5
@@ -52,22 +58,59 @@ groups:
           summary: The swarm's requests wait too long in line
           description: 'The slowest 1 in 100 background requests waited {{ $value | humanizeDuration }} for a slot over the last five minutes. The limit is 60 seconds.'
 
-      # Requests are waiting and no model server is serving, for longer
-      # than a server takes to start. The autoscaler should have had one
-      # up by now, so it is stuck, at its spending cap, or not running.
+      # There is work and no model server is serving, for longer than a
+      # server takes to start. The autoscaler should have had one up by
+      # now, so it is stuck, at its spending cap, or not running.
+      #
+      # Work shows in two ways. With wait_for_server_seconds set, a
+      # request waits in line. Without it, which is the default, a request
+      # is refused at once and nobody ever waits, so the requests refused
+      # for want of a server are counted as work too. A request that waits
+      # and is then refused is counted the same way, which also covers the
+      # moment between that refusal and the client asking again. "Waiting"
+      # is the most seen within a minute for the same reason: one reading
+      # of an empty line between two requests must not start the five
+      # minutes again.
+      #
       # Each gateway counts its own line, so the lines are added up. Both
       # gateways hear the same servers, so the larger count is taken.
       - alert: NoServerForWaitingRequests
         expr: |
-          sum(gateway_waiting_requests) > 0
+          (
+            sum(max_over_time(gateway_waiting_requests[1m])) > 0
+            or
+            sum(increase(gateway_requests_total{outcome="no_servers"}[5m])) > 0
+          )
           and on ()
           sum(max by (cloud) (gateway_servers{state="serving"})) == 0
         for: 5m
         labels:
           severity: critical
         annotations:
-          summary: Requests are waiting and no model server is serving
-          description: '{{ $value }} requests have been waiting for five minutes with no model server to run them.'
+          summary: Requests are waiting or being refused and no model server is serving
+          description: 'For five minutes requests have waited in line or been refused, with no model server to run them.'
+
+      # Somebody has been in line for more than two minutes although a
+      # model server is serving. The two alerts above cannot see this:
+      # WaitInLineHigh counts a wait when the slot is given, and here no
+      # slot is given. It is how a slot that is never given back looks
+      # from outside. With no server serving the alert above speaks, so
+      # this one stays quiet then.
+      #
+      # The limit is a placeholder. It has to be well under five minutes,
+      # which is when a coding agent gives up on a request and leaves the
+      # line (open question 2).
+      - alert: RequestStuckInLine
+        expr: |
+          max(gateway_longest_wait_seconds) > 120
+          and on ()
+          sum(max by (cloud) (gateway_servers{state="serving"})) > 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: A request is stuck in line although a model server is serving
+          description: 'The request that has waited longest has been in line for {{ $value | humanizeDuration }}, and a model server is serving. Look at /debug/admission for slots that are held and not given back.'
 
       # The money spent has passed a share of the spending cap. One of the
       # three shows at a time. At the cap itself the autoscaler stops every
@@ -105,9 +148,13 @@ groups:
       # looked at every few seconds. A server that answers a short request
       # now and then can be caught between two of them every time, and it
       # is not idle.
+      #
+      # The last reading within two minutes is taken. A server whose page
+      # could not be read once is still the same idle server, and the
+      # half hour must not start again for it.
       - alert: GPUIdle
         expr: |
-          (vllm:num_requests_running + vllm:num_requests_waiting) == 0
+          (last_over_time(vllm:num_requests_running[2m]) + last_over_time(vllm:num_requests_waiting[2m])) == 0
           and
           rate(vllm:generation_tokens_total[5m]) == 0
         for: 30m

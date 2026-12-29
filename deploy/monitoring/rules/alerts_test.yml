@@ -118,8 +118,8 @@ tests:
         exp_alerts:
           - exp_labels: {severity: critical}
             exp_annotations:
-              summary: Requests are waiting and no model server is serving
-              description: 1 requests have been waiting for five minutes with no model server to run them.
+              summary: Requests are waiting or being refused and no model server is serving
+              description: For five minutes requests have waited in line or been refused, with no model server to run them.
 
   - name: requests waiting while one server serves stay quiet, though one gateway has not heard of it yet
     interval: 1m
@@ -160,6 +160,81 @@ tests:
       - eval_time: 10m
         alertname: NoServerForWaitingRequests
         exp_alerts: []
+
+  # ---- RequestStuckInLine ----
+  # Someone joins the line at minute 0 and is never given a slot, so the
+  # longest wait grows by 60 s a minute. It is over 120 s from minute 3,
+  # and has been for two minutes at minute 5.
+  - name: a request that waits while a server serves fires two minutes after its wait passes 120 s, not before
+    interval: 1m
+    input_series:
+      - series: gateway_longest_wait_seconds{instance="a"}
+        values: 0+60x10
+      - series: gateway_longest_wait_seconds{instance="b"}
+        values: 0x10
+      - series: gateway_servers{instance="a", cloud="aws", state="serving"}
+        values: 1x10
+      # No request got a slot, so the wait counted at the slot shows nothing.
+      - series: gateway_queue_wait_seconds_bucket{priority="interactive", le="+Inf"}
+        values: 10x10
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: RequestStuckInLine
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: RequestStuckInLine
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: A request is stuck in line although a model server is serving
+              description: The request that has waited longest has been in line for 5m 0s, and a model server is serving. Look at /debug/admission for slots that are held and not given back.
+      - eval_time: 5m
+        alertname: WaitInLineHigh
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: NoServerForWaitingRequests
+        exp_alerts: []
+
+  - name: a longest wait of exactly 120 s stays quiet, and so does a longer one that ends within two minutes
+    interval: 1m
+    input_series:
+      - series: gateway_longest_wait_seconds{instance="a"}
+        values: 120x10
+      - series: gateway_longest_wait_seconds{instance="b"}
+        values: 0 60 121 181 0 0 0 0 0 0 0
+      - series: gateway_servers{instance="a", cloud="aws", state="serving"}
+        values: 1 1 1 1 1 0 0 0 0 0 0
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: RequestStuckInLine
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: RequestStuckInLine
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: RequestStuckInLine
+        exp_alerts: []
+
+  - name: a long wait with no server serving is the other alert's, not this one's
+    interval: 1m
+    input_series:
+      - series: gateway_longest_wait_seconds{instance="a"}
+        values: 0+60x10
+      - series: gateway_waiting_requests{instance="a"}
+        values: 1x10
+      - series: gateway_servers{instance="a", cloud="aws", state="serving"}
+        values: 0x10
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: RequestStuckInLine
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: NoServerForWaitingRequests
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: Requests are waiting or being refused and no model server is serving
+              description: For five minutes requests have waited in line or been refused, with no model server to run them.
 
   # ---- The spending cap ----
   # A cap of 200 dollars. Each case is one cent under a limit, and then on it.
@@ -248,6 +323,30 @@ tests:
               summary: The spending cap is nearly reached
               description: 100.2% of the spending cap is spent. At 100% the autoscaler stops every server.
 
+  - name: of two amounts reported the larger counts, and a look that reports no amount does not put the alert out
+    interval: 1m
+    input_series:
+      - series: gateway_autoscaler_spending_cap_dollars{instance="a"}
+        values: 200x10
+      # The autoscaler that acts, with one look at minute 5 that could not
+      # list its servers and so reported no amount.
+      - series: gateway_autoscaler_spent_dollars_total{instance="a"}
+        values: 150 150 150 150 150 stale 150 150 150 150 150
+      # One that acted long ago and still shows what it had counted then.
+      - series: gateway_autoscaler_spent_dollars_total{instance="b"}
+        values: 10x10
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: SpendPast75PercentOfCap
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: Three quarters of the spending cap are spent
+              description: 75% of the spending cap is spent.
+      - eval_time: 4m
+        alertname: SpendPast50PercentOfCap
+        exp_alerts: []
+
   - name: with no cap set, no amount spent fires anything
     interval: 1m
     input_series:
@@ -289,6 +388,14 @@ tests:
       - series: vllm:num_requests_waiting{server="azure-1", cloud="azure", model_name="m", engine="0"}
         values: 1x40
       - series: vllm:generation_tokens_total{server="azure-1", cloud="azure", model_name="m", engine="0"}
+        values: 0x40
+      # azure-2 reads a very long prompt: one request runs, nothing waits
+      # and no token is written yet. It is busy.
+      - series: vllm:num_requests_running{server="azure-2", cloud="azure", model_name="m", engine="0"}
+        values: 1x40
+      - series: vllm:num_requests_waiting{server="azure-2", cloud="azure", model_name="m", engine="0"}
+        values: 0x40
+      - series: vllm:generation_tokens_total{server="azure-2", cloud="azure", model_name="m", engine="0"}
         values: 0x40
     alert_rule_test:
       - eval_time: 30m
@@ -340,6 +447,43 @@ tests:
               summary: Model server aws-1 is on with nothing to do
               description: Model server aws-1 in aws has run nothing for 30 minutes and is still being paid for.
 
+  - name: an idle server whose page could not be read once is still the same idle server, and fires at 31 minutes
+    interval: 1m
+    input_series:
+      - series: vllm:num_requests_running{server="aws-1", cloud="aws", model_name="m", engine="0"}
+        values: 0x19 stale 0x40
+      - series: vllm:num_requests_waiting{server="aws-1", cloud="aws", model_name="m", engine="0"}
+        values: 0x19 stale 0x40
+      - series: vllm:generation_tokens_total{server="aws-1", cloud="aws", model_name="m", engine="0"}
+        values: 500x19 stale 500x40
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: GPUIdle
+        exp_alerts: []
+      - eval_time: 31m
+        alertname: GPUIdle
+        exp_alerts:
+          - exp_labels: {severity: warning, server: aws-1, cloud: aws, model_name: m, engine: "0"}
+            exp_annotations:
+              summary: Model server aws-1 is on with nothing to do
+              description: Model server aws-1 in aws has run nothing for 30 minutes and is still being paid for.
+
+  # The last reading is at minute 35. Two minutes later it is too old to
+  # stand for the server.
+  - name: a server that is stopped drops out of the idle alert within two minutes
+    interval: 1m
+    input_series:
+      - series: vllm:num_requests_running{server="aws-1", cloud="aws", model_name="m", engine="0"}
+        values: 0x35 stale
+      - series: vllm:num_requests_waiting{server="aws-1", cloud="aws", model_name="m", engine="0"}
+        values: 0x35 stale
+      - series: vllm:generation_tokens_total{server="aws-1", cloud="aws", model_name="m", engine="0"}
+        values: 500x35 stale
+    alert_rule_test:
+      - eval_time: 37m
+        alertname: GPUIdle
+        exp_alerts: []
+
   # ---- TargetDown ----
   - name: a gateway that does not answer fires after a minute, and a model server that does not never
     interval: 15s
@@ -385,8 +529,9 @@ tests:
       # aws-1 is ready and busy, and aws-2 is ready and idle. aws-3 is
       # reading a long prompt: it runs a request and writes nothing.
       # aws-4 answers short requests: it is caught with nothing running
-      # and has written tokens. Neither is idle. azure-1 is starting,
-      # with nothing running yet, and azure-2 is stopped.
+      # and has written tokens. aws-5 has a request waiting inside it for
+      # memory. None of the three is idle. azure-1 is starting, with
+      # nothing running yet, and azure-2 is stopped.
       - series: gateway_autoscaler_server_state{server="aws-1", cloud="aws", state="ready"}
         values: 1x12
       - series: gateway_autoscaler_server_state{server="aws-1", cloud="aws", state="stopped"}
@@ -396,6 +541,8 @@ tests:
       - series: gateway_autoscaler_server_state{server="aws-3", cloud="aws", state="ready"}
         values: 1x12
       - series: gateway_autoscaler_server_state{server="aws-4", cloud="aws", state="ready"}
+        values: 1x12
+      - series: gateway_autoscaler_server_state{server="aws-5", cloud="aws", state="ready"}
         values: 1x12
       - series: gateway_autoscaler_server_state{server="azure-1", cloud="azure", state="starting"}
         values: 1x12
@@ -435,6 +582,12 @@ tests:
         values: 0x12
       - series: vllm:generation_tokens_total{server="aws-4", cloud="aws"}
         values: 0+5x12
+      - series: vllm:num_requests_running{server="aws-5", cloud="aws"}
+        values: 0x12
+      - series: vllm:num_requests_waiting{server="aws-5", cloud="aws"}
+        values: 1x12
+      - series: vllm:generation_tokens_total{server="aws-5", cloud="aws"}
+        values: 70x12
       - series: vllm:num_requests_running{server="azure-1", cloud="azure"}
         values: 0x12
       - series: vllm:num_requests_waiting{server="azure-1", cloud="azure"}
@@ -446,7 +599,7 @@ tests:
         eval_time: 2m
         exp_samples:
           - labels: 'cloud:gateway_spend_dollars_per_hour:sum{cloud="aws"}'
-            value: 13.44
+            value: 16.8
           - labels: 'cloud:gateway_spend_dollars_per_hour:sum{cloud="azure"}'
             value: 6.38
       - expr: cloud:gateway_idle_spend_dollars_per_hour:sum
@@ -456,3 +609,18 @@ tests:
             value: 3.36
           - labels: 'cloud:gateway_idle_spend_dollars_per_hour:sum{cloud="azure"}'
             value: 0
+
+  - name: a cloud whose one server has not been read yet has 0 idle dollars, not a gap in the line
+    interval: 15s
+    input_series:
+      - series: gateway_autoscaler_server_state{server="aws-1", cloud="aws", state="ready"}
+        values: 1x12
+      - series: gateway_autoscaler_cloud_price_dollars_per_hour{cloud="aws", instance="a"}
+        values: 3.36x12
+    promql_expr_test:
+      - expr: cloud:gateway_idle_spend_dollars_per_hour:sum
+        eval_time: 2m
+        exp_samples:
+          - labels: 'cloud:gateway_idle_spend_dollars_per_hour:sum{cloud="aws"}'
+            value: 0
+

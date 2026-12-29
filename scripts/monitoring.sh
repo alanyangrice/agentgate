@@ -12,7 +12,7 @@
 #                                 until Ctrl-C, so that every panel moves
 #   scripts/monitoring.sh verify  the same on other ports for three minutes,
 #                                 then check from outside that every panel
-#                                 draws something and every alert goes off
+#                                 draws something and the alerts it can stage go off
 #
 # Everything here is a fake server and costs nothing. The dollars on the
 # dashboards are what real servers would have cost at the prices given to
@@ -26,8 +26,10 @@ mode="${1:-}"
 case "$mode" in
   up | down | test | demo) gw=8080; f1=9001; as=8090; prom=9090; graf=3000; project=gateway-monitoring ;;
   # "verify" has ports and containers of its own, so that it can run
-  # while "make run" and the dashboards beside it are up.
-  verify) gw=38080; f1=39001; as=38090; prom=39090; graf=33000; project=gateway-monitoring-verify ;;
+  # while "make run" and the dashboards beside it are up. The ports are
+  # all under 32768: from there up Linux hands ports out to outgoing
+  # connections, and a port one of those holds cannot be listened on.
+  verify) gw=27080; f1=27101; as=27090; prom=27990; graf=27300; project=gateway-monitoring-verify ;;
   *) echo "usage: $0 up|down|test|demo|verify" >&2; exit 2 ;;
 esac
 
@@ -48,7 +50,7 @@ check_rules() {
   # The job for real GPUs is not read by the Prometheus started here, so
   # it is checked by itself: a copy of the config that names it.
   promtool . check config --syntax-only real-gpu/dcgm.yml
-  promtool rules test rules alerts_test.yml
+  promtool rules test rules alerts_test.yml alerts_fine_test.yml
 }
 
 if [ "$mode" = test ]; then check_rules; exit; fi
