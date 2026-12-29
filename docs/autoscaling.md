@@ -212,4 +212,37 @@ None of its numbers has been measured on a GPU: the reading speed (7,000 tokens 
 - **How many conversations a server holds decides whether scaling up is needed at all.** Everything above about a second server comes from twenty conversations of up to 150,000 tokens not fitting in two million. With four million tokens of memory (measured above), one server holds them all, and by the same arithmetic so it does with half as many agents or conversations half the size. Then the only question left is whether to scale to zero, and one server left on is the fastest choice.
 - The dial did nothing for the forecast's speed because these loads do not sit near a threshold: two servers already hold twenty agents with nothing read twice, so the third server the fast end starts buys nothing. Loads recorded from real use will sit nearer one.
 - Growth forecasting has not earned its place yet. See the swept table.
-- The next part runs the same rule against the real gateway and fake servers. If the real programs and the simulator disagree about a load, the simulator is wrong and gets fixed first.
+- The simulator has been checked against the real gateway, autoscaler and fake servers on two small loads. See the next section. That checks its picture of the gateway and the autoscaler. It does not check any number about a GPU.
+
+## The simulator against the real programs
+
+The rule was chosen on the simulator, so the choice is only as good as the simulator's picture of the gateway, the model servers and the autoscaler. `make scale-real` (`test/scale`) plays one load against both. The agents' requests are the same in both runs, size for size and pause for pause: `sim.Script` gives what an agent sends, a test holds it to what the simulator itself draws, and a driver sends exactly that to a real gateway whose fake servers are started and stopped by the real `autoscaler` program. Each prompt is padded so that the gateway counts it as the simulator's size, and each reply is capped at the simulator's length.
+
+The model server is small and fast so that a run takes minutes: 4 slots, 40,000 tokens of memory, 5,000 tokens a second read and 20 written, 10 seconds to start, a quiet period of 15 seconds, an agent counts for 30 seconds, and the autoscaler looks every second. The rule is the forecast at the balanced setting, from zero to three servers.
+
+| | Eight agents arrive one by one and their conversations grow | | Six agents arrive at once, go quiet until every server is off, and come back | |
+| --- | --- | --- | --- | --- |
+| | simulator | real | simulator | real |
+| Requests answered whole | 48 | 48 | 30 | 30 |
+| Servers started, at seconds | 0, 20, 72 | 1, 21, 72 | 0, 0, 150, 150, 209 | 1, 1, 151, 151, 210 |
+| Servers stopped, at seconds | 209, 213, 223 | 209, 217, 227 | 83, 105, 236, 261, 271 | 87, 109, 243, 264, 272 |
+| Most servers on at once | 3 | 3 | 3 | 3 |
+| Server-seconds paid for | 553 | 559 | 447 | 461 |
+| Seconds until the last reply ended | 192.4 | 193.7 | 240.6 | 239.6 |
+| Seconds to the first token, mean | 2.00 | 2.16 | 5.56 | 5.60 |
+| Seconds to the first token, 95th percentile | 7.20 | 8.11 | 12.34 | 13.27 |
+| Seconds from request to end of reply, mean | 17.55 | 17.80 | 21.44 | 21.58 |
+| Prompt tokens read again | 159,190 | 139,511 | 83,594 | 71,542 |
+
+The two agree on what the comparison of rules rests on. The same servers are started within a second of each other, the cost is within 3%, and the time requests take is within 2%. The first load was run three times and the second twice; the real numbers moved by under 1% between runs.
+
+Where they differ, and why:
+
+- **A stop comes three or four seconds later in the real programs.** They watch a drained server for `-empty-for` (2 seconds here) before stopping it, and the simulator stops it at the next look. That is the 1 to 3% more that is paid. At real sizes, with a quiet period of minutes, it is nothing.
+- **A start comes one second later.** The real autoscaler sees a request at its next look, and the simulator looks in the same second the request arrives.
+- **The real servers read 12 to 14% fewer tokens again.** Up to about 60% of that gap is how the two count: the simulator counts a reply as held by the server that wrote it, and the fake server holds only prompts. The rest is real. A guess, not checked: the gateway keeps a conversation on its server and lets it wait a moment for a slot (`routing.move_margin`), where the simulator sends it to any server with room. The time requests take agrees within 2% all the same, so the simulator was not changed for it.
+- **Which server is drained can differ.** In the second load, at 236 seconds, the simulator drains the server that holds the least and the real autoscaler drains the least busy one, because the gateway does not report what each server holds. The count of servers is the same.
+
+The comparison fails when the simulator is given a wrong picture. Each of these, alone, fails it on at least one of the two loads: a server that takes 13 or 20 seconds to start in place of 10, a quiet period of 30 seconds, an agent that counts for 60, a server with twice the memory, with 8 slots or with 2, replies written half again as fast, prompts read at a fifth of the speed, the rule that reacts to the wait, the forecast with a spare, and an autoscaler that looks every 5 seconds.
+
+What this does not show. The servers are fakes, so nothing here says the reading speed, the startup time or the memory of a GPU is right. Only the default rule and setting were played, on two loads of six and eight agents and four to five minutes. There is one gateway and no person among the agents. The parts of the gateway's line that the simulator leaves out (a small request's head start, promoting a request that has waited long) are switched off in the gateway's config for the run. The run takes six minutes, so it is not part of `make check` or of the build on GitHub.

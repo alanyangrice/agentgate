@@ -1,0 +1,61 @@
+package sim
+
+import (
+	"math/rand"
+	"testing"
+	"time"
+
+	"github.com/alanyangrice/agentgate/internal/autoscale"
+)
+
+// Script must name the requests the simulator itself sends for an agent,
+// or a run of the real programs played from it would be compared with a
+// different load. This walks one agent through the simulator's own steps,
+// alone on a server that is always ready, and reads off what it sent.
+func TestScriptIsTheRequestsTheSimulatorSends(t *testing.T) {
+	for name, a := range map[string]Agent{
+		"a conversation that grows": {
+			Name: "grows", Turns: 12, First: 6_000, Add: [2]autoscale.Tokens{1_000, 2_000},
+			Reply: [2]autoscale.Tokens{200, 400}, Pause: [2]time.Duration{5 * time.Second, 15 * time.Second}, Seed: 7,
+		},
+		"a conversation that stops growing at a limit": {
+			Name: "capped", Turns: 12, First: 6_000, Limit: 9_000, Add: [2]autoscale.Tokens{1_000, 2_000},
+			Reply: [2]autoscale.Tokens{200, 400}, Pause: [2]time.Duration{5 * time.Second, 15 * time.Second}, Seed: 8,
+		},
+		"every turn the same size": {
+			Name: "fixed", Turns: 3, First: 500, Add: [2]autoscale.Tokens{100, 100},
+			Reply: [2]autoscale.Tokens{50, 50}, Pause: [2]time.Duration{time.Second, time.Second}, Seed: 9,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := Default()
+			w := &world{m: m, cfg: m.Config(autoscale.Balanced), now: epoch}
+			w.servers = []*server{{id: "gpu-1", state: autoscale.Ready, since: epoch, cache: map[string]*entry{}}}
+			one := &agent{Agent: a, rng: rand.New(rand.NewSource(a.Seed)), next: epoch}
+
+			var sent []Turn
+			for range a.Turns {
+				w.arrive([]*agent{one})
+				if len(w.queue) != 1 {
+					t.Fatalf("after %d requests the simulator has %d in line, want the agent's next one", len(sent), len(w.queue))
+				}
+				r := w.queue[0]
+				w.admit()
+				w.now = r.done
+				w.finishReplies()
+				sent = append(sent, Turn{Prompt: r.prompt, Reply: r.reply, Pause: one.next.Sub(r.done)})
+				w.now = one.next
+			}
+
+			script := Script(a)
+			if len(script) != len(sent) {
+				t.Fatalf("the script has %d requests and the simulator sent %d", len(script), len(sent))
+			}
+			for i := range sent {
+				if script[i] != sent[i] {
+					t.Errorf("request %d: the script says %+v and the simulator sent %+v", i+1, script[i], sent[i])
+				}
+			}
+		})
+	}
+}
