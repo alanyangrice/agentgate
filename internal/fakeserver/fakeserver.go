@@ -133,6 +133,14 @@ type Stats struct {
 	// from the start. vLLM reports the same count as
 	// vllm:num_preemptions_total.
 	Preemptions int `json:"preemptions"`
+	// PromptTokens is how many prompt tokens the server has taken in,
+	// counted once the prompt has been read, and CachedPromptTokens is
+	// how many of those it already held. GeneratedTokens is how many
+	// reply tokens it has written, counted one by one. GET /metrics
+	// reports the three under vLLM's names.
+	PromptTokens       int `json:"prompt_tokens"`
+	CachedPromptTokens int `json:"cached_prompt_tokens"`
+	GeneratedTokens    int `json:"generated_tokens"`
 }
 
 // Server is one fake model server.
@@ -165,6 +173,7 @@ func New(cfg Config) *Server {
 	s.mux.HandleFunc("GET /v1/models", s.handleModels)
 	s.mux.HandleFunc("POST /v1/chat/completions", s.handleChat)
 	s.mux.HandleFunc("GET /fake/stats", s.handleStats)
+	s.mux.Handle("GET /metrics", s.metrics())
 	s.mux.HandleFunc("PUT /fake/behavior", s.handleBehavior)
 	s.mux.HandleFunc("PUT /fake/drain", s.handleDrain)
 	return s
@@ -492,6 +501,10 @@ func (s *Server) generate(ctx context.Context, w http.ResponseWriter, req openai
 		return canceled
 	}
 	s.remember(req.Messages)
+	s.count(func(st *Stats) {
+		st.PromptTokens += usage.PromptTokens
+		st.CachedPromptTokens += cached
+	})
 
 	id := fmt.Sprintf("chatcmpl-fake-%d", time.Now().UnixNano())
 	chunk := func(delta *openai.Message, finishReason *string) openai.Chunk {
@@ -542,6 +555,7 @@ func (s *Server) generate(ctx context.Context, w http.ResponseWriter, req openai
 		if !ok || !pause(read(recompute)) || !pause(perToken) {
 			return canceled
 		}
+		s.count(func(st *Stats) { st.GeneratedTokens++ })
 		if req.Stream {
 			send(chunk(&piece, nil))
 		} else {
