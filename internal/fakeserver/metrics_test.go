@@ -78,26 +78,28 @@ func TestMetricsCountTheTokensTheRepliesReported(t *testing.T) {
 // What is running, what waits inside the server and how full its memory is
 // are reported as they are at that moment, and a preemption is counted.
 func TestMetricsShowWhatIsRunningAndWaitingAndHowFullMemoryIs(t *testing.T) {
-	fake := New(Config{CacheTokens: 200, Behavior: Behavior{TokensPerSecond: 20}})
+	fake := New(Config{CacheTokens: 400, Behavior: Behavior{TokensPerSecond: 20}})
 	ts := httptest.NewServer(fake.Handler())
 	defer ts.Close()
 
-	running := ask(ts.URL, 100, 4)
-	waitFor(t, "the first request is running", func() bool { return fake.Stats().TokensHeld >= 100 })
-	large := ask(ts.URL, 150, 4) // 100 + 150 is more than 200, so it waits inside the server
+	// Two run and one waits, so that the two numbers cannot be taken for
+	// each other.
+	first, second := ask(ts.URL, 100, 4), ask(ts.URL, 100, 4)
+	waitFor(t, "the first two requests are running", func() bool { return fake.Stats().TokensHeld >= 200 })
+	large := ask(ts.URL, 250, 4) // 200 + 250 is more than 400, so it waits inside the server
 	waitFor(t, "the large request waits", func() bool { return fake.Stats().Waited == 1 })
 
-	if got := metric(t, ts.URL, "vllm:num_requests_running"); got != 1 {
-		t.Errorf("%v requests reported running, want 1", got)
+	if got := metric(t, ts.URL, "vllm:num_requests_running"); got != 2 {
+		t.Errorf("%v requests reported running, want 2", got)
 	}
 	if got := metric(t, ts.URL, "vllm:num_requests_waiting"); got != 1 {
 		t.Errorf("%v requests reported waiting, want 1", got)
 	}
-	// 100 prompt tokens and at most 4 reply tokens of 200.
+	// 200 prompt tokens and at most 8 reply tokens of 400.
 	if got := metric(t, ts.URL, "vllm:kv_cache_usage_perc"); got < 0.5 || got > 0.52 {
-		t.Errorf("memory is reported %v full, want between 0.50 and 0.52: one request of 100 to 104 tokens in 200", got)
+		t.Errorf("memory is reported %v full, want between 0.50 and 0.52: two requests of 100 to 104 tokens each in 400", got)
 	}
-	wantWhole(t, 4, running, large)
+	wantWhole(t, 4, first, second, large)
 	if got := metric(t, ts.URL, "vllm:kv_cache_usage_perc"); got != 0 {
 		t.Errorf("memory is reported %v full with nothing running, want 0", got)
 	}

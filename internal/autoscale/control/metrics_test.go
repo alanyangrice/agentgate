@@ -2,6 +2,7 @@ package control_test
 
 import (
 	"context"
+	"github.com/alanyangrice/agentgate/internal/admission"
 	"io"
 	"math"
 	"net/http"
@@ -173,6 +174,26 @@ func TestMetricsShowEachServersStateAndTheDecision(t *testing.T) {
 	shows(t, got, "gateway_autoscaler_look_ok", 1)
 	shows(t, got, "gateway_autoscaler_failed_steps", 0)
 	shows(t, got, `gateway_autoscaler_cloud_closed{cloud="aws"}`, 0)
+}
+
+// What the rule asked for and what was decided are two numbers. With more
+// agents than the servers allowed can hold they differ, and the page must
+// not show one for the other.
+func TestMetricsTellServersNeededFromServersWanted(t *testing.T) {
+	b := newBench(t)
+	b.start(t, "fake-2")
+	var crowd admission.Snapshot
+	for i := range 12 {
+		crowd.Conversations = append(crowd.Conversations, admission.ConversationSeen{ID: uint64(i + 1), PromptTokens: 9_000, SecondsSinceSeen: 0.1})
+	}
+	c := b.controller(t, nil, canned(t, crowd, listed("fake-2", anyServer(t), registry.Serving, 0)))
+	st := c.Step(context.Background(), time.Now())
+	if st.Need <= st.Want {
+		t.Fatalf("twelve large conversations need %d servers and %d are wanted; this test needs the limit to bite", st.Need, st.Want)
+	}
+	got := page(t, c)
+	shows(t, got, "gateway_autoscaler_servers_needed", float64(st.Need))
+	shows(t, got, "gateway_autoscaler_servers_wanted", float64(st.Want))
 }
 
 // A look that a gateway did not answer is shown as not ok and decided on
