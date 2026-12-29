@@ -23,8 +23,13 @@ type Config struct {
 	DrainDeadline time.Duration
 	// SpendingCap is the most that may be spent. Zero means no cap.
 	SpendingCap Dollars
-	// PricePerHour is what one running server costs.
+	// PricePerHour is what one running server costs, in a cloud that
+	// Clouds does not name.
 	PricePerHour Dollars
+	// Clouds has the price and the startup time of each cloud whose
+	// servers differ from that. It may be empty: then every server costs
+	// PricePerHour, and they are started in the order of their names.
+	Clouds map[core.CloudName]Cloud
 	// ReadSpeed is how many prompt tokens a server reads in a second. The
 	// what-if rule uses it to put a time on rereading a conversation.
 	ReadSpeed float64
@@ -47,6 +52,11 @@ func (c Config) Check() error {
 		return fmt.Errorf("price per hour is %v, and must be more than zero", c.PricePerHour)
 	case c.ReadSpeed <= 0:
 		return fmt.Errorf("read speed is %v tokens a second, and must be more than zero", c.ReadSpeed)
+	}
+	for name, cloud := range c.Clouds {
+		if cloud.PricePerHour <= 0 || cloud.Startup < 0 {
+			return fmt.Errorf("cloud %q has a price of %v an hour and a startup time of %v: the price must be more than zero and the time not below it", name, cloud.PricePerHour, cloud.Startup)
+		}
 	}
 	return nil
 }
@@ -80,8 +90,13 @@ type Observation struct {
 
 // Server is what is known about one server.
 type Server struct {
-	ID    core.ServerID
-	State State
+	ID core.ServerID
+	// Cloud is where it runs. It is empty when there is only one place.
+	Cloud core.CloudName
+	// Closed means its cloud gave no server lately (see Closures), so it
+	// is not started for now. It says nothing about a server that runs.
+	Closed bool
+	State  State
 	// Since is when it entered State.
 	Since time.Time
 	// Busy is how many of its slots are in use, and Held is how many
