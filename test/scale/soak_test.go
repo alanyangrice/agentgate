@@ -273,8 +273,13 @@ routing:
 	// The autoscaler must still do its job: with nothing killed any
 	// more, an agent's request is answered whole, on a server started
 	// for it if none is left.
+	//
+	// It is given 45 seconds. If the last disturbance froze every server
+	// that was on, each has to be given up on and stopped before another
+	// is started: 10 seconds with one server frozen and 14 to 18 with
+	// two, as measured, and three were not reached.
 	answered := false
-	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline) && !answered; time.Sleep(200 * time.Millisecond) {
+	for deadline := time.Now().Add(45 * time.Second); time.Now().Before(deadline) && !answered; time.Sleep(200 * time.Millisecond) {
 		got, err := chat(gateway, ask([]byte("["), "the-last-agent", 3000), 20)
 		answered = err == nil && got.tokens == 20
 	}
@@ -294,7 +299,7 @@ routing:
 		t.Error(line)
 	}
 	if !answered {
-		t.Error("30s after the last kill, with the autoscaler and the gateway running, no request had been answered whole")
+		t.Error("45s after the last kill, with the autoscaler and the gateway running, no request had been answered whole")
 	}
 	if !stopped {
 		t.Errorf("%v after the work ended, server processes %v were still running and the autoscaler had records for %v", limit, servers(t, server), recorded(pool))

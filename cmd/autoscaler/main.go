@@ -70,7 +70,7 @@ func run(log *slog.Logger) error {
 		capFlag  = flag.Float64("spending-cap", 0, "dollars after which every server is stopped; 0 for no cap")
 		price    = flag.Float64("price-per-hour", 3.36, "dollars one server costs for an hour, where no -cloud says")
 		billFile = flag.String("bill", "", "file that holds the money spent, so that the spending cap outlasts this program; two autoscalers must share it (default: bill.json in -dir)")
-		lost     = flag.Duration("lost-after", 30*time.Second, "how long a server that was serving may be missing from every gateway's list before it is stopped and replaced; keep it several times the gateways' drop_after")
+		lost     = flag.Duration("lost-after", 30*time.Second, "how long a server that was serving may be missing from every gateway's list before it is stopped and replaced, and never longer than -start-timeout; keep it several times the gateways' drop_after")
 		retry    = flag.Duration("retry-cloud", time.Minute, "how long a cloud is left alone after it failed to give a server; doubled after each failure that follows")
 
 		command  = flag.String("fakeserver", "fakeserver", "the fake model server program to run")

@@ -418,6 +418,13 @@ func TestWhenTheCheapCloudHasNoMachineTheOtherServesTheLoad(t *testing.T) {
 	if with.Refused > 8 {
 		t.Errorf("aws was asked and refused %d times in half an hour, want a handful", with.Refused)
 	}
+	// With one cloud there is nowhere else to go, so it is not left
+	// alone: it is asked at every look, and a server starts as soon as
+	// it has a machine. Left alone for a wait that doubles, it was still
+	// being left alone long after the half hour was over.
+	if without.Refused < 300 {
+		t.Errorf("aws alone was asked and refused %d times in half an hour, want it asked at every look, about 360 times", without.Refused)
+	}
 }
 
 // Once AWS has machines again the servers move back there, one at a time

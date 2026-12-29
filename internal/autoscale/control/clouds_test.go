@@ -268,6 +268,31 @@ func TestAServerNoGatewayHearsIsStoppedSoonAndReplacedInTheOtherCloud(t *testing
 	}
 }
 
+// A server that had served is given less time to be heard again than a
+// start is given, never more. Where a start is given one second, a lost
+// server is not left running, and its agent waiting, for the minute that
+// -lost-after says.
+func TestALostServerIsGivenNoLongerThanAStart(t *testing.T) {
+	w := start(t, serverKey)
+	w.opt.ActiveFor, w.opt.StartTimeout, w.opt.LostAfter = time.Minute, time.Second, time.Minute
+	f := newFront(t, w.gateway.URL)
+	c := w.autoscaler(t, nil, f.URL)
+	reply := w.ask(t, "fix the parser")
+	until(t, c, "the server is ready", 10*time.Second, ready("fake-1"))
+	whole(t, reply, 10*time.Second)
+	first := process(t, w.pool, "fake-1")
+
+	f.mode.Store(justStarted) // the gateway answers and lists no server
+	lost := time.Now()
+	watchSteps(t, c, "the lost server has been started again", 10*time.Second, func(control.Status) bool {
+		now := process(t, w.pool, "fake-1")
+		return now != 0 && now != first
+	})
+	if took := time.Since(lost); took < w.opt.StartTimeout {
+		t.Errorf("the lost server was started again after %v, want it given the %v a start is given", took.Round(time.Millisecond), w.opt.StartTimeout)
+	}
+}
+
 // With one cloud a lost server cannot be replaced anywhere else. It was
 // serving, so its cloud does work: it is stopped and started again in the
 // same look, and the agent does not wait out the time a cloud is left

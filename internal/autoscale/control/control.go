@@ -39,7 +39,8 @@ type Options struct {
 	// every gateway, while every gateway answers, before it is stopped as
 	// lost. It should be several times the gateways' own limit on missed
 	// heartbeats: a gateway that was just started lists no server for a
-	// moment. Zero means the limit on a start is used.
+	// moment. Zero, or a time longer than the limit on a start, means the
+	// limit on a start is used.
 	LostAfter time.Duration
 	// Retry is how long a cloud is left alone after it failed to give a
 	// server: the first time, and twice as long after each failure that
@@ -327,7 +328,9 @@ func (c *Controller) step(ctx context.Context, now time.Time) Status {
 		// which on a real cloud is that cloud's own API and does not need
 		// the link the server was cut off from.
 		limit, what := c.opt.StartTimeout, "stop a server that did not start"
-		if c.served[s.ID] && c.opt.LostAfter > 0 {
+		// Shorter, never longer: where a start is given less time than
+		// that, the lost server gets no more than a start does.
+		if c.served[s.ID] && c.opt.LostAfter > 0 && c.opt.LostAfter < c.opt.StartTimeout {
 			limit, what = c.opt.LostAfter, "stop a server no gateway hears"
 		}
 		if s.State == autoscale.Starting && watching && now.Sub(seen) > limit {
