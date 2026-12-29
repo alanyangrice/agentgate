@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<!--
+  The project's one-page website. GitHub Pages serves this folder as it is
+  (the empty .nojekyll file beside this page turns the site builder off).
+  Everything is in this one file and it loads nothing from another site, so
+  it can be opened straight from disk. The words and numbers come from
+  README.md: change them there first, then here.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgentGate: a gateway for coding agents that share GPU model servers</title>
+<meta name="description" content="An open-source gateway, written in Go, that lets a swarm of coding agents and a person share a small pool of GPU model servers through one OpenAI-compatible address.">
+<meta property="og:title" content="AgentGate">
+<meta property="og:description" content="A Go gateway that lets coding agents and a person share a small pool of GPU model servers: fair queueing, cache-aware routing, failover in mid-reply, and autoscaling.">
+<meta property="og:type" content="website">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230f766e'/%3E%3Cpath d='M9 22V10h14v12M16 10v12' stroke='white' stroke-width='2.5' fill='none' stroke-linecap='round'/%3E%3C/svg%3E">
+<style>
+  :root {
+    --bg: #fbfaf7;
+    --card: #ffffff;
+    --ink: #1c1b19;
+    --soft: #5d5a54;
+    --line: #e4e0d8;
+    --accent: #0f766e;
+    --accent-ink: #ffffff;
+    --note-bg: #fdf6e3;
+    --note-line: #e8d9a8;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #141413;
+      --card: #1e1d1b;
+      --ink: #eeebe4;
+      --soft: #a8a39a;
+      --line: #33312d;
+      --accent: #5eead4;
+      --accent-ink: #0b2e2a;
+      --note-bg: #2a2516;
+      --note-line: #57491f;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 17px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main, header, footer { max-width: 920px; margin: 0 auto; padding: 0 22px; }
+  header { padding-top: 56px; padding-bottom: 8px; }
+  h1 { font-size: clamp(2.2rem, 7vw, 3.4rem); line-height: 1.1; margin: 0 0 14px; letter-spacing: -0.02em; }
+  h2 { font-size: 1.55rem; line-height: 1.25; margin: 56px 0 14px; letter-spacing: -0.01em; }
+  h3 { font-size: 1.05rem; margin: 0 0 6px; }
+  p { margin: 0 0 14px; }
+  a { color: var(--accent); }
+  .lead { font-size: clamp(1.1rem, 3.4vw, 1.3rem); color: var(--soft); max-width: 40em; }
+  .buttons { display: flex; flex-wrap: wrap; gap: 10px; margin: 22px 0 6px; }
+  .button {
+    display: inline-block; padding: 11px 18px; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--card); color: var(--ink);
+    text-decoration: none; font-weight: 600;
+  }
+  .button.main { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+  .note {
+    background: var(--note-bg); border: 1px solid var(--note-line);
+    border-radius: 10px; padding: 16px 18px; margin-top: 30px;
+  }
+  .note p:last-child { margin-bottom: 0; }
+  ul { padding-left: 1.2em; margin: 0 0 14px; }
+  li { margin-bottom: 8px; }
+  .grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 18px; }
+  .card p { color: var(--soft); margin: 0; font-size: 0.97rem; }
+  .small { color: var(--soft); font-size: 0.92rem; }
+
+  /* The path of one request, drawn as boxes. One column on a phone. */
+  .flow { display: grid; gap: 8px; margin: 18px 0 8px; }
+  .flow .row { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+  .box { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; text-align: center; }
+  .box b { display: block; }
+  .box span { color: var(--soft); font-size: 0.88rem; }
+  .box.strong { border-color: var(--accent); border-width: 2px; }
+  .arrow { text-align: center; color: var(--soft); line-height: 1; font-size: 1.2rem; }
+
+  .numbers { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); }
+  .number { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 18px; }
+  .number .big { font-size: 2.1rem; font-weight: 700; line-height: 1.1; color: var(--accent); letter-spacing: -0.02em; }
+  .number .what { margin: 8px 0 8px; }
+  .tag { display: inline-block; font-size: 0.78rem; border: 1px solid var(--line); border-radius: 99px; padding: 2px 10px; color: var(--soft); }
+
+  figure { margin: 22px 0 0; }
+  figure img { display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: 10px; background: #fff; }
+  /* The dashboard picture is very tall, so only its top part is shown. */
+  figure img.top { aspect-ratio: 17 / 10; object-fit: cover; object-position: top; background: #111; }
+  figcaption { color: var(--soft); font-size: 0.9rem; margin-top: 8px; }
+
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; padding: 0; margin: 0; list-style: none; }
+  .chips li { margin: 0; background: var(--card); border: 1px solid var(--line); border-radius: 99px; padding: 5px 13px; font-size: 0.93rem; }
+  footer { margin-top: 64px; padding-top: 22px; padding-bottom: 48px; border-top: 1px solid var(--line); color: var(--soft); font-size: 0.93rem; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>AgentGate</h1>
+  <p class="lead">A gateway, written in Go, that lets a swarm of coding agents and a person share a small pool of GPU model servers through one OpenAI-compatible address.</p>
+  <p class="lead">It decides whose request runs next, which server runs it, what happens when a server or a gateway dies in the middle of a reply, and how many servers should be on.</p>
+  <div class="buttons">
+    <a class="button main" href="https://github.com/alanyangrice/agentgate">See the code on GitHub</a>
+    <a class="button" href="https://github.com/alanyangrice/agentgate/blob/main/docs/design.md">Read the design</a>
+  </div>
+
+  <div class="note">
+    <p><b>Where it stands.</b> AgentGate is an open-source project built by one person. The gateway, the autoscaler, Redis and the Kubernetes chart are the real programs. The model servers are fakes that stand in for <a href="https://github.com/vllm-project/vllm">vLLM</a>, and the clouds are two groups of those fakes with a stand-in for the network between them.</p>
+    <p>No real GPU has served a request yet. Every number on this page was measured on the fake servers or on a simulator, and says which.</p>
+  </div>
+</header>
+
+<main>
+
+  <h2>The problem</h2>
+  <p>Agents that write code are an odd kind of traffic, and a plain load balancer handles it badly.</p>
+  <ul>
+    <li><b>A reply streams for minutes.</b> If its server dies half way, an agent working alone takes the cut-off reply as final and stops until a person types "continue".</li>
+    <li><b>Every turn repeats the whole conversation.</b> The server that read the earlier turns has them cached and only reads the new part. Any other server reads everything again.</li>
+    <li><b>A GPU server is paid for by the hour, takes minutes to start, and holds a fixed amount of conversation.</b> Too few servers and they push each other's conversations out of memory. Too many and most of the bill is for idle machines.</li>
+    <li><b>A person's quick question should not wait behind twenty agents.</b></li>
+  </ul>
+
+  <h2>How it fits together</h2>
+  <div class="flow" role="img" aria-label="Coding agents and a person send requests to a front door, which sends them to the gateway in use, or to the gateway standing by if the first is down. The gateways share a count of slots through Redis and send each request to a model server in one of two clouds. An autoscaler starts and stops the model servers.">
+    <div class="row">
+      <div class="box"><b>Coding agents</b><span>a swarm, in the background</span></div>
+      <div class="box"><b>A person</b><span>laptop or phone</span></div>
+    </div>
+    <div class="arrow">&darr;</div>
+    <div class="row">
+      <div class="box"><b>Front door</b><span>beside each client, picks the first healthy gateway</span></div>
+    </div>
+    <div class="arrow">&darr;</div>
+    <div class="row">
+      <div class="box strong"><b>Gateway in use</b><span>keys, waiting line, routing, failover</span></div>
+      <div class="box"><b>Gateway standing by</b><span>takes over if the first is down</span></div>
+      <div class="box"><b>Redis</b><span>the slots in use, shared by both gateways</span></div>
+    </div>
+    <div class="arrow">&darr;</div>
+    <div class="row">
+      <div class="box"><b>Model servers, cloud A</b><span>send a heartbeat every second</span></div>
+      <div class="box"><b>Model servers, cloud B</b><span>further away, used when it pays</span></div>
+      <div class="box"><b>Autoscaler</b><span>starts and stops servers, under a spending cap</span></div>
+    </div>
+  </div>
+  <p class="small">One request: the gateway turns the key into a source, estimates the prompt's tokens, and puts the request in the waiting line. The line gives it one slot on one named server. The reply is passed on piece by piece as it arrives. If the server fails, the request goes back in the line and the reply is carried on elsewhere.</p>
+
+  <h2>What it does</h2>
+  <div class="grid">
+    <div class="card">
+      <h3>Who goes next</h3>
+      <p>One key per source, each with a priority. People go before background work, sources take turns so that a swarm of twenty counts as one, and a background request that has waited long enough is promoted so that it is never starved.</p>
+    </div>
+    <div class="card">
+      <h3>Which server</h3>
+      <p>Each request goes to the server expected to start its reply soonest: the wait for a slot, plus the time to read what that server has not already cached. An agent's next turn goes back to the server that read the earlier ones.</p>
+    </div>
+    <div class="card">
+      <h3>When a model server fails</h3>
+      <p>A server that fails in mid-reply is hidden from the client. Another server is asked to write on from the part the client already has. If the reply cannot be finished, the client gets a clear error and never a hung request.</p>
+    </div>
+    <div class="card">
+      <h3>When a gateway fails</h3>
+      <p>Two gateways run, one in use and one standing by. They share the count of slots in use through Redis, as leases that run out, so a crashed gateway's slots free themselves. A planned restart finishes its requests first.</p>
+    </div>
+    <div class="card">
+      <h3>How many servers</h3>
+      <p>The autoscaler forecasts how much conversation the active agents will hold by the time a new server could be ready, and keeps enough servers on to hold it. With nobody working it goes to zero. A spending cap outlasts a restart.</p>
+    </div>
+    <div class="card">
+      <h3>Running and watching it</h3>
+      <p>One Helm chart runs it on Kubernetes, and the gateway is replaced under load without dropping a request. Prometheus metrics, two Grafana dashboards and nine alerts cover health, speed, cost and what the autoscaler is doing.</p>
+    </div>
+  </div>
+
+  <h2>What was measured</h2>
+  <p>None of this ran on a GPU. The reading speed, the startup time and the memory of a server are estimates, so the numbers rank the choices against each other. They do not predict a bill.</p>
+  <div class="numbers">
+    <div class="number">
+      <div class="big">80%</div>
+      <p class="what">of prompt tokens found already cached with the routing rule that was built, against 44% for sending each request to the least loaded server. About 81% is the most this load allows.</p>
+      <span class="tag">20 agents on four fake servers</span>
+    </div>
+    <div class="number">
+      <div class="big">Under a third</div>
+      <p class="what">of the cost of three servers always on, with swarm requests within 1.5 seconds of as fast. That is the forecast rule, compared with four others.</p>
+      <span class="tag">simulator, ten loads, five seeds</span>
+    </div>
+    <div class="number">
+      <div class="big">Within 3%</div>
+      <p class="what">on cost, and within 2% on how long requests take, when the same load is played against the simulator and against the real gateway and autoscaler.</p>
+      <span class="tag">real programs, fake servers</span>
+    </div>
+    <div class="number">
+      <div class="big">0 left running</div>
+      <p class="what">In 25 minutes under load the autoscaler was killed 201 times, a server 121 times and the gateway 90 times. No server was left on with nobody to stop it.</p>
+      <span class="tag">real programs, fake servers</span>
+    </div>
+    <div class="number">
+      <div class="big">1,188,487</div>
+      <p class="what">states checked in a TLA+ model of two gateways sharing slots through Redis, in every order of events, with gateways crashing and restarting.</p>
+      <span class="tag">model checker</span>
+    </div>
+    <div class="number">
+      <div class="big">188 s to 16 s</div>
+      <p class="what">is how long a person waits for a first token when the cheaper cloud has no machine for 30 minutes, with one cloud and then with a second one.</p>
+      <span class="tag">simulator</span>
+    </div>
+  </div>
+
+  <figure>
+    <img src="autoscaling-cost.svg" alt="A chart of what each scaling rule costs against how long a swarm request takes. The forecast rule sits near the low-cost, fast corner." loading="lazy" width="860" height="558">
+    <figcaption>What each scaling rule costs, against how long a swarm request takes. Simulated.</figcaption>
+  </figure>
+
+  <figure>
+    <a href="monitoring-overview.png"><img class="top" src="monitoring-overview.png" alt="The top of a Grafana dashboard: requests a minute, failures, model servers serving, gateways answering, and time to the first word." loading="lazy" width="1700" height="1000"></a>
+    <figcaption>The top of the overview dashboard, during a load test on fake servers. Tap it for the whole dashboard.</figcaption>
+  </figure>
+
+  <h2>How it is checked</h2>
+  <ul>
+    <li><b>By running the real programs.</b> One command starts them and checks them from outside, including killing a model server in mid-reply and killing the gateway in use.</li>
+    <li><b>A check must be able to fail.</b> A new test is run once against the behaviour broken on purpose, to see that it fails.</li>
+    <li><b>Choices are written down with their evidence.</b> Each open design question has what was chosen, what was measured and what the alternatives were.</li>
+    <li><b>Every pull request runs all of it:</b> lint, tests with the race detector, the real programs, a load test, the TLA+ model, the chart on a Kubernetes cluster, and the dashboards.</li>
+  </ul>
+
+  <h2>Built with</h2>
+  <ul class="chips">
+    <li>Go</li><li>Redis</li><li>Kubernetes</li><li>Helm</li><li>KEDA</li><li>Prometheus</li><li>Grafana</li><li>TLA+</li><li>k6</li>
+  </ul>
+
+  <h2>Not built yet</h2>
+  <ul>
+    <li><b>A real GPU.</b> A real vLLM server behind the gateway, with the reading speed and memory measured on it.</li>
+    <li><b>Real clouds.</b> Starting and stopping machines in AWS and Azure. Today a "cloud" is a group of fake servers on one machine.</li>
+    <li><b>A real agent as the client.</b> The gateway has been driven by <code>curl</code>, the tests and a load test, not yet by a coding agent.</li>
+  </ul>
+
+</main>
+
+<footer>
+  <p>AgentGate is open source. The code, the design notes and the measurements are at <a href="https://github.com/alanyangrice/agentgate">github.com/alanyangrice/agentgate</a>.</p>
+  <p>Built by Alan Yang (<a href="https://github.com/alanyangrice">alanyangrice</a> on GitHub).</p>
+</footer>
+
+</body>
+</html>
