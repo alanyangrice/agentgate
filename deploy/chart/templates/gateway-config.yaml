@@ -11,7 +11,11 @@ data:
     # How long a gateway that is told to stop may take to finish its
     # requests. A little under what Kubernetes allows the pod, so that the
     # gateway ends them itself and is not killed in the middle.
-    shutdown_timeout: {{ sub (int .Values.gateway.terminationGraceSeconds) (add (int .Values.gateway.preStopSeconds) 10) }}s
+    shutdown_timeout: {{ sub (int .Values.gateway.terminationGraceSeconds) 10 }}s
+    # For the first seconds of that time it still takes new requests: the
+    # cluster needs a moment to stop sending them to a pod that is going
+    # away. After it a new chat request is refused.
+    shutdown_handover: {{ .Values.gateway.handoverSeconds }}s
     # The keys themselves are in the Secret. key_env names the environment
     # variable each one arrives in.
     sources:

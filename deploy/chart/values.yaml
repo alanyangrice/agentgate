@@ -37,9 +37,12 @@ gateway:
   # When Kubernetes replaces the gateway's pod, the old one is given this
   # long to finish the replies it is writing before it is killed.
   terminationGraceSeconds: 900
-  # The old pod waits this long before it is told to stop, so that the
-  # cluster has stopped sending it new requests by then.
-  preStopSeconds: 5
+  # A gateway that is told to stop still takes new requests for this long,
+  # so that the cluster has stopped sending it any by the time it refuses
+  # them. It is the gateway's own shutdown_handover. Kubernetes has a pause
+  # of its own for programs that close at once (a preStop sleep). The
+  # gateway does the waiting itself, so the chart needs none.
+  handoverSeconds: 5
   resources:
     requests: {cpu: 100m, memory: 64Mi}
     limits: {cpu: "1", memory: 256Mi}

@@ -266,11 +266,11 @@ pass "Redis's pod is deleted: no client notices, and the replacement comes back 
 # -- the gateway is replaced: a rolling update --
 #
 # First an idle gateway, while one client asks 20 times a second for the
-# list of models. An idle gateway has nothing to finish, so it leaves the
-# moment it is told to stop. The cluster needs a moment longer to stop
-# sending it requests, and a request sent in that moment must not find the
-# door closed. That is what the pause before the old pod is told (preStop)
-# is for.
+# list of models. An idle gateway has nothing to finish. The cluster needs
+# a moment to stop sending it requests all the same, and a request sent in
+# that moment must not find the door closed. That is what the gateway's
+# handover is for: told to stop, it serves for five more seconds
+# (gateway.handoverSeconds).
 before="$(gateway_pod)"
 ( for _ in $(seq 300); do
     curl -s -m 2 -o /dev/null -w '%{http_code}\n' "$url/v1/models" -H "Authorization: Bearer $key"; sleep 0.05

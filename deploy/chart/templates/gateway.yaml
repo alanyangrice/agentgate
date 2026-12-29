@@ -54,14 +54,6 @@ spec:
             httpGet: {path: /healthz, port: http}
             periodSeconds: 5
             failureThreshold: 3
-          lifecycle:
-            # Run before the pod is told to stop. The cluster needs a moment
-            # to stop sending new requests to a pod that is going away. A
-            # gateway that is told to stop leaves as soon as it has nothing
-            # to do, so without this wait a request sent in that moment
-            # could find the door closed.
-            preStop:
-              sleep: {seconds: {{ .Values.gateway.preStopSeconds }}}
           # requests: what the pod is promised, and what the scheduler
           # counts when it picks a machine. limits: the most it may use.
           # Over the CPU limit it is slowed down. Over the memory limit it
