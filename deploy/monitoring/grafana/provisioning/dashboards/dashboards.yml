@@ -1,0 +1,14 @@
+# Loads every dashboard in grafana/dashboards when Grafana starts, and
+# again within ten seconds of a file changing.
+#
+# A dashboard can be changed in the browser to try something. The files
+# win when Grafana starts again, so to keep a change, export the dashboard
+# as JSON (Share, Export) into grafana/dashboards and commit it.
+apiVersion: 1
+providers:
+  - name: gateway
+    type: file
+    allowUiUpdates: true
+    updateIntervalSeconds: 10
+    options:
+      path: /var/lib/grafana/dashboards

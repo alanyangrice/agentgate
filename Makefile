@@ -1,6 +1,6 @@
 # Everyday commands. "make check" is what CI runs.
 
-.PHONY: build test test-redis redis redis-down lint verify verify-redis load scale scale-real soak model check run k8s-up k8s-verify k8s-down
+.PHONY: build test test-redis redis redis-down lint verify verify-redis load scale scale-real soak model check run k8s-up k8s-verify k8s-down dashboards dashboards-demo dashboards-test dashboards-verify dashboards-down
 
 build: ## Build both programs into bin/
 	go build -o bin/ ./cmd/...
@@ -53,6 +53,21 @@ k8s-verify: ## The same, then check it from outside, including replacing the gat
 
 k8s-down: ## Delete the local cluster
 	scripts/k8s.sh down
+
+dashboards: ## Start Prometheus and Grafana beside "make run" (docs/monitoring.md; needs Docker)
+	scripts/monitoring.sh up
+
+dashboards-demo: ## Run everything with an autoscaler and load until Ctrl-C, so that every panel moves
+	scripts/monitoring.sh demo
+
+dashboards-test: ## Check the Prometheus config and hold each alert to its limit
+	scripts/monitoring.sh test
+
+dashboards-verify: ## Run everything for three minutes and check every panel and alert from outside
+	scripts/monitoring.sh verify
+
+dashboards-down: ## Stop Prometheus and Grafana
+	scripts/monitoring.sh down
 
 run: ## Run the gateway and two fake model servers until Ctrl-C
 	scripts/local.sh run

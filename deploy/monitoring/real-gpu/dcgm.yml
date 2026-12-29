@@ -1,0 +1,29 @@
+# The hardware numbers of each GPU: how busy it is, its memory, power and
+# temperature. They come from NVIDIA's DCGM exporter, which runs beside
+# vLLM on every GPU server and listens on port 9400. A fake model server
+# has no GPU and no exporter, so this file is not read until it is copied
+# into scrape/ (docs/monitoring.md, "The first real GPU").
+#
+# The servers are found the same way as in the model-server job, and the
+# port of each address is changed to the exporter's. That gives the
+# hardware numbers the same "server" and "cloud" labels as vLLM's, so one
+# dashboard row shows both.
+scrape_configs:
+  - job_name: gpu
+    http_sd_configs:
+      - url: http://host.docker.internal:8080/debug/targets
+        refresh_interval: 5s
+        authorization:
+          credentials_file: /etc/prometheus/gateway-key
+      - url: http://host.docker.internal:8081/debug/targets
+        refresh_interval: 5s
+        authorization:
+          credentials_file: /etc/prometheus/gateway-key
+    relabel_configs:
+      - source_labels: [__address__]
+        regex: (.+):\d+
+        target_label: __address__
+        replacement: $1:9400
+      # The exporter speaks plain http whatever the model server speaks.
+      - target_label: __scheme__
+        replacement: http

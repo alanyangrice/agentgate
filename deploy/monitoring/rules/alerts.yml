@@ -1,0 +1,131 @@
+# The alerts. Each one is a question Prometheus asks every few seconds. An
+# alert whose answer stays "yes" for as long as its "for" says is firing.
+#
+# Nothing sends them anywhere yet: they show on the overview dashboard and
+# on Prometheus's own /alerts page (docs/open-questions.md, question 26).
+# rules/alerts_test.yml holds each one to its limit, just under and just
+# over. Run it with "make dashboards-test".
+#
+# The two waiting limits are placeholders. How long a person's question
+# may wait is open question 8.
+groups:
+  - name: gateway-alerts
+    rules:
+      # The share of the spending cap that is spent, from 0 to 1, kept
+      # under a name so that the dashboard draws the number the alerts
+      # below go by. Nothing is recorded while no cap is set. It is in this
+      # group, before the alerts, because the rules of one group run in
+      # order: in a group of its own the alerts would read the value of
+      # the look before.
+      - record: gateway:spend_share_of_cap:ratio
+        expr: |
+          max(gateway_autoscaler_spent_dollars_total)
+          /
+          (max(gateway_autoscaler_spending_cap_dollars) > 0)
+
+      # Of the requests that got a slot in the last five minutes, the
+      # slowest 1 in 100 waited longer than this. A person's question
+      # should start at once, so its limit is short.
+      #
+      # The wait is counted when a request gets its slot. A request that
+      # is still waiting is not in this number, so a line that has stopped
+      # moving altogether shows as NoServerForWaitingRequests, not here.
+      - alert: WaitInLineHigh
+        expr: |
+          histogram_quantile(0.99, sum by (le, priority) (rate(gateway_queue_wait_seconds_bucket{priority="interactive"}[5m]))) > 5
+        for: 5m
+        labels:
+          severity: warning
+          priority: interactive
+        annotations:
+          summary: A person's requests wait too long in line
+          description: 'The slowest 1 in 100 requests from a person waited {{ $value | humanizeDuration }} for a slot over the last five minutes. The limit is 5 seconds.'
+
+      - alert: WaitInLineHigh
+        expr: |
+          histogram_quantile(0.99, sum by (le, priority) (rate(gateway_queue_wait_seconds_bucket{priority="background"}[5m]))) > 60
+        for: 10m
+        labels:
+          severity: warning
+          priority: background
+        annotations:
+          summary: The swarm's requests wait too long in line
+          description: 'The slowest 1 in 100 background requests waited {{ $value | humanizeDuration }} for a slot over the last five minutes. The limit is 60 seconds.'
+
+      # Requests are waiting and no model server is serving, for longer
+      # than a server takes to start. The autoscaler should have had one
+      # up by now, so it is stuck, at its spending cap, or not running.
+      # Each gateway counts its own line, so the lines are added up. Both
+      # gateways hear the same servers, so the larger count is taken.
+      - alert: NoServerForWaitingRequests
+        expr: |
+          sum(gateway_waiting_requests) > 0
+          and on ()
+          sum(max by (cloud) (gateway_servers{state="serving"})) == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: Requests are waiting and no model server is serving
+          description: '{{ $value }} requests have been waiting for five minutes with no model server to run them.'
+
+      # The money spent has passed a share of the spending cap. One of the
+      # three shows at a time. At the cap itself the autoscaler stops every
+      # server, so 90% is the last warning before that.
+      - alert: SpendPast50PercentOfCap
+        expr: gateway:spend_share_of_cap:ratio >= 0.5 < 0.75
+        labels:
+          severity: info
+        annotations:
+          summary: Half of the spending cap is spent
+          description: '{{ $value | humanizePercentage }} of the spending cap is spent.'
+
+      - alert: SpendPast75PercentOfCap
+        expr: gateway:spend_share_of_cap:ratio >= 0.75 < 0.9
+        labels:
+          severity: warning
+        annotations:
+          summary: Three quarters of the spending cap are spent
+          description: '{{ $value | humanizePercentage }} of the spending cap is spent.'
+
+      - alert: SpendPast90PercentOfCap
+        expr: gateway:spend_share_of_cap:ratio >= 0.9
+        labels:
+          severity: critical
+        annotations:
+          summary: The spending cap is nearly reached
+          description: '{{ $value | humanizePercentage }} of the spending cap is spent. At 100% the autoscaler stops every server.'
+
+      # A model server has had nothing running, nothing waiting and has
+      # written nothing for half an hour. The autoscaler removes a server
+      # after about fifteen quiet minutes (-quiet 5m, -active-for 10m), so
+      # one that is idle for twice that is being paid for by mistake.
+      #
+      # The tokens are asked about because running and waiting are only
+      # looked at every few seconds. A server that answers a short request
+      # now and then can be caught between two of them every time, and it
+      # is not idle.
+      - alert: GPUIdle
+        expr: |
+          (vllm:num_requests_running + vllm:num_requests_waiting) == 0
+          and
+          rate(vllm:generation_tokens_total[5m]) == 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Model server {{ $labels.server }} is on with nothing to do'
+          description: 'Model server {{ $labels.server }} in {{ $labels.cloud }} has run nothing for 30 minutes and is still being paid for.'
+
+      # A gateway or the autoscaler does not answer Prometheus. Every
+      # other alert reads their numbers, so without this one a dead
+      # gateway would look like a quiet one. Model servers are left out:
+      # they are stopped on purpose all day.
+      - alert: TargetDown
+        expr: up{job=~"gateway|autoscaler"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: '{{ $labels.job }} at {{ $labels.instance }} does not answer'
+          description: 'Prometheus has not been able to read {{ $labels.job }} at {{ $labels.instance }} for a minute, so its numbers and the alerts built on them are blind.'

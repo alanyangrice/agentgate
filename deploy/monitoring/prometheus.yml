@@ -1,0 +1,54 @@
+# What Prometheus collects, and how often. Prometheus asks each program
+# for its /metrics page every few seconds and keeps the answers, so that a
+# dashboard can draw how a number changed.
+#
+# The addresses are the ones "make run" and "make dashboards-demo" use on
+# this machine. Prometheus runs in a container, and host.docker.internal
+# is this machine as seen from inside one. scripts/monitoring.sh changes
+# the ports in a copy of this file when it runs the checks on other ports.
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+rule_files:
+  - rules/recording.yml
+  - rules/alerts.yml
+
+# The numbers of a real GPU (how busy, how hot) come from NVIDIA's own
+# exporter beside each model server. There is none beside a fake server, so
+# that job lives in real-gpu/ and is not read here. To switch it on, copy
+# real-gpu/dcgm.yml into scrape/ (docs/monitoring.md, "The first real GPU").
+scrape_config_files:
+  - scrape/*.yml
+
+scrape_configs:
+  - job_name: gateway
+    static_configs:
+      - targets: ["host.docker.internal:8080", "host.docker.internal:8081"]
+
+  - job_name: autoscaler
+    static_configs:
+      - targets: ["host.docker.internal:8090"]
+
+  # Model servers come and go as the autoscaler starts and stops them, so
+  # they cannot be listed here. Each gateway knows every one of them from
+  # its heartbeats and serves the list at /debug/targets. Both gateways are
+  # asked, so that the list survives one of them. A server that both name
+  # is collected once.
+  - job_name: model-server
+    http_sd_configs:
+      - url: http://host.docker.internal:8080/debug/targets
+        refresh_interval: 5s
+        authorization:
+          credentials_file: /etc/prometheus/gateway-key
+      - url: http://host.docker.internal:8081/debug/targets
+        refresh_interval: 5s
+        authorization:
+          credentials_file: /etc/prometheus/gateway-key
+    relabel_configs:
+      # A server on this machine tells the gateway it is at 127.0.0.1,
+      # which inside the container would be the container itself.
+      - source_labels: [__address__]
+        regex: (?:127\.0\.0\.1|localhost):(\d+)
+        target_label: __address__
+        replacement: host.docker.internal:$1
