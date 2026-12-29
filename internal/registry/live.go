@@ -96,6 +96,14 @@ func NewLive(fixed []core.Server, limits Limits, log *slog.Logger) *Live {
 	return r
 }
 
+// MaxDelay is the longest delay a heartbeat may report. Routing weighs a
+// server's delay against the time a request takes to read, so a wrong number
+// must not get in. A server this far away could not serve anyone: its
+// heartbeats would be late and it would be dropped from the list.
+const MaxDelay = time.Minute
+
+var errDelay = fmt.Errorf("delay_ms must be between 0 and %d", MaxDelay/time.Millisecond)
+
 // Heartbeat records that the server is alive now, and what state it says
 // it is in. It adds a server that is not known yet, and takes over the
 // address and size of one that is, so a server that comes back changed is
@@ -104,8 +112,8 @@ func (r *Live) Heartbeat(s core.Server, state State) error {
 	if u, err := url.Parse(s.URL); s.ID == "" || err != nil || u.Scheme == "" || u.Host == "" || s.Slots <= 0 || s.CacheTokens <= 0 {
 		return errors.New("a model server needs an id, a full url such as http://host:port, and slots and cache_tokens above 0")
 	}
-	if s.Delay < 0 {
-		return errors.New("delay_ms cannot be below 0")
+	if s.Delay < 0 || s.Delay > MaxDelay {
+		return errDelay
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()

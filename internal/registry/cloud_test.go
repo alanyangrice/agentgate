@@ -83,8 +83,13 @@ func TestHeartbeatSaysWhichCloudTheServerIsInAndHowFarAwayItIs(t *testing.T) {
 	}
 
 	// A name that could not be a file name or a metric label is refused,
-	// and so is a delay below zero. The server is not put on the list.
-	for _, more := range []string{`,"cloud":"Azure East"`, `,"cloud":"a/b"`, `,"cloud":7`, `,"delay_ms":-1`, `,"delay_ms":"soon"`} {
+	// and so is a delay below zero or above a minute. Routing weighs the
+	// delay against reading time, so a number that cannot be right must
+	// not reach it. The server is not put on the list.
+	if got := put("d", `,"delay_ms":60000`); got != http.StatusNoContent {
+		t.Errorf("a heartbeat with a delay of one minute answered %d, want 204", got)
+	}
+	for _, more := range []string{`,"cloud":"Azure East"`, `,"cloud":"a/b"`, `,"cloud":7`, `,"delay_ms":-1`, `,"delay_ms":"soon"`, `,"delay_ms":60001`, `,"delay_ms":1e300`} {
 		if got := put("e", more); got != http.StatusBadRequest {
 			t.Errorf("a heartbeat with %q answered %d, want 400", more, got)
 		}
