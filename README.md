@@ -217,6 +217,7 @@ The keys in `config.example.yaml` are for local use only. For real keys, copy th
 | `docs/monitoring.md` | What Prometheus and Grafana do here, every panel and alert, and what `make dashboards-verify` checks |
 | `docs/open-questions.md` | Design questions: what was chosen, the evidence, and what is still open |
 | `docs/failures` | Failure scenarios to predict before running them, and what was observed |
+| `docs/index.html` | The one-page website, served by GitHub Pages from the `docs` folder at https://alanyangrice.github.io/agentgate/ |
 
 The project name appears only in the Go module path and the docs. The programs, environment variables and metric names say "gateway", so a rename stays small.
 
