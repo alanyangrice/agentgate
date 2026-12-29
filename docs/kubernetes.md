@@ -73,7 +73,7 @@ flowchart LR
 | **Liveness probe** | "Are you stuck?" A pod that stops answering is killed and started again | A gateway or model server that hangs is restarted | Nothing: a hung gateway used to stay hung |
 | **Startup probe** | "Have you finished starting?" The other two probes wait for it | Gives a model server a minute to load before anyone calls it stuck | Nothing |
 | **Requests and limits** | What a pod is promised, and the most it may take. Over the CPU limit it is slowed; over the memory limit it is killed | Every pod has both | Nothing. On a laptop one program could starve the rest |
-| **preStop and the grace period** | What happens when a pod is told to go: wait a moment (preStop), ask the program to stop, and kill it only if it is still there after the grace period | The gateway gets 15 minutes to finish its replies. So does a model server | `kill` and hoping |
+| **The grace period** | What happens when a pod is told to go: the program is asked to stop (`SIGTERM`), and killed only if it is still there after the grace period. Kubernetes can also wait a moment before it asks (a `preStop` sleep), for programs that close their door the instant they are asked. The gateway does that waiting itself (`shutdown_handover`), so the chart has no `preStop` | The gateway gets 15 minutes to finish its replies. So does a model server | `kill` and hoping |
 | **Namespace** | A folder for everything above, with its own names | `gateway` holds ours, `keda` holds KEDA | Nothing |
 | **Helm chart** | The descriptions as templates, with one file of settings (`values.yaml`) | `deploy/chart`. One `helm upgrade --install` creates or changes everything | The flags and variables of `scripts/local.sh` |
 | **KEDA** | An add-on that changes a Deployment's number of copies from numbers it reads somewhere. It can go down to zero | Changes the number of fake model servers from the gateway's waiting line | Either this or our own autoscaler (`docs/autoscaling.md`), never both. See [Scaling](#scaling-the-model-servers) |
@@ -105,11 +105,12 @@ This is the finish line of this phase, so here it is step by step. Run `kubectl 
 1. **A new gateway pod starts**, beside the old one.
 2. **The model servers find it.** The headless Service lists the new pod's address at once, before the pod is ready. Each model server looks that list up every second and starts sending the new address its heartbeat. Within a second or two the new gateway knows every server.
 3. **The new pod becomes ready.** Kubernetes waits three seconds, asks `/healthz`, and adds the pod to the `gateway` Service. New connections now go to it.
-4. **The old pod is marked for removal** and taken out of the Service. It is not told yet. For five seconds (preStop) it carries on as before, because the news that it is leaving takes a moment to reach every part of the cluster, and a request sent in that moment must still find it.
-5. **The old gateway is told to stop.** It does not close its door. It answers `/healthz` with 503, asks clients to open their next connection afresh (which leads them to the new pod), and keeps working: the replies it is writing, and every request in its waiting line. It still takes heartbeats, because without them it would forget its servers after three seconds and its waiting line would have nowhere to go.
-6. **The old gateway leaves** when it has no chat request left. A reply that takes ten minutes holds it for ten minutes. At the limit (`shutdown_timeout`, set a little under the pod's 15 minutes) it gives up.
+4. **The old pod is marked for removal, taken out of the Service, and told to stop**, all at once. The news that it is leaving takes a moment to reach every part of the cluster, and a request sent in that moment still arrives at the old pod.
+5. **The old gateway does not close its door.** It answers `/healthz` with 503, asks clients to open their next connection afresh (which leads them to the new pod), and keeps working: the replies it is writing, and every request in its waiting line. For five seconds, the handover, it also serves any new request that still reaches it. It still takes heartbeats, because without them it would forget its servers after three seconds and its waiting line would have nowhere to go.
+6. **After the handover the old gateway takes no new connection.** A chat request on one would be refused with 503, and by now the cluster sends it none. An agent that was in the middle of a long reply is the exception: its connection was open all along, so its next request still arrives here, and is served.
+7. **The old gateway leaves** when it has no chat request left. A reply that takes ten minutes holds it for ten minutes. At the limit (`shutdown_timeout`, set a little under the pod's 15 minutes) it gives up.
 
-Steps 2, 5 and the server side of a removal did not work before this phase. The first measurement of a plain Deployment and Service, with 20 agents and a person sending requests through a restart:
+Steps 2, 5 to 7 and the server side of a removal did not work before this phase. The first measurement of a plain Deployment and Service, with 20 agents and a person sending requests through a restart:
 
 | | Requests | Failed | Replies whole |
 | --- | --- | --- | --- |
@@ -121,7 +122,7 @@ Steps 2, 5 and the server side of a removal did not work before this phase. The 
 What was wrong, and what changed in the programs:
 
 1. **A heartbeat sent through an ordinary Service reaches one gateway.** A model server keeps one connection open, and a Service picks the pod once per connection. So every heartbeat went to the old gateway, the new one became ready knowing no servers, and it refused requests. Now a model server looks the gateway's name up each second and sends a heartbeat to every address behind it (`registry.Announce`).
-2. **A gateway told to stop closed its door at once.** Heartbeats could no longer reach it, three seconds later it had dropped every server, and the requests in its line waited for nothing until it was killed. Now it keeps the door open until its requests are done (`gateway.Stoppable`, the `shutdown_timeout` setting).
+2. **A gateway told to stop closed its door at once.** Heartbeats could no longer reach it, three seconds later it had dropped every server, and the requests in its line waited for nothing until it was killed. Now it keeps the door open until its requests are done, and stops letting new connections in after a short handover (`gateway.Stoppable`, the `shutdown_timeout` and `shutdown_handover` settings, design note 28).
 3. **A fake model server told to stop just exited**, cutting its replies. Now it tells the gateway it is draining, finishes what it is writing, and then exits. A real vLLM server will need the same, as a preStop step that calls its drain.
 
 ## Scaling the model servers
@@ -179,7 +180,7 @@ Every check looks from outside: HTTP to the gateway, and `kubectl` for what Kube
 | 19 | A burst | 20 agents for 30 seconds | Three servers, the maximum, never more, and no request fails while they are added |
 | 20 | The load stops | Wait | Every model server pod is stopped again, and nothing is held |
 
-The same three changes to the programs are also checked without Kubernetes, in `make verify`: a model server told to stop, and a gateway told to stop with two replies running and one request waiting.
+The same three changes to the programs are also checked without Kubernetes, in `make verify`: a model server told to stop, a gateway told to stop with two replies running and one request waiting, which must also refuse a new request once its handover is over, and a second signal, which must end it at once.
 
 ### Broken on purpose
 
@@ -189,7 +190,7 @@ A check that cannot fail proves nothing. Each line below is one thing taken out 
 | --- | --- |
 | Heartbeats go through the ordinary Service (`-register=http://gateway:8080`) | 6: the gateway that check 4 had just started listed no model server |
 | Gateways that are not ready are left off the heartbeat list (`publishNotReadyAddresses: false`) | 11: the new gateway was called ready while it listed 2 of the 3 model servers, which could only find it once it was ready. Before check 11 existed, 13: the old gateway lost its servers while it still had requests, and they hung |
-| No pause before the old gateway is told to stop (`preStopSeconds: 0`) | 12: a request to the idle gateway was refused |
+| The old gateway takes no new connection from the moment it is told to stop (`handoverSeconds: 0.001`) | 12: a request to the idle gateway was refused |
 | The old gateway gives up after one second (`shutdown_timeout: 1s`) | 13: replies were cut in the middle |
 | No wait before a new gateway may be called ready (`initialDelaySeconds`) | 11: the new gateway was called ready while it listed 1 of the 3 model servers (2 of 3 in a second run) |
 | KEDA looks at the line only | 18: there were never two servers |
@@ -197,13 +198,15 @@ A check that cannot fail proves nothing. Each line below is one thing taken out 
 | Redis without its disk | 10: the marker was gone after the pod was replaced |
 | No checksum of the config on the gateway's pod | 4: the new model name never showed, because the pod was not replaced |
 | No startup and readiness probes on the model server | 6: Kubernetes called it ready while it was still loading |
-| The old gateway pod is removed before the new one starts (`maxSurge: 0`) | None. See below |
+| The old gateway pod is removed before the new one starts (`maxSurge: 0`) | 12: a request to the idle gateway was refused, in three runs of three. Not caught in the first round. See below |
 
 Two things came out of this that are worth knowing.
 
 *The first round missed a real fault.* With not-ready gateways left off the heartbeat list, every check passed, and only 53 requests were done in a run that normally does 136. The rest hung, and k6 drops requests that are still running when its time is up without counting them as failed. Now a request that takes more than 25 seconds fails by itself, and the old pod must be gone soon after the load ends.
 
-*The order of the swap is not what protects requests today.* With the old pod removed first, nothing failed. Kubernetes keeps sending requests to a pod that is on its way out for as long as no other pod is ready, and the old gateway's five-second pause is longer than the new one needs to start. That is luck with numbers. With a gateway made to take nine seconds before it is ready, removing the old pod first lost 4 and 5 of 400 requests, and starting the new one first lost none (two runs each). The chart starts the new one first so that it does not depend on those two numbers.
+*The order of the swap was not caught in the first round.* The chart then paused for five seconds before it told the old gateway to stop (a `preStop` sleep). With the old pod removed first, nothing failed: Kubernetes keeps sending requests to a pod on its way out for as long as that pod says it is ready and no other is, and for those five seconds the old gateway had not been told anything, so it said ready, which was longer than the new one needs to start. That was luck with numbers. With a gateway made to take nine seconds before it is ready, removing the old pod first lost 4 and 5 of 400 requests, and starting the new one first lost none (two runs each).
+
+Now the gateway does the waiting itself and is told at once. It says "not ready" from that moment, Kubernetes stops falling back on it after three failed checks, and with the old pod removed first there is a gap before the new one is ready: check 12 fails.
 
 ## What this does not do
 
