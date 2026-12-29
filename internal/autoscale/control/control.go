@@ -107,6 +107,11 @@ type Controller struct {
 
 	mu     sync.Mutex
 	status Status
+	// looks counts the looks made since this program started, by the
+	// reason each one's decision gave. A reason such as "grow" holds for
+	// one look, a second, which whoever reads the status every few
+	// seconds would mostly miss. A count misses none.
+	looks map[string]int
 }
 
 // stamp is the state a server was last seen in, and since when.
@@ -213,6 +218,12 @@ func (c *Controller) Step(ctx context.Context, now time.Time) Status {
 	st.At = now
 	c.mu.Lock()
 	c.status = st
+	if st.Reason != "" {
+		if c.looks == nil {
+			c.looks = map[string]int{}
+		}
+		c.looks[st.Reason]++
+	}
 	c.mu.Unlock()
 	return st
 }

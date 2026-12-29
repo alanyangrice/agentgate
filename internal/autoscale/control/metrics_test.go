@@ -88,10 +88,10 @@ func TestMetricsShowTheBillInTotalAndByCloud(t *testing.T) {
 	st := c.Step(context.Background(), t0.Add(10*time.Second))
 
 	got := page(t, c)
-	shows(t, got, "gateway_autoscaler_spent_dollars", 30)
-	shows(t, got, "gateway_autoscaler_spent_dollars", st.Spent)
-	shows(t, got, `gateway_autoscaler_cloud_spent_dollars{cloud="aws"}`, 10)
-	shows(t, got, `gateway_autoscaler_cloud_spent_dollars{cloud="azure"}`, 20)
+	shows(t, got, "gateway_autoscaler_spent_dollars_total", 30)
+	shows(t, got, "gateway_autoscaler_spent_dollars_total", st.Spent)
+	shows(t, got, `gateway_autoscaler_cloud_spent_dollars_total{cloud="aws"}`, 10)
+	shows(t, got, `gateway_autoscaler_cloud_spent_dollars_total{cloud="azure"}`, 20)
 	shows(t, got, `gateway_autoscaler_cloud_price_dollars_per_hour{cloud="aws"}`, 3600)
 	shows(t, got, `gateway_autoscaler_cloud_price_dollars_per_hour{cloud="azure"}`, 7200)
 	shows(t, got, "gateway_autoscaler_spending_cap_dollars", 500)
@@ -115,9 +115,9 @@ func TestTheBillByCloudSurvivesARestartOfTheAutoscaler(t *testing.T) {
 	second := b.controller(t, nil, gateway)
 	second.Step(context.Background(), t0.Add(15*time.Second))
 	got := page(t, second)
-	shows(t, got, "gateway_autoscaler_spent_dollars", 45)
-	shows(t, got, `gateway_autoscaler_cloud_spent_dollars{cloud="aws"}`, 15)
-	shows(t, got, `gateway_autoscaler_cloud_spent_dollars{cloud="azure"}`, 30)
+	shows(t, got, "gateway_autoscaler_spent_dollars_total", 45)
+	shows(t, got, `gateway_autoscaler_cloud_spent_dollars_total{cloud="aws"}`, 15)
+	shows(t, got, `gateway_autoscaler_cloud_spent_dollars_total{cloud="azure"}`, 30)
 }
 
 // With no cloud named there is one group of servers, and its money is
@@ -131,8 +131,8 @@ func TestWithNoCloudNamedTheBillIsShownUnderNoName(t *testing.T) {
 	c.Step(context.Background(), t0)
 	c.Step(context.Background(), t0.Add(4*time.Second))
 	got := page(t, c)
-	shows(t, got, "gateway_autoscaler_spent_dollars", 4)
-	shows(t, got, `gateway_autoscaler_cloud_spent_dollars{cloud=""}`, 4)
+	shows(t, got, "gateway_autoscaler_spent_dollars_total", 4)
+	shows(t, got, `gateway_autoscaler_cloud_spent_dollars_total{cloud=""}`, 4)
 	shows(t, got, `gateway_autoscaler_cloud_price_dollars_per_hour{cloud=""}`, 3600)
 	shows(t, got, "gateway_autoscaler_spending_cap_dollars", 0)
 }
@@ -149,6 +149,10 @@ func TestMetricsShowEachServersStateAndTheDecision(t *testing.T) {
 	if st.Want != 1 || st.Reason != "steady" {
 		t.Fatalf("with one agent and one server serving the autoscaler wants %d for %q, want 1 and steady", st.Want, st.Reason)
 	}
+	// A second look, so that the count of looks is seen to add up.
+	if st = c.Step(context.Background(), time.Now()); st.Reason != "steady" {
+		t.Fatalf("the second look gave the reason %q, want steady", st.Reason)
+	}
 
 	got := page(t, c)
 	for state, on := range map[string]float64{"stopped": 0, "starting": 0, "ready": 1, "draining": 0} {
@@ -157,8 +161,8 @@ func TestMetricsShowEachServersStateAndTheDecision(t *testing.T) {
 	for state, on := range map[string]float64{"stopped": 1, "starting": 0, "ready": 0, "draining": 0} {
 		shows(t, got, `gateway_autoscaler_server_state{cloud="azure",server="fake-1",state="`+state+`"}`, on)
 	}
-	for reason, on := range map[string]float64{"steady": 1, "grow": 0, "shrink": 0, "drain_under_way": 0, "stale_counts": 0, "cap_reached": 0} {
-		shows(t, got, `gateway_autoscaler_reason{reason="`+reason+`"}`, on)
+	for reason, looks := range map[string]float64{"steady": 2, "grow": 0, "shrink": 0, "drain_under_way": 0, "stale_counts": 0, "cap_reached": 0} {
+		shows(t, got, `gateway_autoscaler_looks_total{reason="`+reason+`"}`, looks)
 	}
 	shows(t, got, "gateway_autoscaler_servers_wanted", 1)
 	shows(t, got, "gateway_autoscaler_servers_needed", float64(st.Need))
@@ -184,7 +188,8 @@ func TestMetricsShowALookThatCouldNotSeeAndACloudThatRefused(t *testing.T) {
 	blind.Step(context.Background(), time.Now())
 	got := page(t, blind)
 	shows(t, got, "gateway_autoscaler_look_ok", 0)
-	shows(t, got, `gateway_autoscaler_reason{reason="stale_counts"}`, 1)
+	shows(t, got, `gateway_autoscaler_looks_total{reason="stale_counts"}`, 1)
+	shows(t, got, `gateway_autoscaler_looks_total{reason="steady"}`, 0)
 	shows(t, got, "gateway_autoscaler_acting", 1)
 
 	full(t, b.dir, "aws")
@@ -226,7 +231,7 @@ func TestAnAutoscalerStandingByReportsOnlyThatItIsNotActing(t *testing.T) {
 	shows(t, got, "gateway_autoscaler_acting", 0)
 	shows(t, got, "gateway_autoscaler_look_ok", 1)
 	for series := range got {
-		for _, live := range []string{"spent_dollars", "server_state", "servers_wanted", "reason"} {
+		for _, live := range []string{"spent_dollars", "server_state", "servers_wanted", "looks_total"} {
 			if strings.Contains(series, live) {
 				t.Errorf("the autoscaler standing by reports %s", series)
 			}

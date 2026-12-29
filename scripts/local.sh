@@ -834,7 +834,7 @@ pass "an autoscaler started again still counts what was spent before: $(printf '
 # add up to the total the spending cap is held against.
 as_metric() { sed -n "s/^gateway_autoscaler_$1 //p" <<<"$page"; }
 page="$(curl -s "http://127.0.0.1:$as/metrics")"
-total="$(as_metric spent_dollars)"; aws="$(as_metric 'cloud_spent_dollars{cloud="aws"}')"; azure="$(as_metric 'cloud_spent_dollars{cloud="azure"}')"
+total="$(as_metric spent_dollars_total)"; aws="$(as_metric 'cloud_spent_dollars_total{cloud="aws"}')"; azure="$(as_metric 'cloud_spent_dollars_total{cloud="azure"}')"
 awk "BEGIN { exit !(${aws:-0} > 0 && ${azure:-0} > 0 && ${total:-0} >= $after && ${total:-0} - ${aws:-0} - ${azure:-0} < 0.0001 && ${aws:-0} + ${azure:-0} - ${total:-0} < 0.0001) }" \
   || fail "the autoscaler's /metrics shows \$${total:-nothing} spent, \$${aws:-nothing} in aws and \$${azure:-nothing} in azure; want both above 0, adding up to the total, which is at least the \$$after on its page"
 for line in 'spending_cap_dollars 5' 'cloud_price_dollars_per_hour{cloud="azure"} 6.38' 'server_state{cloud="aws",server="aws-1",state="ready"} 1' \

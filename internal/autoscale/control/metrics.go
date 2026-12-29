@@ -2,6 +2,7 @@ package control
 
 import (
 	"github.com/prometheus/client_golang/prometheus"
+	"maps"
 
 	"github.com/alanyangrice/agentgate/internal/autoscale"
 	"github.com/alanyangrice/agentgate/internal/core"
@@ -10,7 +11,8 @@ import (
 // Metrics reports the autoscaler's last look to Prometheus: the same
 // things GET /debug/autoscaler shows, as numbers a dashboard can draw over
 // time. They are read from the last look when asked for, so the two pages
-// cannot disagree.
+// cannot disagree. The one thing counted as it happens is the looks by
+// reason, because a reason holds for a single look.
 //
 // The names are a contract like the gateway's (internal/metrics): alerts
 // and dashboards read them. They begin "gateway_autoscaler_", because the
@@ -31,17 +33,17 @@ var (
 		"Servers the autoscaler has decided should be on, after its limits.", nil, nil)
 	neededDesc = prometheus.NewDesc("gateway_autoscaler_servers_needed",
 		"Servers the scaling rule asked for, before the limits, the quiet period and the spending cap.", nil, nil)
-	reasonDesc = prometheus.NewDesc("gateway_autoscaler_reason",
-		"1 for the reason behind the last decision, 0 for the others: steady, grow, shrink, drain_under_way, stale_counts, cap_reached.", []string{"reason"}, nil)
+	looksDesc = prometheus.NewDesc("gateway_autoscaler_looks_total",
+		"Looks made since this autoscaler started, by the reason its decision gave: steady, grow, shrink, drain_under_way, stale_counts, cap_reached.", []string{"reason"}, nil)
 	serverStateDesc = prometheus.NewDesc("gateway_autoscaler_server_state",
 		"1 for the state each server is in, 0 for the others: stopped, starting, ready, draining. Every state but stopped is paid for.", []string{"server", "cloud", "state"}, nil)
 	autoWaitingDesc = prometheus.NewDesc("gateway_autoscaler_waiting_requests",
 		"Requests in line, added up over every gateway.", nil, nil)
 	agentsDesc = prometheus.NewDesc("gateway_autoscaler_active_agents",
 		"Conversations that count as active: one that sent a request lately, also while it is quiet because it runs a tool.", nil, nil)
-	spentDesc = prometheus.NewDesc("gateway_autoscaler_spent_dollars",
-		"Dollars spent on servers so far, by this autoscaler's own count. This is the number the spending cap is held against. The cloud's bill is the final word.", nil, nil)
-	cloudSpentDesc = prometheus.NewDesc("gateway_autoscaler_cloud_spent_dollars",
+	spentDesc = prometheus.NewDesc("gateway_autoscaler_spent_dollars_total",
+		"Dollars spent on servers so far, by this autoscaler's own count. This is the number the spending cap is held against. The cloud's bill is the final word. It only grows, and outlasts a restart, so it is a counter.", nil, nil)
+	cloudSpentDesc = prometheus.NewDesc("gateway_autoscaler_cloud_spent_dollars_total",
 		"The same dollars by the cloud they were spent in.", []string{"cloud"}, nil)
 	capDesc = prometheus.NewDesc("gateway_autoscaler_spending_cap_dollars",
 		"Dollars after which every server is stopped. 0 means no cap is set.", nil, nil)
@@ -56,7 +58,7 @@ var (
 )
 
 func (n numbers) Describe(ch chan<- *prometheus.Desc) {
-	for _, d := range []*prometheus.Desc{lookDesc, lookOKDesc, actingDesc, wantedDesc, neededDesc, reasonDesc, serverStateDesc,
+	for _, d := range []*prometheus.Desc{lookDesc, lookOKDesc, actingDesc, wantedDesc, neededDesc, looksDesc, serverStateDesc,
 		autoWaitingDesc, agentsDesc, spentDesc, cloudSpentDesc, capDesc, priceDesc, closedDesc, startupDesc, failedStepsDesc} {
 		ch <- d
 	}
@@ -100,8 +102,13 @@ func (n numbers) Collect(ch chan<- prometheus.Metric) {
 
 	gauge(wantedDesc, float64(st.Want))
 	gauge(neededDesc, float64(st.Need))
+	// Every reason is reported, also one that has not come up yet, so
+	// that a panel draws its 0 from the start.
+	n.c.mu.Lock()
+	looks := maps.Clone(n.c.looks)
+	n.c.mu.Unlock()
 	for _, r := range []autoscale.Reason{autoscale.Steady, autoscale.Grow, autoscale.Shrink, autoscale.DrainUnderWay, autoscale.StaleCounts, autoscale.CapReached} {
-		gauge(reasonDesc, flag(st.Reason == r.String()), r.String())
+		ch <- prometheus.MustNewConstMetric(looksDesc, prometheus.CounterValue, float64(looks[r.String()]), r.String())
 	}
 	for _, s := range st.Servers {
 		for _, state := range []autoscale.State{autoscale.Stopped, autoscale.Starting, autoscale.Ready, autoscale.Draining} {
@@ -110,13 +117,13 @@ func (n numbers) Collect(ch chan<- prometheus.Metric) {
 	}
 	gauge(autoWaitingDesc, float64(st.Waiting))
 	gauge(agentsDesc, float64(st.Agents))
-	gauge(spentDesc, st.Spent)
+	ch <- prometheus.MustNewConstMetric(spentDesc, prometheus.CounterValue, st.Spent)
 	closed := map[core.CloudName]bool{}
 	for _, c := range st.Closed {
 		closed[c.Cloud] = true
 	}
 	for _, cloud := range clouds {
-		gauge(cloudSpentDesc, st.SpentByCloud[cloud], string(cloud))
+		ch <- prometheus.MustNewConstMetric(cloudSpentDesc, prometheus.CounterValue, st.SpentByCloud[cloud], string(cloud))
 		gauge(closedDesc, flag(closed[cloud]), string(cloud))
 	}
 	gauge(startupDesc, st.StartupSeconds)
