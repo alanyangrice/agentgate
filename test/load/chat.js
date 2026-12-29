@@ -14,7 +14,7 @@
 // checks that every reply arrives whole. Time to the first token is on the
 // gateway's /metrics page instead.
 import http from 'k6/http';
-import { check } from 'k6';
+import { check, sleep } from 'k6';
 
 // One address, or several separated by commas. With several, requests
 // alternate between them, which is how the load is sent to two gateways at
@@ -68,6 +68,10 @@ export function agent() {
   const messages = [{ role: 'user', content: `Agent ${__VU}, task ${__ITER}. ` + 'Here is the repository. '.repeat(200) }];
   for (let turn = 0; turn < 6; turn++) {
     ask(__ENV.SWARM_KEY || 'dev-swarm-key', messages, 30);
+    // A real agent runs a tool between turns. With THINK set, the agents
+    // are not all asking at once, so the servers have free slots and
+    // what fills up is the memory that holds their conversations.
+    if (__ENV.THINK) sleep(Number(__ENV.THINK));
     messages.push({ role: 'assistant', content: 'I will run the tests. '.repeat(5) });
     messages.push({ role: 'user', content: `Tool result ${turn}. ` + 'ok '.repeat(60) });
   }
