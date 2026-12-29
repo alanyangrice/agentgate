@@ -9,6 +9,7 @@ AgentGate is a Go gateway in front of GPU model servers. Read `README.md` for wh
 - `make load`: runs the real programs under a k6 load test, then checks nothing is left held.
 - `go test ./test/failure -v`: kills the real programs in mid-request and shows what clients see.
 - `make scale`: compares the scaling rules on simulated load. Run it after a change to `internal/autoscale`.
+- `make scale-real`: plays the same load against the simulator and against the real gateway, autoscaler and fake servers, and fails where they differ. Takes six minutes. Run it after a change to the simulator, the autoscaler's loop, or how the gateway admits and routes.
 - `make lint`: gofmt, `go vet`, golangci-lint.
 - `make check`: all of the above. Run it before opening a pull request.
 - `make model`: checks the model of two gateways sharing slots through Redis (`formal/Slots.tla`), in every order of events. Needs Java. Run it after a change to `internal/admission/line.go` or `internal/admission/redisstore`. The `check-slot-model` skill has the steps.
