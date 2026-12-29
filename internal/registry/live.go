@@ -106,13 +106,16 @@ func (r *Live) Heartbeat(s core.Server, state State) error {
 	if u, err := url.Parse(s.URL); s.ID == "" || err != nil || u.Scheme == "" || u.Host == "" || s.Slots <= 0 || s.CacheTokens <= 0 {
 		return errors.New("a model server needs an id, a full url such as http://host:port, and slots and cache_tokens above 0")
 	}
+	if s.Delay < 0 {
+		return errors.New("delay_ms cannot be below 0")
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	m := r.members[s.ID]
 	switch {
 	case m == nil:
 		r.members[s.ID] = &member{server: s, heard: time.Now(), state: state}
-		r.log.Info("model server registered", "server", s.ID, "url", s.URL, "slots", s.Slots, "cache_tokens", s.CacheTokens, "state", state)
+		r.log.Info("model server registered", "server", s.ID, "url", s.URL, "slots", s.Slots, "cache_tokens", s.CacheTokens, "state", state, "cloud", s.Cloud)
 	case m.fixed:
 		return fmt.Errorf("the id %q belongs to a model server listed in the gateway's config file", s.ID)
 	default:
@@ -182,6 +185,13 @@ type heartbeat struct {
 	// State is "starting", "serving" or "draining". Left out, it means
 	// serving.
 	State string `json:"state,omitempty"`
+	// Cloud is the place the server runs in, such as "aws" or "azure".
+	// Left out, the server did not say.
+	Cloud string `json:"cloud,omitempty"`
+	// DelayMS is how many milliseconds a message takes to reach this
+	// gateway from the server and come back, as the server's last
+	// heartbeats measured it. Left out, it has not been measured.
+	DelayMS float64 `json:"delay_ms,omitempty"`
 }
 
 // Handler serves PUT /servers/{id}, the address model servers send their
@@ -197,7 +207,7 @@ func (r *Live) Handler(key string) http.Handler {
 		// model server can say more without being refused.
 		var hb heartbeat
 		if err := json.NewDecoder(io.LimitReader(req.Body, 1<<16)).Decode(&hb); err != nil {
-			http.Error(w, "the body must be JSON with url, slots and cache_tokens", http.StatusBadRequest)
+			http.Error(w, "the body must be JSON with url, slots and cache_tokens, and may have state, cloud and delay_ms", http.StatusBadRequest)
 			return
 		}
 		id, err := core.ParseServerID(req.PathValue("id"))
@@ -205,8 +215,13 @@ func (r *Live) Handler(key string) http.Handler {
 		if err == nil {
 			state, err = ParseState(hb.State)
 		}
+		var cloud core.CloudName
+		if err == nil && hb.Cloud != "" {
+			cloud, err = core.ParseCloudName(hb.Cloud)
+		}
 		if err == nil {
-			err = r.Heartbeat(core.Server{ID: id, URL: hb.URL, Slots: hb.Slots, CacheTokens: hb.CacheTokens}, state)
+			delay := time.Duration(hb.DelayMS * float64(time.Millisecond))
+			err = r.Heartbeat(core.Server{ID: id, URL: hb.URL, Slots: hb.Slots, CacheTokens: hb.CacheTokens, Cloud: cloud, Delay: delay}, state)
 		}
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -234,6 +249,14 @@ func (r *Live) Handler(key string) http.Handler {
 // sender going for each address it finds. A gateway that has just started
 // is on the list before it takes its first request, and one that is
 // finishing its last replies still knows the servers it needs for them.
+//
+// Each heartbeat also says how long the last ones took to go to the gateway
+// and come back. The gateway cannot time that itself, because it is the
+// server that calls. It is the shortest of the last few round trips: the
+// network's delay is the part no heartbeat can go under, and a slow one
+// only shows that something else was busy for a moment.
+// Each gateway is told the delay to itself: every sender keeps its own
+// round trips, so a gateway far away is not told the delay to a near one.
 //
 // vLLM does not do this by itself. On a real GPU machine a small program
 // beside vLLM would call Announce. The fake model server calls it directly.
@@ -313,13 +336,18 @@ func addresses(u *url.URL, ips []string) []string {
 // announceTo sends heartbeats to one gateway until ctx ends.
 func announceTo(ctx context.Context, gatewayURL, key string, self core.Server, state func() State, interval time.Duration, log *slog.Logger) {
 	client := &http.Client{Timeout: interval}
+	var trips roundTrips
 	beat := func() error {
-		body, _ := json.Marshal(heartbeat{URL: self.URL, Slots: self.Slots, CacheTokens: self.CacheTokens, State: string(state())})
+		body, _ := json.Marshal(heartbeat{
+			URL: self.URL, Slots: self.Slots, CacheTokens: self.CacheTokens, State: string(state()),
+			Cloud: string(self.Cloud), DelayMS: float64(trips.shortest()) / float64(time.Millisecond),
+		})
 		req, err := http.NewRequestWithContext(ctx, http.MethodPut, gatewayURL+"/servers/"+url.PathEscape(string(self.ID)), bytes.NewReader(body))
 		if err != nil {
 			return err
 		}
 		req.Header.Set("Authorization", "Bearer "+key)
+		sent := time.Now()
 		resp, err := client.Do(req)
 		if err != nil {
 			return err
@@ -329,6 +357,7 @@ func announceTo(ctx context.Context, gatewayURL, key string, self core.Server, s
 			why, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 			return fmt.Errorf("the gateway answered %s: %s", resp.Status, bytes.TrimSpace(why))
 		}
+		trips.add(time.Since(sent))
 		return nil
 	}
 	tick := time.NewTicker(interval)
@@ -351,4 +380,26 @@ func announceTo(ctx context.Context, gatewayURL, key string, self core.Server, s
 		case <-tick.C:
 		}
 	}
+}
+
+// roundTrips keeps how long the last few heartbeats took.
+type roundTrips struct {
+	last [8]time.Duration
+	n    int // how many have been added in all
+}
+
+func (r *roundTrips) add(d time.Duration) {
+	r.last[r.n%len(r.last)] = d
+	r.n++
+}
+
+// shortest is the quickest of the round trips kept, or 0 before the first.
+// The first heartbeat also opens the connection, which takes one more trip
+// across the network, and it drops out of the count once quicker ones
+// have followed.
+func (r *roundTrips) shortest() time.Duration {
+	if r.n == 0 {
+		return 0
+	}
+	return slices.Min(r.last[:min(r.n, len(r.last))])
 }

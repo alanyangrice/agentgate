@@ -112,9 +112,13 @@ This is the interface the next pieces build on:
 | --- | --- |
 | The list of servers that are alive now | `registry.Registry.Servers(ctx)`. The waiting line asks it every time it places a request, so a change takes effect at the next request. Sorted by ID |
 | The kind used by the gateway | `registry.Live`, made by `registry.NewLive(fixed, limits, log)`. Servers named in the config file are `fixed`: always listed, never dropped |
-| A heartbeat | `PUT /servers/{id}` with `Authorization: Bearer <server key>` and the body `{"url": "http://host:port", "slots": 2, "cache_tokens": 200000, "state": "serving"}`. `state` is `starting`, `serving` or `draining`, and left out it means `serving` (note 22). `204` when taken, `401` for a wrong key, `400` for a bad body, an unknown state or the ID of a fixed server. Sending the same one again is harmless, and a changed address, size or state replaces the old one |
+| A heartbeat | `PUT /servers/{id}` with `Authorization: Bearer <server key>` and the body `{"url": "http://host:port", "slots": 2, "cache_tokens": 200000, "state": "serving"}`. `state` is `starting`, `serving` or `draining`, and left out it means `serving` (note 22). The body may also carry `"cloud": "azure"` and `"delay_ms": 31.5` (below). `204` when taken, `401` for a wrong key, `400` for a bad body, an unknown state, a cloud name that is not lower-case letters, digits and dashes, a delay below zero, or the ID of a fixed server. Sending the same one again is harmless, and a changed address, size or state replaces the old one |
 | The sender | `registry.Announce`, which `cmd/fakeserver` runs with `-register <gateway url>`. It sends heartbeats from the moment the process is up, and each says what state the server is in |
 | Seeing the list | `GET /debug/servers` for every server the gateway knows of and its state (note 22). `servers` in `/debug/admission` for the ones that are given requests. The log lines `model server registered`, `model server changed state`, `model server set aside` and `model server dropped: no heartbeat` |
+
+*Where a server is.* A server may say which cloud it runs in, such as `aws` or `azure`, and how many milliseconds a message takes to reach this gateway and come back. Both are in `GET /debug/servers`, and both are in the `core.Server` that the waiting line is handed, as `Cloud` and `Delay`. Nothing decides by them yet. They are there for the pieces that put servers in two clouds: routing, to count the longer path, and the autoscaler, to know what each server costs.
+
+The server measures the delay, with the heartbeats it sends anyway: it times each one and reports the shortest of the last eight. The gateway cannot time the path itself, because it is the server that calls. The shortest, because the network's delay is the part no heartbeat can go under, and one slow heartbeat only shows that a machine was busy for a moment. It is the same idea as timing a commute by the quickest of the last few trips: traffic adds to it, and nothing takes away from it. If the path gets longer for good, the report follows within eight heartbeats. A server that says neither is listed as before, with no cloud and a delay of zero, and so is a server named in the config file.
 
 What dropping does, each line a test in `test/e2e/servers_test.go`: no new request is sent there, a reply already running there is left to finish, a request waiting in line is served by a server that registers while it waits, and a server that is heard from again is listed again. The gateway also forgets what it believed was in that server's cache, because a server that comes back is a new process with an empty one.
 
@@ -247,7 +251,7 @@ Draining is how a server is taken out of service without a client noticing, whic
 
 One reading of "draining, 0 running" is not proof. A request that was given this server a moment before the drain is counted in `running` only once its try starts, and between the two the waiting line may spend up to a second on the shared ledger in Redis. Whoever stops the server should see it empty for a few seconds, or on two readings a few seconds apart, and should ask every gateway. Stopping too early is safe, because the reply that is cut is carried on by another server (note 19), and it is wasted work.
 
-`GET /debug/servers` needs a gateway key and answers `{"servers": [{"id", "url", "slots", "cache_tokens", "state", "running"}]}`. `running` is the tries this gateway has in flight on that server. The state names are fixed: the autoscaler reads them.
+`GET /debug/servers` needs a gateway key and answers `{"servers": [{"id", "url", "slots", "cache_tokens", "cloud", "delay_ms", "state", "running"}]}`. `cloud` is left out for a server that named none (note 15). `running` is the tries this gateway has in flight on that server. The state names are fixed: the autoscaler reads them.
 
 The state travels in the heartbeat, and not in a call to the gateway, because the heartbeat already reaches every gateway there is, and it repeats: a gateway that restarts learns the state within a second, and nothing has to be told twice. Open question 17 has the alternative.
 
@@ -435,7 +439,7 @@ Three pieces are built next, in parallel. Each has its own folders, so they shou
 
 Shared contracts. A change to any of these changes what the other pieces rely on, so it goes in its own small pull request first:
 
-- `internal/core` (Source, Priority, Server, and the types of their names: `ServerID`, `SourceName`)
+- `internal/core` (Source, Priority, Server, and the types of their names: `ServerID`, `SourceName`, `CloudName`)
 - `internal/admission/admission.go` (the interface, and `RequestID`, `LeaseID`, `GatewayID`) and `admissiontest` (what it promises)
 - `internal/openai` (the wire format, which is also the contract between the gateway and any model server)
 - `internal/metrics` (metric names)
