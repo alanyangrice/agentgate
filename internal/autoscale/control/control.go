@@ -363,7 +363,7 @@ func (c *Controller) step(ctx context.Context, now time.Time) Status {
 	}
 	for i := range obs.Servers {
 		obs.Servers[i].Closed = c.closed.Closed(obs.Servers[i].Cloud, now)
-		obs.Servers[i].Reopens = c.closed.Until(obs.Servers[i].Cloud)
+		obs.Servers[i].Tried = c.closed.Tried(obs.Servers[i].Cloud)
 	}
 	spent, err := c.charge(obs.Servers, now)
 	if err != nil {

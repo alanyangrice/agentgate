@@ -203,7 +203,9 @@ func TestWhenEveryCloudRefusesTheyAreAskedAgainAtEveryLook(t *testing.T) {
 	c := w.autoscaler(t, nil)
 	reply := w.ask(t, "fix the parser")
 	refused := map[string]int{}
+	var last control.Status
 	watchSteps(t, c, "each cloud has refused three times", 10*time.Second, func(st control.Status) bool {
+		last = st
 		for _, s := range st.Steps {
 			if strings.HasPrefix(s.Step, "start") && s.Error != "" {
 				refused[string(s.Server)]++
@@ -211,6 +213,17 @@ func TestWhenEveryCloudRefusesTheyAreAskedAgainAtEveryLook(t *testing.T) {
 		}
 		return refused["fake-1"] >= 3 && refused["fake-2"] >= 3
 	})
+	// The tries made for want of another cloud do not count against a
+	// cloud: each is still left alone for the first wait and no longer.
+	// Counted, three refusals would make four minutes.
+	for _, cloud := range last.Closed {
+		if cloud.RetryInSeconds > w.opt.Retry.Seconds() {
+			t.Errorf("after %d refusals %s is left alone for another %.0f s, want no more than the first wait of %v", refused["fake-1"], cloud.Cloud, cloud.RetryInSeconds, w.opt.Retry)
+		}
+	}
+	if len(last.Closed) != 2 {
+		t.Errorf("the look shows %+v as left alone, want both clouds", last.Closed)
+	}
 	azureAgain()
 	until(t, c, "the server in azure is ready", 10*time.Second, ready("fake-1"))
 	whole(t, reply, 10*time.Second)
@@ -218,10 +231,10 @@ func TestWhenEveryCloudRefusesTheyAreAskedAgainAtEveryLook(t *testing.T) {
 
 // The cheap cloud has no machine, so the one server runs in the dear cloud,
 // and then no gateway hears it any more. The dear cloud is left alone for
-// that, and the cheap one already was. With nowhere else to go, the clouds
-// are tried all the same, the one whose wait ends soonest first: the cheap
-// one refuses again, and the look after that starts the replacement in the
-// dear cloud. The agent is not kept waiting for the minute a cloud is left
+// that, and the cheap one already was. With no server on and nowhere else
+// to go, the clouds are tried all the same, in turn: the cheap one refuses
+// again, and a look or two later the replacement is started in the dear
+// cloud. The agent is not kept waiting for the minute a cloud is left
 // alone.
 func TestALostServerIsReplacedInItsOwnCloudWhenTheOtherHasNoMachine(t *testing.T) {
 	w := start(t, serverKey)
@@ -243,8 +256,12 @@ func TestALostServerIsReplacedInItsOwnCloudWhenTheOtherHasNoMachine(t *testing.T
 		now := process(t, w.pool, "fake-1")
 		return now != 0 && now != first
 	})
-	if got, want := names(steps), "stop a server no gateway hears fake-1, start fake-2 (failed), start fake-1"; got != want {
-		t.Errorf("the steps were %q, want %q", got, want)
+	// The cheap cloud is asked again first, since it failed longest ago,
+	// and refuses. Nothing else may happen between the stop and the start.
+	got := names(steps)
+	between := strings.TrimSuffix(strings.TrimPrefix(got, "stop a server no gateway hears fake-1, "), "start fake-1")
+	if len(between) == len(got) || strings.ReplaceAll(between, "start fake-2 (failed), ", "") != "" {
+		t.Errorf("the steps were %q, want the lost server stopped, then only refused starts in aws, then a start of fake-1", got)
 	}
 	if took := time.Since(lost); took > 3*time.Second {
 		t.Errorf("the replacement was started %v after the server was lost, want it within a few looks of the %v a lost server is given", took.Round(time.Millisecond), w.opt.LostAfter)

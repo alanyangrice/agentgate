@@ -137,7 +137,7 @@ It remembers nothing it could not get back by looking again, with the two except
 
 The same servers can be started in more than one cloud. Each cloud is one `-cloud` flag: `-cloud name=aws,price=3.36,servers=2,first-port=9001,startup=3m` and `-cloud name=azure,price=6.38,servers=2,first-port=9011,startup=3m`. `register=URL` (repeatable) is where that cloud's servers send their heartbeats, when it is not the gateways' own address, and `port-shift=N` says that the gateways reach those servers N ports higher, which is how `make verify` puts the link stand-in between the gateway and one group. Servers are named `aws-1`, `azure-1` and so on. With no `-cloud` everything is as before, one unnamed group at `-price-per-hour`.
 
-The rules, and why, are design note 30. In short: the next server starts in the cheapest cloud that is not being left alone, a cloud that refuses a start or loses a server is left alone for `-retry-cloud` (a minute, doubling) for as long as another cloud has a server to give, the dearest server is the first to go, a server in a dear cloud is replaced by one in the cheap cloud once that has machines again, and one bill covers both.
+The rules, and why, are design note 30. In short: the next server starts in the cheapest cloud that is not being left alone, a cloud that refuses a start or loses a server is left alone for `-retry-cloud` (a minute, doubling) unless that would leave no server on at all, the dearest server is the first to go, a server in a dear cloud is replaced by one in the cheap cloud once that has machines again, and one bill covers both.
 
 `go run ./cmd/scalesim -clouds` (also the last table of `make scale`). AWS at $3.36 an hour, Azure at $6.38, three minutes to start in either unless said, the forecast rule, all ten loads together, five seeds:
 
@@ -159,7 +159,9 @@ What is tested, each case broken on purpose once:
 | Where | Scenario | Expected |
 | --- | --- | --- |
 | The decision | Servers stopped in two clouds, one needed | The cheapest cloud's. At one price, the cloud that starts sooner. A closed cloud is passed over |
-| The decision | A server is needed and no open cloud has one left to give | It is started in a closed cloud, the one that may be tried again soonest first, and at the same moment the cheapest. A replacement for a dear server is not started in a closed cloud |
+| The decision | No server is on, one or more are wanted, and every stopped server is in a closed cloud | One server is started, in the cloud that failed longest ago, and at the same moment the cheapest |
+| The decision | The same while a server is ready, starting, or draining and resumed | No server is started in a closed cloud. A replacement for a dear server is not started in one either |
+| The decision | A cloud fails eleven times while it is still closed | It is left alone for the first wait and no longer, and the latest try is noted. A failure after the wait doubles it |
 | The decision | Fewer servers needed | The dearest goes first. A starting server goes first only when it is not cheaper than a ready one |
 | The decision | A ready server in the dear cloud, the cheap cloud open, load steady, and one server more would be taken away again at the next look | One server is started in the cheap cloud. The dear one is kept until it is ready, then drained |
 | The decision | The same, but the autoscaler has not yet watched a whole quiet period, or the rule asked for one more server during it | No replacement is started yet |
@@ -168,8 +170,8 @@ What is tested, each case broken on purpose once:
 | The decision | A replacement is on its way and the load drops to nothing | It is stopped with the rest |
 | The decision | A cloud fails seven times in a row | Left alone for 1, 2, 4, 8, 16, 32 and 32 times the wait, and the wait is back to one after a server there became ready |
 | The loop | The cheaper cloud refuses the start | The next look starts the server in the other cloud |
-| The loop | Both clouds refuse | Both are asked again at every look, and the server starts as soon as one has a machine |
-| The loop | The cheap cloud has no machine, and the one server in the dear cloud is lost | Stopped, the cheap cloud asked once more, and the replacement started in the dear cloud at the next look |
+| The loop | Both clouds refuse | They are asked in turn at every look, neither is left alone for longer than its first wait, and the server starts as soon as one has a machine |
+| The loop | The cheap cloud has no machine, and the one server in the dear cloud is lost | Stopped, the cheap cloud asked again and refusing, and the replacement started in the dear cloud a look or two later |
 | The loop | The cheaper cloud has machines again | The server moves back there, and the dear one is stopped after its replacement is ready |
 | The loop | A serving server is listed by no gateway for `-lost-after` | Stopped, its cloud left alone, a replacement started in the other |
 | The loop | With one cloud, a serving server is lost, or a server never becomes ready | Stopped and started again in the same look, and no cloud is shown as left alone |

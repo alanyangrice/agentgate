@@ -62,49 +62,58 @@ func TestACloudThatIsClosedIsPassedOver(t *testing.T) {
 	if got, want := steps(Reconcile(cfg, servers, spare(cfg, 1), t0)), []string{"start east-1"}; !slices.Equal(got, want) {
 		t.Errorf("with the cheap cloud closed the steps are %v, want %v", got, want)
 	}
-	// The open cloud has one server to give. A second server has nowhere
-	// else to go, so it is started in the closed cloud: leaving that alone
-	// would only keep the agents waiting.
-	if got, want := steps(Reconcile(cfg, servers, spare(cfg, 2), t0)), []string{"start east-1", "start west-1"}; !slices.Equal(got, want) {
+	// The open cloud has one server to give, and two are wanted. The
+	// second waits for the closed cloud: the agents are served by the
+	// first meanwhile.
+	if got, want := steps(Reconcile(cfg, servers, spare(cfg, 2), t0)), []string{"start east-1"}; !slices.Equal(got, want) {
 		t.Errorf("with the cheap cloud closed and two servers wanted the steps are %v, want %v", got, want)
 	}
 }
 
-// When every cloud is closed, a server that is needed is still started: in
-// the cloud that may be tried again soonest, which failed the fewest times
-// in a row or longest ago. The case this is for: the cheap cloud has had no
-// machine for hours, and the one server in the dear cloud hangs. The dear
-// cloud could give another at once.
-func TestWithEveryCloudClosedAServerIsStartedInTheOneThatReopensSoonest(t *testing.T) {
+// When every cloud is closed and no server is on, one is started all the
+// same, because leaving every cloud alone would serve nobody. It goes to
+// the cloud that failed longest ago, so that clouds that keep failing are
+// tried in turn. The case this is for: the cheap cloud has had no machine
+// for hours, and the one server in the dear cloud hangs. The dear cloud
+// could give another at once.
+func TestWithEveryCloudClosedAndNoServerOnOneIsStartedAllTheSame(t *testing.T) {
 	cfg := twoClouds(t)
-	closed := func(s Server, reopens time.Duration) Server {
-		s.Closed, s.Reopens = true, t0.Add(reopens)
+	closed := func(s Server, tried time.Duration) Server {
+		s.Closed, s.Tried = true, t0.Add(-tried)
 		return s
 	}
 	servers := []Server{
 		closed(in("east", 1, Stopped), time.Minute), closed(in("east", 2, Stopped), time.Minute),
-		closed(in("west", 1, Stopped), 32*time.Minute), closed(in("west", 2, Stopped), 32*time.Minute),
+		closed(in("west", 1, Stopped), time.Second), closed(in("west", 2, Stopped), time.Second),
 	}
-	for want, expect := range map[int][]string{
-		1: {"start east-1"},
-		3: {"start east-1", "start east-2", "start west-1"},
-	} {
-		if got := steps(Reconcile(cfg, servers, spare(cfg, want), t0)); !slices.Equal(got, expect) {
+	// One server, however many are wanted: one is enough for somebody to
+	// be served, and the rest wait for a cloud to open.
+	for _, want := range []int{1, 3} {
+		if got, expect := steps(Reconcile(cfg, servers, spare(cfg, want), t0)), []string{"start east-1"}; !slices.Equal(got, expect) {
 			t.Errorf("for %d servers with every cloud closed the steps are %v, want %v", want, got, expect)
 		}
 	}
 	if next, ok := Next(cfg, servers); !ok || next.ID != "east-1" {
 		t.Errorf("the next start would go to %q (%v), want east-1", next.ID, ok)
 	}
-	// Closed until the same moment, the cheaper cloud comes first.
+	// Both failed at the same moment: the cheaper cloud comes first.
 	for i := range servers {
-		servers[i].Reopens = t0.Add(time.Minute)
+		servers[i].Tried = t0
 	}
 	if got, want := steps(Reconcile(cfg, servers, spare(cfg, 1), t0)), []string{"start west-1"}; !slices.Equal(got, want) {
-		t.Errorf("with both clouds closed until the same moment the steps are %v, want %v", got, want)
+		t.Errorf("with both clouds closed at the same moment the steps are %v, want %v", got, want)
 	}
-	// A dear server that runs is not replaced in a closed cloud: the move
-	// back is not a need, and it waits until the cheap cloud is open.
+	// While a server is on, starting or draining and resumed, the agents
+	// are served, and a second server waits for a cloud to open. A cloud
+	// that is cut off would otherwise be given a server again and again.
+	for _, state := range []State{Ready, Starting, Draining} {
+		servers[0].State = state
+		got := steps(Reconcile(cfg, servers, spare(cfg, 2), t0))
+		if want := map[State][]string{Draining: {"resume east-1"}}[state]; !slices.Equal(got, want) {
+			t.Errorf("with every cloud closed and one server %v, the steps for two servers are %v, want %v", state, got, want)
+		}
+	}
+	// A dear server that runs is not replaced in a closed cloud either.
 	servers = []Server{in("east", 1, Ready), closed(in("east", 2, Stopped), time.Minute), closed(in("west", 1, Stopped), time.Minute)}
 	if got := Reconcile(cfg, servers, spare(cfg, 1), t0); len(got) != 0 {
 		t.Errorf("with the cheap cloud closed and enough servers on, the steps are %v, want none", steps(got))
@@ -301,6 +310,33 @@ func TestACloudThatFailsIsClosedForLongerEachTime(t *testing.T) {
 	c.Forget()
 	if c.Closed("west", now) || c.Closed("east", now) {
 		t.Error("clouds are still closed after everything was forgotten")
+	}
+}
+
+// A cloud that fails while it is still closed was tried only for want of
+// another, which can be at every look. Such a failure does not close it for
+// longer, or ten seconds of them would leave the cloud alone for half an
+// hour after it has machines again. It is still noted as the latest try, so
+// that closed clouds are tried in turn.
+func TestAFailureWhileClosedDoesNotCloseTheCloudForLonger(t *testing.T) {
+	var c Closures
+	c.Failed("west", t0, time.Minute)
+	for i := 1; i <= 10; i++ {
+		c.Failed("west", t0.Add(time.Duration(i)*time.Second), time.Minute)
+	}
+	if got, want := c.Until("west"), t0.Add(time.Minute); !got.Equal(want) {
+		t.Errorf("after ten more failures while closed it may be tried again at %v, want %v as after the first", got, want)
+	}
+	if got, want := c.Tried("west"), t0.Add(10*time.Second); !got.Equal(want) {
+		t.Errorf("it was last tried at %v, want %v", got, want)
+	}
+	// Once the wait is over the next failure counts, and doubles it.
+	c.Failed("west", t0.Add(time.Minute), time.Minute)
+	if got, want := c.Until("west"), t0.Add(3*time.Minute); !got.Equal(want) {
+		t.Errorf("after a failure at the end of the wait it may be tried again at %v, want %v", got, want)
+	}
+	if !c.Tried("east").IsZero() {
+		t.Error("a cloud that never failed has a time it was last tried")
 	}
 }
 
