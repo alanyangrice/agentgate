@@ -79,9 +79,9 @@ One request: the gateway turns the key into a source, estimates the prompt's tok
 
 **When a gateway fails, or is upgraded**
 
-- Two gateways run. One takes the requests and the other stands by, because a gateway is a scheduler and two half-loaded schedulers are each fair only inside their own line.
+- Two gateways run. One takes the requests and the other stands by ([design note 24](docs/design.md) says why).
 - The front door is a small program beside each client that sends each request to the first healthy gateway. When a gateway dies, the requests it had not begun to answer move to the other with no error.
-- The two gateways share one thing, the count of slots in use, through Redis. Taking a slot is one Lua script, so two gateways cannot both take the last one. A gateway's entries are a lease that runs out, so a crashed gateway's slots free themselves. If Redis goes down, each gateway carries on from its own count.
+- The two gateways share one thing, the count of slots in use, through Redis. Taking a slot is one Lua script. A gateway's entries are a lease that runs out, so a crashed gateway's slots free themselves. If Redis goes down, each gateway carries on from its own count.
 - A gateway or model server that is told to stop finishes the requests it has first, so a planned restart costs no client an error.
 
 **How many servers (autoscaling)**
@@ -100,7 +100,7 @@ One request: the gateway turns the key into a source, estimates the prompt's tok
 
 None of this ran on a GPU. The reading speed, the startup time and the memory of a server are estimates, so the tables rank the choices against each other. They do not predict a bill.
 
-**Routing by what each server has cached** (20 agents, four fake servers, `make load`; [design note 16](docs/design.md))
+**Routing by what each server has cached** (20 agents, `make load` with four small fake servers; [design note 16](docs/design.md))
 
 | Rule | Prompt tokens found cached | Time to first token |
 | --- | --- | --- |
