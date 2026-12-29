@@ -667,3 +667,57 @@ No request failed under either, because a model server that is removed drains fi
 - **A request that would have finished can be moved.** If only the way the heartbeats take is cut and the requests' own way is not, a try that says nothing for two looks is given up all the same. Every request that is not streamed is such a try, because nothing is heard on one until its end. And a break of the whole link that lasts 6 to 9 seconds moves every request on that cloud's servers, where before this rule they carried on when the link came back. Both cost reading the conversation again on another server, and neither loses a reply. A gateway that was itself held up for 4 to 8 seconds did not move any of 40 healthy requests (the review ran it).
 - **With `-stop-after-silence`, gateways that are all down for longer than the limit turn every server off.** That is what the flag is for when the link is cut, and the same thing when the fault is the gateways'. The autoscaler starts servers again when a gateway is back. The limit should be longer than any gateway outage worth riding out.
 - A stop that fails (the cloud's controls are down too) is tried again at the next look and is not tested. Nor is a bill file that cannot be written.
+
+## 25. Where do the dashboards get their numbers, and how are they kept right?
+
+**Why it comes up.** Alan asked for dashboards and alerts and agreed what should be on them. How the numbers reach them was left to the build. Design note 32 and `docs/monitoring.md` describe what was built.
+
+**What the code does.** Chosen by Claude, Alan's to overrule.
+
+| Choice | Taken | The other way | Why |
+| --- | --- | --- | --- |
+| How Prometheus learns which model servers exist | The gateway serves its own list at `GET /debug/targets` (HTTP service discovery) | A fixed list of ports in the config. Or the autoscaler writing a file of targets | The autoscaler starts and stops servers, so a fixed list shows every stopped server as broken. A file only works when Prometheus shares a disk with the autoscaler, which a real cloud does not give. The gateway already has the list, by heartbeat, and it is the list of servers that are really there |
+| The line, the servers and the autoscaler's state | Read from the snapshot when `/metrics` is asked for | Gauges raised and lowered where things happen | A gauge has to be put right at every way a request can end, and the project's own worst bug is a slot that stays held. A number that is read cannot drift, and agrees with the debug pages by construction. The cost is one snapshot per collection, every five seconds |
+| What each cloud has cost | The bill file keeps the dollars by cloud beside the total | Work it out in Prometheus from the servers' states and the prices | The second drifts from the bill the cap goes by: it misses whatever happened while Prometheus was down, and it samples states every five seconds where the bill counts every look |
+| The fake server's metric names | vLLM's own, as of v0.36.0 | Names of our own | The dashboards are built on fake servers and must work on real ones. With our own names every panel would be rebuilt in phase 2, with nothing to test it against until then |
+| Where the alerts live | Prometheus rule files | Grafana's own alerting | A rule file is text in git, and `promtool` runs a test of it with made-up numbers in a second: each alert has a case just under and just over its limit. Grafana's alerts are edited in the browser and have no such test. Grafana still shows the Prometheus alerts |
+| How the dashboards are kept | The JSON Grafana reads, committed | A program that generates them | A generator is a second thing to learn, and it fights the browser: a panel tried in Grafana could no longer be exported and kept. What a generator would buy, every panel alike, is held by a test instead (`test/monitoring`) |
+| How a wrong panel is caught | `make dashboards-verify` asks every panel's query through Grafana on the real programs and fails on one with nothing to draw | Review by eye | A misspelt metric name is not an error anywhere. It is an empty panel that looks like a quiet system |
+| One pull request, the shared numbers first | The new numbers and the dashboards came in one pull request, with the changes to the shared contracts as its first commits | A small pull request for the contracts first, as the rule says | Only one branch could be worked on, and no other piece was in flight to be surprised. The rule's purpose, that a change to a contract is seen by itself, is kept by the order of the commits |
+
+**Still open.**
+
+- **Nothing here has met a real GPU.** The four hardware panels and the job that collects them (`deploy/monitoring/real-gpu/dcgm.yml`) are written from the names in NVIDIA's dcgm-exporter 4.10.0. NVIDIA renamed them on the way to that version, so the version of the exporter matters.
+- **What vLLM calls cache use is not how full the cache is.** `vllm:kv_cache_usage_perc` counts memory held by requests that are running. Conversations kept for their next turn are not in it. Alan was told the per-GPU panels would show how full the cache memory is with conversations. vLLM reports no such number, so the panel shows what vLLM reports and says so, and the gateway's own count of reserved memory is on the overview.
+- **The dashboards run beside the local programs only.** The Kubernetes chart starts neither Prometheus nor Grafana. On a cluster the usual way is an operator installed once (kube-prometheus-stack), with the chart adding what to collect. Not built, because a real cluster is phase 5 part B.
+- **Only Linux was run.** On a Mac the containers reach the programs through Docker Desktop's `host.docker.internal`, which is written and not tried.
+- **Prometheus asks the gateway with a source's key.** The debug pages take any gateway key, so Prometheus uses the laptop's. A key of its own that can read and cannot send requests would be better, and needs a kind of key the gateway does not have.
+- **The autoscaler's and the model servers' `/metrics` have no key.** Both listen on `127.0.0.1` here. On a real network they need the private network or a key.
+- **"Spent this month" is read from Prometheus's history,** 90 days on local disk. The bill file, not this panel, is what the cap goes by.
+- **The idle cost is sampled.** A server counts as idle when nothing runs or waits on it and it wrote nothing in the last minute, looked at every five seconds. On the fake servers, whose replies take under a second, that over-counts.
+
+## 26. Which alerts, at what limits, and who hears them?
+
+**Why it comes up.** Alan agreed four alerts: the slowest waits too long, no servers while there is work, spending at 50, 75 and 90% of the cap, and a GPU on with nothing to do. Each needs a limit and a time it must last, and none was given.
+
+**What the code does.** `deploy/monitoring/rules/alerts.yml`. Chosen by Claude, Alan's to overrule. Every number below is one line in that file, with test cases beside it in `alerts_test.yml` that must be changed with it.
+
+| Alert | Limit taken | Why | What would change it |
+| --- | --- | --- | --- |
+| `WaitInLineHigh`, a person | The slowest 1 in 100 waited over 5 s, for 5 minutes | A placeholder. A person's request goes ahead of the swarm's, so more than a few seconds in line means the reserved slot is not doing its job | The answer to question 8 |
+| `WaitInLineHigh`, the swarm | Over 60 s, for 10 minutes | A placeholder. The swarm is meant to wait when it is larger than the servers, and nobody watches it | Question 8, and what a real GPU does to reply times |
+| `NoServerForWaitingRequests` | Any request waiting, or any refused because no server is on, with no server serving, for 5 minutes | A cold start is about 3 minutes, and a first request to an empty house is normal. Five minutes of it is a stuck autoscaler, the cap, or a cloud that gives nothing. Refused requests count because with the default settings nobody waits: a request that finds no server gets a 503 at once | The measured start time of a real server |
+| `RequestStuckInLine` | The longest wait in line over 120 s while a server serves, for 2 minutes | Not asked for. A wait is counted when the slot is given, so `WaitInLineHigh` cannot see a line that has stopped moving. With a server up, that is a slot held and never given back, the fault this project is most afraid of. 120 s is a placeholder under the 5 minutes at which a coding agent gives up and leaves the line | Question 8, and question 2 on the agent's own time limit |
+| `SpendPast…PercentOfCap` | 50, 75, 90%, at once, one at a time | The bill only grows, so waiting adds nothing. Shown one at a time so that 90% is not three alerts | A cap that resets each month would need the alerts to reset with it |
+| `GPUIdle` | Nothing running, waiting or written for 30 minutes | The autoscaler removes a server after about 15 quiet minutes. Twice that is a server it has lost track of, or `-min 1` set on purpose | The autoscaler's `-quiet` and `-active-for` |
+| `TargetDown` | A gateway or the autoscaler not answering for 1 minute | Not asked for. Without it, a dead gateway reports nothing, and every other alert reads "nothing" as "fine" | |
+
+**Still open.**
+
+- **Nobody hears them.** They show on the overview dashboard and on Prometheus's `/alerts` page. Sending them needs Alertmanager, one more container, and a place to send to: a phone push (ntfy, Pushover), email or Slack. That is a choice about Alan's phone and accounts, so it is his. Until then an alert only helps someone who is looking.
+- **The waiting alert cannot see a request that is still waiting.** A wait is counted when the request gets its slot. A line that has stopped moving altogether adds nothing to the count. With no server serving it shows as `NoServerForWaitingRequests`, and with one serving as `RequestStuckInLine`, which reads the longest wait of a request still in line. A line that moves, slowly, behind servers that are up is the case `WaitInLineHigh` is for.
+- **The first version of `NoServerForWaitingRequests` could not fire with the default settings.** It asked only for requests waiting. The review of pull request 31 ran the real gateway with no server for 7 minutes on `config.example.yaml`: 1,254 replies, each a 503, and the alert never pending. With a wait of 240 s and one client it stayed pending for 12 minutes and never fired, because one reading of an empty line between two requests started the five minutes again. Both are cases in `alerts_fine_test.yml` now.
+- **One refused request is not seen.** The refusals are counted as a rise over five minutes, and a count that appears at 1 and stays there has not risen. A second refusal shows it.
+- **The limit on a wait is as coarse as its buckets.** Waits are counted in buckets that double, 2.56 s and 5.12 s around the person's limit. Finer buckets near the limit belong with the answer to question 8.
+- **No alert for a model server that keeps failing, for Redis being down, or for an autoscaler that has stopped looking.** Each has a panel. They were not on the agreed list, and an alert nobody hears is cheap to add later.
+- **The three spending alerts assume the cap is for good.** The autoscaler's cap never resets. If it becomes a monthly budget, the bill and these alerts change together.

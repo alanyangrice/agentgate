@@ -739,6 +739,61 @@ func Run(t *testing.T, newAdmitter Factory) {
 		}
 	})
 
+	t.Run("a request given another server than its conversation's last one is counted as moved, and no other is", func(t *testing.T) {
+		a := build(t, pair, policy)
+		moved := func(want int, why string) {
+			t.Helper()
+			if got := snapshot(t, a).ConversationsMoved; got != want {
+				t.Fatalf("%d conversations counted as moved, want %d: %s", got, want, why)
+			}
+		}
+		done(read(t, a, turn("x", 1), "a"))
+		moved(0, "a conversation's first request has nowhere to move from")
+		done(read(t, a, turn("x", 2), "a"))
+		moved(0, "x went back to the server it was on")
+		done(read(t, a, turn("y", 1), "b"))
+		moved(0, "y is another conversation, and its first request went to b")
+		done(read(t, a, turn("x", 3), "b"))
+		moved(1, "x was on a and its third turn was sent to b")
+		done(read(t, a, turn("x", 4), "b"))
+		moved(1, "x stayed on b")
+		// A request that names no conversation is never a move.
+		done(send(t, a, req("r1", 10), "a"))
+		done(send(t, a, req("r2", 10), "b"))
+		moved(1, "requests that name no conversation went to both servers")
+	})
+
+	t.Run("a request that is still waiting has not moved its conversation", func(t *testing.T) {
+		a := build(t, one, policy) // one server, two slots
+		done(read(t, a, turn("x", 1), "a"))
+		busy1, busy2 := admit(t, a, req("r1", 10)), admit(t, a, req("r2", 10))
+		pending := admitAsync(a, turn("x", 2))
+		waitFor(t, a, func(s admission.Snapshot) bool { return s.Waiting == 1 })
+		if got := snapshot(t, a).ConversationsMoved; got != 0 {
+			t.Fatalf("%d conversations counted as moved while x waits for its own server, want 0", got)
+		}
+		done(busy1)
+		done(busy2)
+		if got := <-pending; got.err != nil {
+			t.Fatal(got.err)
+		}
+		if got := snapshot(t, a).ConversationsMoved; got != 0 {
+			t.Fatalf("%d conversations counted as moved after x was served where it was, want 0", got)
+		}
+	})
+
+	t.Run("the snapshot says where the slot counts are kept", func(t *testing.T) {
+		a := build(t, one, policy)
+		admit(t, a, req("r1", 10)).Release(admission.Result{Outcome: admission.Completed})
+		// Which of the three it is depends on the line, and each line's
+		// own tests say which. Here: it is always one of them.
+		switch got := snapshot(t, a).Ledger; got {
+		case admission.LedgerNone, admission.LedgerReachable, admission.LedgerUnreachable:
+		default:
+			t.Fatalf("the snapshot's ledger is %q, want none, reachable or unreachable", got)
+		}
+	})
+
 	t.Run("the snapshot lists each conversation once, with the size of its latest prompt", func(t *testing.T) {
 		a := build(t, one, policy)
 		talk := func(id admission.RequestID, conversation uint64, prompt int) {

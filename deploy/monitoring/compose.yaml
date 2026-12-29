@@ -1,0 +1,63 @@
+# Prometheus and Grafana for the dashboards. Start them with
+# "make dashboards", which runs scripts/monitoring.sh and picks the right
+# files for this machine. docs/monitoring.md has the rest.
+#
+# The gateways, the autoscaler and the model servers run on this machine,
+# outside Docker. From inside a container, host.docker.internal is this
+# machine. Docker Desktop (Mac, Windows) provides that name. On Linux,
+# compose.linux.yaml is added, because there a container can only reach a
+# program that listens on 127.0.0.1 by sharing the machine's network.
+#
+# Both pages are published on 127.0.0.1 only. Grafana lets anyone who can
+# reach it change the dashboards without signing in, which is right for a
+# page only this machine can open and wrong for anything else.
+name: gateway-monitoring
+
+services:
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      # "Spent this month" needs more than a month of history.
+      - --storage.tsdb.retention.time=90d
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ${MONITORING_CONFIG:-.}/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./rules:/etc/prometheus/rules:ro
+      - ${MONITORING_SCRAPE:-./scrape}:/etc/prometheus/scrape:ro
+      - prometheus-data:/prometheus
+    configs:
+      - source: gateway-key
+        target: /etc/prometheus/gateway-key
+
+  grafana:
+    image: grafana/grafana:13.4.1
+    environment:
+      PROMETHEUS_URL: http://host.docker.internal:${PROMETHEUS_PORT:-9090}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Editor
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/overview.json
+      # Grafana asks nothing of the internet: no update check, no news, no
+      # usage report.
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+
+# Prometheus reads the list of model servers from the gateway, which asks
+# for a gateway key. The key in config.example.yaml is the default. Set
+# GATEWAY_KEY to use a real one, and never write a real one into this file.
+configs:
+  gateway-key:
+    content: ${GATEWAY_KEY:-dev-laptop-key}
+
+volumes:
+  prometheus-data:

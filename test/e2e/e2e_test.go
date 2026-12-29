@@ -422,6 +422,7 @@ func startCluster(t *testing.T, s setup) *cluster {
 	}
 	live := registry.NewLive(servers, s.setAside, quiet)
 	c.admitter = admission.NewMemory(live, s.policy)
+	reg.MustRegister(metrics.State{Line: c.admitter.Snapshot, Servers: live.Known})
 	c.gateway = httptest.NewUnstartedServer(gateway.New(gateway.Deps{
 		Keys:         keys,
 		Admitter:     c.admitter,

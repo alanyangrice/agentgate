@@ -77,6 +77,100 @@ func TestALineThatCannotReachItsLedgerPassesTheSharedSuite(t *testing.T) {
 	})
 }
 
+// The line says where its slot counts are kept, so that a dashboard can
+// show a Redis outage that changes nothing a client can see.
+func TestTheSnapshotSaysWhetherTheLedgerCanBeReached(t *testing.T) {
+	servers := registry.Static([]core.Server{{ID: "a", URL: "http://a", Slots: 2, CacheTokens: 1000}})
+	quiet := slog.New(slog.DiscardHandler)
+	ledger := func(t *testing.T, line *admission.Line) admission.LedgerState {
+		t.Helper()
+		t.Cleanup(func() { _ = line.Close() })
+		// The line learns of an outage by asking, so one request first.
+		l, err := line.Admit(context.Background(), admission.Request{ID: "r", PromptTokens: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.Release(admission.Result{})
+		s, err := line.Snapshot(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s.Ledger
+	}
+	if got := ledger(t, admission.NewMemory(servers, admission.Policy{})); got != admission.LedgerNone {
+		t.Errorf("a line with no ledger says %q, want %q", got, admission.LedgerNone)
+	}
+	if got := ledger(t, admission.NewShared(servers, admission.Policy{}, downLedger{}, time.Hour, quiet)); got != admission.LedgerUnreachable {
+		t.Errorf("a line whose ledger is down says %q, want %q", got, admission.LedgerUnreachable)
+	}
+	if got := ledger(t, admission.NewShared(servers, admission.Policy{}, emptyLedger{}, time.Hour, quiet)); got != admission.LedgerReachable {
+		t.Errorf("a line whose ledger answers says %q, want %q", got, admission.LedgerReachable)
+	}
+}
+
+// refusingLedger is a ledger in which another gateway always gets to one
+// server first: it shows nothing held there, and refuses every slot asked
+// for on it.
+type refusingLedger struct{ server core.ServerID }
+
+func (r refusingLedger) Sync(_ context.Context, _ admission.GatewayID, _ []admission.Held, take *admission.Take) (map[core.ServerID]admission.Usage, bool, error) {
+	return nil, take == nil || take.Server != r.server, nil
+}
+
+// A conversation counts as moved when its request is sent to another
+// server than its last one. A server that was chosen for it and that the
+// ledger then refused was sent nothing, so that choice is not a move.
+func TestAChoiceTheLedgerRefusesIsNotCountedAsAMove(t *testing.T) {
+	servers := registry.Static([]core.Server{
+		{ID: "a", URL: "http://a", Slots: 1, CacheTokens: 1000},
+		{ID: "b", URL: "http://b", Slots: 1, CacheTokens: 1000},
+	})
+	line := admission.NewShared(servers, admission.Policy{}, refusingLedger{"b"}, 5*time.Millisecond, slog.New(slog.DiscardHandler))
+	t.Cleanup(func() { _ = line.Close() })
+	ask := func(id admission.RequestID, conversation uint64) admission.Request {
+		return admission.Request{ID: id, Attempt: 1, Source: core.Source{Name: "test"}, Model: "m", PromptTokens: 10, Conversation: conversation, Enqueued: time.Now()}
+	}
+	admit := func(r admission.Request) admission.Lease {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		l, err := line.Admit(ctx, r)
+		if err != nil {
+			t.Fatalf("%s: %v", r.ID, err)
+		}
+		if got := l.Server().ID; got != "a" {
+			t.Fatalf("%s was given %s, and the ledger refuses every slot on b", r.ID, got)
+		}
+		return l
+	}
+
+	admit(ask("turn 1", 7)).Release(admission.Result{})
+	other := admit(ask("another agent", 0)) // holds a's one slot
+	// The second turn finds a full and b empty, so b is chosen for it,
+	// again and again, and refused each time.
+	second := make(chan admission.Lease)
+	go func() { second <- admit(ask("turn 2", 7)) }()
+	time.Sleep(100 * time.Millisecond)
+	other.Release(admission.Result{})
+	(<-second).Release(admission.Result{})
+
+	snap, err := line.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.ConversationsMoved != 0 {
+		t.Errorf("%d conversations counted as moved, want 0: both turns ran on a, and b was only ever chosen and refused", snap.ConversationsMoved)
+	}
+}
+
+// emptyLedger is a ledger that answers, and in which no other gateway
+// holds anything.
+type emptyLedger struct{}
+
+func (emptyLedger) Sync(context.Context, admission.GatewayID, []admission.Held, *admission.Take) (map[core.ServerID]admission.Usage, bool, error) {
+	return nil, true, nil
+}
+
 // listing is a registry whose list a test can change.
 type listing struct {
 	mu      sync.Mutex

@@ -1,0 +1,40 @@
+# Numbers worked out from other numbers every few seconds and kept under
+# a name of their own, so that a dashboard panel and an alert that need
+# the same sum cannot work it out in two different ways.
+groups:
+  - name: gateway-cost
+    rules:
+      # Dollars an hour being paid right now, by cloud: every server that
+      # is not stopped, times its cloud's price. A server that is starting
+      # or draining is billed like one that serves. "max" because only the
+      # autoscaler that acts reports its servers, and a standby says
+      # nothing.
+      - record: cloud:gateway_spend_dollars_per_hour:sum
+        expr: |
+          sum by (cloud) (
+              max by (server, cloud) (gateway_autoscaler_server_state{state!="stopped"})
+            * on (cloud) group_left ()
+              max by (cloud) (gateway_autoscaler_cloud_price_dollars_per_hour)
+          )
+
+      # The part of that paid for servers that are ready and idle: nothing
+      # running, nothing waiting, and no token written in the last minute,
+      # all by the model server's own count. The tokens are asked about
+      # because the two counts are only looked at every few seconds, and a
+      # server that answers short requests can be caught between two of
+      # them every time. With no idle server it is 0 for each cloud, so
+      # that a panel draws a 0 and not a gap.
+      - record: cloud:gateway_idle_spend_dollars_per_hour:sum
+        expr: |
+          sum by (cloud) (
+              max by (server, cloud) (gateway_autoscaler_server_state{state="ready"})
+            * on (server) group_left ()
+              max by (server) (
+                  (vllm:num_requests_running + vllm:num_requests_waiting == bool 0)
+                * (rate(vllm:generation_tokens_total[1m]) == bool 0)
+              )
+            * on (cloud) group_left ()
+              max by (cloud) (gateway_autoscaler_cloud_price_dollars_per_hour)
+          )
+          or
+          0 * max by (cloud) (gateway_autoscaler_cloud_price_dollars_per_hour)

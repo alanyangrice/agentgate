@@ -201,7 +201,33 @@ type Snapshot struct {
 	Conversations []ConversationSeen `json:"conversations"`
 	// Servers has one entry per known server, sorted by ID.
 	Servers []ServerUsage `json:"servers"`
+	// ConversationsMoved counts, since this line was made, the requests
+	// that were given a server other than the one their conversation's
+	// request before was given. Each is a conversation the new server
+	// reads again from the start, so a count that climbs is time and
+	// GPU work being spent twice. A retry that goes to another server
+	// counts. Agents that open with the same first user message are one
+	// conversation here (Request.Conversation), so a swarm of them looks
+	// like one conversation that keeps moving.
+	ConversationsMoved int `json:"conversations_moved"`
+	// Ledger says whether the shared count of slots can be reached.
+	Ledger LedgerState `json:"ledger"`
 }
+
+// LedgerState says where a line's slot counts are kept right now. The
+// names are part of what GET /debug/admission shows.
+type LedgerState string
+
+const (
+	// LedgerNone: the line has no ledger. It is the only gateway's line.
+	LedgerNone LedgerState = "none"
+	// LedgerReachable: the line's slots are recorded in the ledger, and
+	// it sees what other gateways hold.
+	LedgerReachable LedgerState = "reachable"
+	// LedgerUnreachable: the ledger does not answer, so the line serves
+	// from its own counts and cannot see another gateway's slots.
+	LedgerUnreachable LedgerState = "unreachable"
+)
 
 // ConversationSeen is the latest that is known about one conversation.
 type ConversationSeen struct {

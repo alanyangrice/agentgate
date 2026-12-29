@@ -482,6 +482,41 @@ done
   || fail "/metrics counts a failed request, and no client saw one: $(grep ^gateway_requests_total <<<"$metrics")"
 pass "/metrics counts seven completed and two canceled requests, and none failed"
 
+# The numbers a dashboard draws. The gateway's page shows the line and the
+# servers as they are now, and GET /debug/targets is the list Prometheus
+# reads to find the model servers, which each report vLLM's own numbers.
+for line in 'gateway_waiting_requests 0' 'gateway_servers{cloud="aws",state="serving"} 1' 'gateway_servers{cloud="azure",state="serving"} 1' \
+    'gateway_servers{cloud="azure",state="draining"} 0' 'gateway_server_slots{cloud="aws",server="fake-1"} 2' 'gateway_server_slots_in_use{server="fake-2"} 0'; do
+  grep -qxF "$line" <<<"$metrics" || fail "/metrics has no line \"$line\": $(grep -E '^gateway_(waiting|servers|server_slots)' <<<"$metrics")"
+done
+if [ -n "${REDIS_URL:-}" ]; then
+  grep -qx 'gateway_ledger_reachable 1' <<<"$metrics" || fail "/metrics does not say that Redis answers: $(grep ^gateway_ledger <<<"$metrics")"
+else
+  ! grep -q '^gateway_ledger_reachable' <<<"$metrics" || fail "/metrics reports on a ledger, and this gateway has none"
+fi
+targets="$(curl -s "$url/debug/targets" -H "Authorization: Bearer $key")"
+[ "$(curl -s -o /dev/null -w '%{http_code}' "$url/debug/targets")" = 401 ] || fail "/debug/targets answers without a gateway key"
+# written adds up the reply tokens the model servers say they have written.
+written() {
+  local port page total=0
+  for port in "$f1" "$f2"; do
+    page="$(curl -s "http://127.0.0.1:$port/metrics")"
+    total=$((total + $(sed -n 's/^vllm:generation_tokens_total{.*} //p' <<<"$page")))
+  done
+  echo "$total"
+}
+for port in "$f1" "$f2"; do
+  grep -q "\"targets\":\[\"127.0.0.1:$port\"\]" <<<"$targets" || fail "/debug/targets does not list the model server on port $port: $targets"
+  page="$(curl -s "http://127.0.0.1:$port/metrics")"
+  grep -q '^vllm:num_requests_running{engine="0",model_name="fake-model"} 0$' <<<"$page" \
+    || fail "the model server on port $port does not report vllm:num_requests_running: $(grep ^vllm <<<"$page")"
+done
+before="$(written)"
+out="$(chat)"
+[ "$(tail -n 1 <<<"$out")" = "data: [DONE]" ] || fail "a reply is not whole; it ends: $(tail -c 300 <<<"$out")"
+[ "$(($(written) - before))" = 20 ] || fail "after one reply of 20 tokens the model servers report $(($(written) - before)) more tokens written, want 20"
+pass "/metrics shows the line and the servers by cloud and state, /debug/targets lists the servers for Prometheus, and each reports its work under vLLM's names"
+
 # Distance. A third model server joins as if from another cloud: it and the
 # gateway reach each other only through a link that holds everything for
 # 20 ms in each direction. Twelve short questions follow, each one a
@@ -793,6 +828,20 @@ wait_until "the autoscaler that was started again is looking" looking
 after="$(spent)"
 awk "BEGIN { exit !($after >= $before) }" || fail "after a restart the autoscaler's page shows \$$after spent, less than the \$$before spent before it"
 pass "an autoscaler started again still counts what was spent before: $(printf '$%.4f then, $%.4f now' "$before" "$after")"
+
+# The autoscaler's own /metrics page, which a dashboard draws the cost
+# from, agrees with the bill: both clouds have cost something, and the two
+# add up to the total the spending cap is held against.
+as_metric() { sed -n "s/^gateway_autoscaler_$1 //p" <<<"$page"; }
+page="$(curl -s "http://127.0.0.1:$as/metrics")"
+total="$(as_metric spent_dollars_total)"; aws="$(as_metric 'cloud_spent_dollars_total{cloud="aws"}')"; azure="$(as_metric 'cloud_spent_dollars_total{cloud="azure"}')"
+awk "BEGIN { exit !(${aws:-0} > 0 && ${azure:-0} > 0 && ${total:-0} >= $after && ${total:-0} - ${aws:-0} - ${azure:-0} < 0.0001 && ${aws:-0} + ${azure:-0} - ${total:-0} < 0.0001) }" \
+  || fail "the autoscaler's /metrics shows \$${total:-nothing} spent, \$${aws:-nothing} in aws and \$${azure:-nothing} in azure; want both above 0, adding up to the total, which is at least the \$$after on its page"
+for line in 'spending_cap_dollars 5' 'cloud_price_dollars_per_hour{cloud="azure"} 6.38' 'server_state{cloud="aws",server="aws-1",state="ready"} 1' \
+    'server_state{cloud="azure",server="azure-1",state="stopped"} 1' 'acting 1' 'look_ok 1'; do
+  grep -qxF "gateway_autoscaler_$line" <<<"$page" || fail "the autoscaler's /metrics has no line \"gateway_autoscaler_$line\": $(grep ^gateway_autoscaler <<<"$page")"
+done
+pass "the autoscaler's /metrics shows each server's state and the bill by cloud: $(printf '$%.4f in aws and $%.4f in azure' "$aws" "$azure")"
 
 # The link breaks while the only server is in azure. To get there, aws is out
 # of machines again and its server dies.

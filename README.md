@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/alanyangrice/agentgate/actions/workflows/ci.yml/badge.svg)](https://github.com/alanyangrice/agentgate/actions/workflows/ci.yml)
 [![Kubernetes](https://github.com/alanyangrice/agentgate/actions/workflows/k8s.yml/badge.svg)](https://github.com/alanyangrice/agentgate/actions/workflows/k8s.yml)
+[![Dashboards](https://github.com/alanyangrice/agentgate/actions/workflows/dashboards.yml/badge.svg)](https://github.com/alanyangrice/agentgate/actions/workflows/dashboards.yml)
 
 A gateway, written in Go, that lets a swarm of coding agents and a person share a small pool of GPU model servers through one OpenAI-compatible address. It decides whose request runs next, which server runs it, what happens when a server or a gateway dies in the middle of a reply, and how many servers should be on.
 
@@ -53,7 +54,7 @@ flowchart LR
   scaler -- "starts and stops" --> cloudB
 ```
 
-One request: the gateway turns the key into a source, estimates the prompt's tokens, and puts the request in the waiting line. The line gives it one slot on one named server. The gateway forwards the request as the bytes it received and passes each piece of the reply on as it arrives. If the server fails, the request goes back in the line and the reply is carried on elsewhere. [docs/design.md](docs/design.md) walks through it and gives the reason for each choice, in 31 numbered notes.
+One request: the gateway turns the key into a source, estimates the prompt's tokens, and puts the request in the waiting line. The line gives it one slot on one named server. The gateway forwards the request as the bytes it received and passes each piece of the reply on as it arrives. If the server fails, the request goes back in the line and the reply is carried on elsewhere. [docs/design.md](docs/design.md) walks through it and gives the reason for each choice, in 32 numbered notes.
 
 ## What it does
 
@@ -95,6 +96,7 @@ One request: the gateway turns the key into a source, estimates the prompt's tok
 
 - One Helm chart runs the gateway, Redis and the model servers on Kubernetes. The gateway is replaced under load without dropping a request, and KEDA can scale the model servers to zero and back ([docs/kubernetes.md](docs/kubernetes.md)).
 - Prometheus metrics from the first request: queue wait, time to first token, tokens, outcomes. `/debug/admission` shows the line as it is now.
+- Two Grafana dashboards on those numbers, with Prometheus beside the programs: whether it is healthy, fast and efficient, what it costs, what the autoscaler is doing, and each model server by itself. Nine alerts, among them a wait that is too long, a request stuck in line, work with no server on, the bill at 50, 75 and 90% of the cap, and a server that is paid for with nothing to do ([docs/monitoring.md](docs/monitoring.md)). The panels for a GPU's own numbers stay empty until there is a real one.
 
 ## What was measured
 
@@ -138,7 +140,8 @@ The forecast comes within 1.5 seconds of three servers always on, for under a th
 - **Every waiting line passes one test suite**, written against the interface only: the line with Redis, without it, and with a Redis that can never be reached.
 - **A check must be able to fail.** A new test or verify check is run once against the behaviour broken on purpose, to see that it fails.
 - **Failures are predicted before they are run.** [docs/failures/predictions.md](docs/failures/predictions.md) has 22 scenarios to answer first. What happened is in a second file, so that it is not read by accident.
-- **GitHub runs all of it** on every pull request: lint, tests with the race detector, `make verify`, the load test, the TLA+ model, and the chart on a Kubernetes cluster.
+- **A dashboard is checked like a program.** `make dashboards-verify` runs the real programs with Prometheus and Grafana beside them, asks every panel's question through Grafana and fails on a panel with nothing to draw, and makes the alerts that can be staged in three minutes fire or go pending. Each alert is also held just under and just over its limit.
+- **GitHub runs all of it** on every pull request: lint, tests with the race detector, `make verify`, the load test, the TLA+ model, the chart on a Kubernetes cluster, and the dashboards.
 - **Choices are written down with their evidence.** [docs/open-questions.md](docs/open-questions.md) has each open design question, what was chosen, what was measured and what the alternatives were.
 
 ## Try it
@@ -175,6 +178,8 @@ The keys in `config.example.yaml` are for local use only. For real keys, copy th
 | `make check` | Lint, tests, `make verify` and `make load` |
 | `make model` | Checks the model of two gateways sharing slots, in every order of events. Needs Java, and downloads the TLA+ checker once. About half a minute |
 | `make k8s-verify` | Runs the gateway, Redis and the fake model servers on a Kubernetes cluster on this machine and checks them from outside: probes, config, a pod killed, the gateway replaced under load, KEDA scaling the servers. Needs Docker, kind, kubectl and helm. About six minutes. `make k8s-up` leaves it running, `make k8s-down` deletes it |
+| `make dashboards-demo` | Starts everything with an autoscaler and load, and Prometheus and Grafana beside it, until Ctrl-C. The dashboards are at http://localhost:3000. Needs Docker. `make dashboards` starts only the two beside `make run`, `make dashboards-down` stops them |
+| `make dashboards-verify` | Runs the same for three minutes on ports of its own and checks from outside that every panel draws something and that the alerts it can stage fire or go pending. `make dashboards-test` checks only the alert rules, in a few seconds |
 | `make redis` then `make test-redis` | Also runs the tests that need a real Redis (needs Docker) |
 | `make redis` then `make verify-redis` | `make verify` through the Redis-backed waiting line, plus a gateway killed with `kill -9` |
 
@@ -203,9 +208,13 @@ The keys in `config.example.yaml` are for local use only. For real keys, copy th
 | `scripts/model.sh` | `make model` |
 | `deploy` | The Helm chart, the image and the cluster config for running on Kubernetes |
 | `scripts/k8s.sh` | `make k8s-up`, `make k8s-verify` and `make k8s-down` |
+| `deploy/monitoring` | The Prometheus config and alert rules, and the Grafana dashboards |
+| `scripts/monitoring.sh` | The `make dashboards` targets |
+| `test/monitoring` | Tests that hold the dashboards and alert rules to what they promise |
 | `docs/design.md` | How a request flows, the design choices, and who owns what |
 | `docs/autoscaling.md` | The scaling decision, the rules that were compared and what was measured |
 | `docs/kubernetes.md` | What each Kubernetes part does here and what it replaces, how the gateway is replaced without dropping a request, and what `make k8s-verify` checks |
+| `docs/monitoring.md` | What Prometheus and Grafana do here, every panel and alert, and what `make dashboards-verify` checks |
 | `docs/open-questions.md` | Design questions: what was chosen, the evidence, and what is still open |
 | `docs/failures` | Failure scenarios to predict before running them, and what was observed |
 
@@ -216,6 +225,6 @@ The project name appears only in the Go module path and the docs. The programs, 
 - **A real GPU.** A real vLLM server behind the gateway, the reading speed and memory measured on it, and a real model writing on from a partial reply.
 - **Real clouds.** Starting and stopping machines in AWS and Azure. Today a "cloud" is a group of fake servers on one machine.
 - **A real agent as the client.** The gateway has been driven by `curl`, the tests and k6, not yet by OpenCode.
-- **Dashboards.** The gateway serves `/metrics`. Prometheus and Grafana are not set up.
+- **Where an alert goes.** The alerts show in Prometheus and on the dashboard. Nothing sends one to a phone yet.
 
 [docs/design.md](docs/design.md) lists the smaller gaps under "What the skeleton does not do".

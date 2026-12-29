@@ -1,0 +1,14 @@
+# Tells Grafana where Prometheus is. The dashboards name it by its uid.
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: ${PROMETHEUS_URL}
+    isDefault: true
+    editable: false
+    jsonData:
+      # How often Prometheus collects, so that Grafana asks for rates over
+      # a window that always holds enough values.
+      timeInterval: 5s

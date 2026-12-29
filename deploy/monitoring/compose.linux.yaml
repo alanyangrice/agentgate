@@ -1,0 +1,28 @@
+# Added to compose.yaml on Linux (scripts/monitoring.sh does it).
+#
+# On Linux a container on Docker's own network cannot reach a program on
+# this machine that listens on 127.0.0.1 only, as the autoscaler and the
+# fake model servers do. So both containers share the machine's network,
+# and host.docker.internal is made a name for 127.0.0.1. Each listens on
+# 127.0.0.1 itself, because with a shared network nothing else keeps its
+# page off the other interfaces.
+services:
+  prometheus:
+    network_mode: host
+    ports: !reset []
+    extra_hosts:
+      - host.docker.internal:127.0.0.1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=90d
+      - --web.listen-address=127.0.0.1:${PROMETHEUS_PORT:-9090}
+
+  grafana:
+    network_mode: host
+    ports: !reset []
+    extra_hosts:
+      - host.docker.internal:127.0.0.1
+    environment:
+      GF_SERVER_HTTP_ADDR: 127.0.0.1
+      GF_SERVER_HTTP_PORT: ${GRAFANA_PORT:-3000}
