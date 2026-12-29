@@ -5,6 +5,7 @@
 //
 //	go run ./cmd/scalesim                 every rule on every load
 //	go run ./cmd/scalesim -load 3 -events  one load, with each server's changes
+//	go run ./cmd/scalesim -clouds          only the table for two clouds
 package main
 
 import (
@@ -61,12 +62,17 @@ func main() {
 		cache   = flag.Int("cache", 0, "tokens of conversation one server holds (default: the model's)")
 		active  = flag.Duration("active", 0, "how long a quiet agent still counts for the forecast (default: the model's)")
 		events  = flag.Bool("events", false, "print each server's changes for the first seed")
+		clouds  = flag.Bool("clouds", false, "print only the two-cloud table")
 	)
 	flag.Parse()
 	dial, err := autoscale.ParseSetting(*setting)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
+	}
+	if *clouds {
+		twoClouds(*seeds, dial)
+		return
 	}
 	m := sim.Default()
 	if *startup > 0 {
@@ -133,6 +139,9 @@ func main() {
 			fmt.Println(total[n].line(c.name, *seeds))
 			n++
 		}
+	}
+	if *rules == "" {
+		twoClouds(*seeds, dial)
 	}
 }
 

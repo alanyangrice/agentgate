@@ -91,10 +91,93 @@ func TestTheDearestServerIsTheFirstToGo(t *testing.T) {
 	if got, want := steps(Reconcile(cfg, []Server{dear, cheap, other}, cfg.Limits.Count(2), t0)), []string{"drain east-1"}; !slices.Equal(got, want) {
 		t.Errorf("the steps are %v, want %v", got, want)
 	}
-	// A server still starting holds nothing and goes before any ready
-	// one, whatever each costs.
-	if got, want := steps(Reconcile(cfg, []Server{dear, in("west", 1, Starting)}, cfg.Limits.Count(1), t0)), []string{"stop west-1"}; !slices.Equal(got, want) {
+	// A server still starting holds nothing and goes before a ready one
+	// that costs less or the same.
+	for _, starting := range []Server{in("east", 1, Starting), in("west", 2, Starting)} {
+		if got, want := steps(Reconcile(cfg, []Server{cheap, starting}, cfg.Limits.Count(1), t0)), []string{"stop " + string(starting.ID)}; !slices.Equal(got, want) {
+			t.Errorf("the steps are %v, want %v", got, want)
+		}
+	}
+}
+
+// ---- moving back to the cheaper cloud ----
+
+// A server runs in the dear cloud, because the cheap one had no machine
+// when it was started. Now the cheap one can be tried again. A server is
+// started there to replace the dear one, though the number of servers is
+// already right.
+func TestAServerInTheDearCloudIsReplacedByOneInTheCheapCloud(t *testing.T) {
+	cfg := twoClouds(t)
+	servers := []Server{in("east", 1, Ready), in("east", 2, Stopped), in("west", 1, Stopped), in("west", 2, Stopped)}
+	if got, want := steps(Reconcile(cfg, servers, cfg.Limits.Count(1), t0)), []string{"start west-1"}; !slices.Equal(got, want) {
 		t.Errorf("the steps are %v, want %v", got, want)
+	}
+}
+
+// While the replacement starts, the dear server is kept and so is the
+// replacement, though that is one server more than wanted. Once the
+// replacement is ready, the dear one is drained.
+func TestTheDearServerIsKeptUntilItsReplacementIsReady(t *testing.T) {
+	cfg := twoClouds(t)
+	dear := in("east", 1, Ready)
+	dear.Cached = 900_000
+	if got := steps(Reconcile(cfg, []Server{dear, in("west", 1, Starting), in("west", 2, Stopped)}, cfg.Limits.Count(1), t0)); len(got) != 0 {
+		t.Errorf("while the replacement starts the steps are %v, want none", got)
+	}
+	if got, want := steps(Reconcile(cfg, []Server{dear, in("west", 1, Ready), in("west", 2, Stopped)}, cfg.Limits.Count(1), t0)), []string{"drain east-1"}; !slices.Equal(got, want) {
+		t.Errorf("once the replacement is ready the steps are %v, want %v", got, want)
+	}
+}
+
+// No replacement is started when it could not help or is not safe.
+func TestNoReplacementIsStarted(t *testing.T) {
+	cfg := twoClouds(t)
+	closed := func(s Server) Server { s.Closed = true; return s }
+	same := twoClouds(t)
+	same.Clouds["east"] = same.Clouds["west"]
+	two := testConfig(t, 0, 2)
+	two.Clouds = cfg.Clouds
+	for name, c := range map[string]struct {
+		cfg     Config
+		servers []Server
+		want    int
+		expect  []string
+	}{
+		"the cheap cloud is closed": {
+			cfg, []Server{in("east", 1, Ready), closed(in("west", 1, Stopped))}, 1, nil},
+		"the server runs in the cheap cloud already": {
+			cfg, []Server{in("west", 1, Ready), in("east", 1, Stopped), in("west", 2, Stopped)}, 1, nil},
+		"both clouds cost the same": {
+			same, []Server{in("east", 1, Ready), in("west", 1, Stopped)}, 1, nil},
+		"every server allowed is running": {
+			two, []Server{in("east", 1, Ready), in("east", 2, Ready), in("west", 1, Stopped)}, 2, nil},
+		"a server is draining": {
+			cfg, []Server{in("east", 1, Ready), in("east", 2, Draining), in("west", 1, Stopped)}, 1, []string{"stop east-2"}},
+		"a server is already starting": {
+			cfg, []Server{in("east", 1, Ready), in("east", 2, Starting), in("west", 1, Stopped)}, 2, nil},
+		"more servers are wanted, so the start is an ordinary one": {
+			cfg, []Server{in("east", 1, Ready), in("west", 1, Stopped), in("west", 2, Stopped)}, 2, []string{"start west-1"}},
+		"fewer servers are wanted": {
+			cfg, []Server{in("east", 1, Ready), in("west", 1, Ready), in("west", 2, Stopped)}, 1, []string{"drain east-1"}},
+	} {
+		if got := steps(Reconcile(c.cfg, c.servers, c.cfg.Limits.Count(c.want), t0)); !slices.Equal(got, c.expect) {
+			t.Errorf("%s: the steps are %v, want %v", name, got, c.expect)
+		}
+	}
+}
+
+// Nobody needs a server any more while a replacement is on its way. The
+// dear server is drained, and the replacement, which now replaces nothing,
+// is stopped at the next look.
+func TestAReplacementNobodyNeedsIsStopped(t *testing.T) {
+	cfg := twoClouds(t)
+	servers := []Server{in("east", 1, Ready), in("west", 1, Starting)}
+	if got, want := steps(Reconcile(cfg, servers, cfg.Limits.Count(0), t0)), []string{"drain east-1"}; !slices.Equal(got, want) {
+		t.Fatalf("the steps are %v, want %v", got, want)
+	}
+	servers[0].State = Draining
+	if got, want := steps(Reconcile(cfg, servers, cfg.Limits.Count(0), t0)), []string{"stop east-1", "stop west-1"}; !slices.Equal(got, want) {
+		t.Errorf("at the next look the steps are %v, want %v", got, want)
 	}
 }
 

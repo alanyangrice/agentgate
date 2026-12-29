@@ -123,6 +123,39 @@ func TestWhenTheCheaperCloudHasNoMachineTheServerIsStartedInTheOther(t *testing.
 	}
 }
 
+// AWS had no machine, so the server runs in Azure, at nearly twice the
+// price. When AWS has machines again a server is started there, the one in
+// Azure is drained once the new one is ready, and requests are answered all
+// the way through.
+func TestOnceTheCheaperCloudHasMachinesAgainTheServerMovesBackThere(t *testing.T) {
+	w := start(t, serverKey)
+	twoClouds(&w.cfg, w.pool.InClouds)
+	w.opt.ActiveFor, w.opt.Retry, w.opt.EmptyFor = time.Minute, 300*time.Millisecond, 200*time.Millisecond
+	awsAgain := full(t, w.dir, "aws")
+	c := w.autoscaler(t, nil)
+	reply := w.ask(t, "fix the parser")
+	watchSteps(t, c, "a server is ready in azure", 10*time.Second, func(st control.Status) bool { return state(st, "fake-1") == "ready" })
+	whole(t, reply, 10*time.Second)
+
+	awsAgain()
+	steps := watchSteps(t, c, "the server in azure is stopped and one in aws is ready", 20*time.Second, func(st control.Status) bool {
+		return state(st, "fake-1") == "stopped" && state(st, "fake-2") == "ready"
+	})
+	var worked []string
+	for _, s := range steps {
+		if s.ok {
+			worked = append(worked, s.step)
+		}
+	}
+	if got, want := strings.Join(worked, ", "), "start fake-2, drain fake-1, stop fake-1"; got != want {
+		t.Errorf("the steps that worked were %q, want %q", got, want)
+	}
+	if w.running(t) != 1 {
+		t.Errorf("%d servers run, want the one in aws", w.running(t))
+	}
+	whole(t, w.ask(t, "fix the parser again"), 10*time.Second)
+}
+
 // Both clouds refuse. Each is asked once, and then not again until its wait
 // is over, and the wait after the second refusal is twice the first. With
 // no wait set, a start would be asked for at every look.

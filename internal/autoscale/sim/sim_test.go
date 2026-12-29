@@ -354,3 +354,148 @@ func TestKeepingOneServerOnSparesTheFirstRequestItsWait(t *testing.T) {
 		t.Errorf("keeping one on cost $%.2f and scaling to zero $%.2f, want more", kept.Dollars, zero.Dollars)
 	}
 }
+
+// ---- two clouds ----
+
+// twoClouds is the default model with three servers in aws at $3 an hour
+// and three in azure at $6. full is when aws has no machine to give.
+func twoClouds(full ...[2]time.Duration) sim.Model {
+	m := sim.Default()
+	m.Retry = time.Minute
+	m.Clouds = []sim.Place{
+		{Name: "aws", Servers: 3, PricePerHour: 3, Startup: 3 * time.Minute, Full: full},
+		{Name: "azure", Servers: 3, PricePerHour: 6, Startup: 3 * time.Minute},
+	}
+	return m
+}
+
+func runIn(m sim.Model, l sim.Load) sim.Result {
+	return sim.Run(m, m.Config(autoscale.Balanced), autoscale.Forecast{}, l)
+}
+
+// With machines to be had in both clouds, nothing is ever paid for in the
+// dear one, and the result is the one a single cloud gives.
+func TestWithMachinesInBothCloudsOnlyTheCheapOneIsUsed(t *testing.T) {
+	l := load(t, "2")
+	both := runIn(twoClouds(), l)
+	if both.HoursIn["azure"] != 0 || both.HoursIn["aws"] == 0 {
+		t.Fatalf("the hours paid for are %v, want all of them in aws", both.HoursIn)
+	}
+	alone := sim.Default()
+	alone.PricePerHour = 3
+	if one := runIn(alone, l); one.Dollars != both.Dollars || one.Swarm != both.Swarm {
+		t.Errorf("two clouds cost $%.2f with swarm times %+v, one cloud $%.2f with %+v; want the same", both.Dollars, both.Swarm, one.Dollars, one.Swarm)
+	}
+}
+
+// AWS has no machine for the first half hour. With Azure to fall back on
+// the load is served about as fast as if nothing had happened. Without it
+// the requests wait for the half hour.
+func TestWhenTheCheapCloudHasNoMachineTheOtherServesTheLoad(t *testing.T) {
+	l := load(t, "2")
+	out := [2]time.Duration{0, 30 * time.Minute}
+	fine := runIn(twoClouds(), l)
+	with := runIn(twoClouds(out), l)
+	alone := twoClouds(out)
+	alone.Clouds = alone.Clouds[:1]
+	without := runIn(alone, l)
+
+	if with.HoursIn["azure"] == 0 || with.Refused == 0 {
+		t.Fatalf("with aws out, %v hours were paid for and %d starts refused; want hours in azure and refused starts", with.HoursIn, with.Refused)
+	}
+	if with.Swarm.WaitMean > fine.Swarm.WaitMean+5 {
+		t.Errorf("with azure to fall back on the swarm waits %.1f s on average, and %.1f s when aws has machines; want about the same", with.Swarm.WaitMean, fine.Swarm.WaitMean)
+	}
+	if without.Swarm.WaitMean < with.Swarm.WaitMean+10 {
+		t.Errorf("without azure the swarm waits %.1f s on average, with it %.1f s; want it far longer without", without.Swarm.WaitMean, with.Swarm.WaitMean)
+	}
+	// Each hour is charged at the price of the cloud it was in.
+	if want := with.HoursIn["aws"]*3 + with.HoursIn["azure"]*6; with.Dollars < want-0.001 || with.Dollars > want+0.001 {
+		t.Errorf("the bill is $%.3f for %v hours, want $%.3f", with.Dollars, with.HoursIn, want)
+	}
+	// A cloud that refused is left alone for longer each time. Asked at
+	// every look it would refuse 360 times in the half hour.
+	if with.Refused > 8 {
+		t.Errorf("aws was asked and refused %d times in half an hour, want a handful", with.Refused)
+	}
+}
+
+// Once AWS has machines again the servers move back there, one at a time
+// and with the new one ready before the old one goes. A quarter of an hour
+// after the outage nothing is paid for in Azure any more, and no reply was
+// cut by the move.
+func TestServersMoveBackOnceTheCheapCloudHasMachinesAgain(t *testing.T) {
+	const outage = 30 * time.Minute
+	res := runIn(twoClouds([2]time.Duration{0, outage}), load(t, "1"))
+	if res.HoursIn["azure"] == 0 {
+		t.Fatal("no hour was paid for in azure, so this test showed nothing")
+	}
+	var early []sim.Event
+	for _, e := range res.Events {
+		if e.At <= outage+15*time.Minute {
+			early = append(early, e)
+		}
+	}
+	_, then := replay(t, early)
+	on := 0
+	for id, state := range then {
+		if !state.Billed() {
+			continue
+		}
+		on++
+		if id[:3] != "aws" {
+			t.Errorf("%s is still %v a quarter of an hour after aws had machines again; want every server back in aws", id, state)
+		}
+	}
+	if on == 0 {
+		t.Fatal("no server was on a quarter of an hour after the outage, so this test showed nothing")
+	}
+	// The load needs two servers throughout. From the moment two are
+	// ready, two stay ready all through the move: the new one is up
+	// before the old one is told to drain.
+	state, two := map[core.ServerID]autoscale.State{}, false
+	for _, e := range early {
+		state[e.Server] = e.State
+		ready := 0
+		for _, s := range state {
+			if s == autoscale.Ready {
+				ready++
+			}
+		}
+		two = two || ready == 2
+		if two && ready < 2 {
+			t.Errorf("at %v only %d server is ready, after %s went %v; want two ready all through the move", e.At, ready, e.Server, e.State)
+		}
+	}
+	// Two servers ran in azure for the half hour and the few minutes of
+	// the move. Left there, they would have run for the hour after it too.
+	if res.HoursIn["azure"] > 1.5 {
+		t.Errorf("%.1f hours were paid for in azure, want about 1.3: the half hour of the outage for two servers, and the move", res.HoursIn["azure"])
+	}
+	if res.Cut != 0 {
+		t.Errorf("%d replies were cut by the move, want none", res.Cut)
+	}
+}
+
+// A server takes as long to start as its own cloud says.
+func TestAServerTakesItsOwnCloudsTimeToStart(t *testing.T) {
+	m := twoClouds([2]time.Duration{0, time.Hour})
+	m.Clouds[1].Startup = 7 * time.Minute
+	res := runIn(m, load(t, "2"))
+	begun := map[core.ServerID]time.Duration{}
+	seen := false
+	for _, e := range res.Events {
+		switch {
+		case e.State == autoscale.Starting:
+			begun[e.Server] = e.At
+		case e.State == autoscale.Ready && e.Server[:5] == "azure":
+			seen = true
+			if took := e.At - begun[e.Server]; took != 7*time.Minute {
+				t.Errorf("%s took %v to start, want the 7 min of azure", e.Server, took)
+			}
+		}
+	}
+	if !seen {
+		t.Fatal("no server became ready in azure, so this test showed nothing")
+	}
+}
