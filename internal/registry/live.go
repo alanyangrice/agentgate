@@ -287,7 +287,12 @@ func (r *Live) Handler(key string) http.Handler {
 //
 // vLLM does not do this by itself. On a real GPU machine a small program
 // beside vLLM would call Announce. The fake model server calls it directly.
-func Announce(ctx context.Context, gatewayURL, key string, self core.Server, state func() State, interval time.Duration, log *slog.Logger) {
+//
+// taken, if not nil, is called each time a gateway has taken a heartbeat.
+// It is how a server knows it is still in touch with a gateway, and so when
+// it is not: a machine that no gateway has heard for a long while serves
+// nobody and still costs money, and can turn itself off.
+func Announce(ctx context.Context, gatewayURL, key string, self core.Server, state func() State, interval time.Duration, log *slog.Logger, taken func()) {
 	senders := map[string]context.CancelFunc{} // by the address each one connects to
 	tick := time.NewTicker(interval)
 	defer tick.Stop()
@@ -314,7 +319,7 @@ func Announce(ctx context.Context, gatewayURL, key string, self core.Server, sta
 				if _, ok := senders[addr]; !ok {
 					one, stop := context.WithCancel(ctx)
 					senders[addr] = stop
-					go announceTo(one, gatewayURL, addr, key, self, state, interval, log)
+					go announceTo(one, gatewayURL, addr, key, self, state, interval, log, taken)
 				}
 			}
 		}
@@ -368,7 +373,7 @@ var newTransport = func() *http.Transport { return http.DefaultTransport.(*http.
 // are for gatewayURL, and the connection is made to connectTo, one of the
 // addresses its name stands for. An empty connectTo leaves the connection
 // to gatewayURL as well.
-func announceTo(ctx context.Context, gatewayURL, connectTo, key string, self core.Server, state func() State, interval time.Duration, log *slog.Logger) {
+func announceTo(ctx context.Context, gatewayURL, connectTo, key string, self core.Server, state func() State, interval time.Duration, log *slog.Logger, taken func()) {
 	transport := newTransport()
 	defer transport.CloseIdleConnections()
 	if u, err := url.Parse(gatewayURL); err == nil && connectTo != "" {
@@ -405,6 +410,9 @@ func announceTo(ctx context.Context, gatewayURL, connectTo, key string, self cor
 			return fmt.Errorf("the gateway answered %s: %s", resp.Status, bytes.TrimSpace(why))
 		}
 		trips.add(time.Since(sent))
+		if taken != nil {
+			taken()
+		}
 		return nil
 	}
 	tick := time.NewTicker(interval)

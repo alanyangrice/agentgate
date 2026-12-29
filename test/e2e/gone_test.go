@@ -55,7 +55,7 @@ func (c *cluster) far(t *testing.T, id core.ServerID, b fakeserver.Behavior) awa
 	t.Cleanup(cancel)
 	self := core.Server{ID: id, URL: "http://" + toServer, Slots: serverSlots, CacheTokens: serverCacheTokens, Cloud: "azure"}
 	serving := func() registry.State { return registry.Serving }
-	go registry.Announce(ctx, "http://"+toGateway, serverKey, self, serving, heartbeat, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	go registry.Announce(ctx, "http://"+toGateway, serverKey, self, serving, heartbeat, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
 	eventually(t, "the gateway lists "+string(id), func() bool { return c.lists(t, id) })
 	return a
 }

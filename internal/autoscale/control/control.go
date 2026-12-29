@@ -273,6 +273,23 @@ func (c *Controller) step(ctx context.Context, now time.Time) Status {
 			// against the limit on a start.
 			s.State = old.state
 		}
+		if known && old.state == autoscale.Starting && s.State == autoscale.Stopped {
+			// The server was running at the last look, no gateway
+			// listed it, and now it is gone without this autoscaler
+			// having stopped it. It never got in touch with a gateway
+			// or it lost touch, and then its machine went away or it
+			// turned itself off (fakeserver -stop-after-silence). That
+			// is a start that failed, and its cloud is left alone for a
+			// while like after any other. Without this, a cloud that is
+			// cut off from the gateways and whose servers turn
+			// themselves off would be given every replacement for ever.
+			//
+			// A server that was serving when it died is another matter.
+			// That says nothing against its cloud, and it is started
+			// again at once.
+			c.log.Warn("a model server that no gateway listed has gone away; leaving its cloud alone for a while", "server", s.ID, "cloud", s.Cloud)
+			c.closed.Failed(s.Cloud, now, c.opt.Retry)
+		}
 		if !known || old.state != s.State {
 			old = stamp{s.State, now}
 			c.since[s.ID] = old
@@ -392,6 +409,10 @@ func (c *Controller) step(ctx context.Context, now time.Time) Status {
 	for _, a := range actions {
 		step := c.do(ctx, until, a.Step.String(), a.Server, func() error { return c.act(ctx, a, where[a.Server]) })
 		switch {
+		case a.Step == autoscale.Stop && step.Error == "":
+			// Stopped here, so the next look does not take it for a
+			// server that went away by itself.
+			c.since[a.Server] = stamp{autoscale.Stopped, now}
 		case a.Step != autoscale.Start:
 		case step.Error == "":
 			c.started[a.Server] = now

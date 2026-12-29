@@ -281,6 +281,75 @@ func TestAServerThatNeverBecomesReadyIsReplacedInTheOtherCloud(t *testing.T) {
 	}
 }
 
+// A server in a cloud that is cut off never gets in touch with a gateway,
+// and turns itself off when it has heard from none for a while. If that
+// happens before the limit on a start, the autoscaler finds the server gone
+// without having stopped it. That counts against the cloud like a start
+// that timed out, or every replacement would be started there again.
+func TestAServerThatGoesAwayBeforeAnyGatewayListedItIsReplacedInTheOtherCloud(t *testing.T) {
+	b := newBench(t)
+	twoClouds(&b.cfg, b.pool.InClouds)
+	b.opt.Retry = time.Minute
+	c := b.controller(t, nil, canned(t, oneAgent()))
+	if st := c.Step(context.Background(), time.Now()); len(st.Steps) != 1 || st.Steps[0].Server != "fake-2" || st.Steps[0].Error != "" {
+		t.Fatalf("the first look took the steps %+v, want fake-2 started in aws", st.Steps)
+	}
+	c.Step(context.Background(), time.Now())
+	if err := b.pool.Stop("fake-2"); err != nil { // the server turns itself off
+		t.Fatal(err)
+	}
+	st := c.Step(context.Background(), time.Now())
+	if len(st.Steps) != 1 || st.Steps[0].Step != "start" || st.Steps[0].Server != "fake-1" {
+		t.Errorf("after the server in aws went away the steps were %+v, want one start of fake-1, in azure", st.Steps)
+	}
+	if len(st.Closed) != 1 || st.Closed[0].Cloud != "aws" || st.Closed[0].RetryInSeconds < 50 {
+		t.Errorf("the clouds left alone are %+v, want aws for about a minute", st.Closed)
+	}
+}
+
+// A server that dies while it is serving says nothing against its cloud.
+// It is started again at the next look, in the same cloud.
+func TestAServerThatDiesWhileServingIsStartedAgainAtOnce(t *testing.T) {
+	b := newBench(t)
+	twoClouds(&b.cfg, b.pool.InClouds)
+	b.opt.Retry = time.Minute
+	b.start(t, "fake-2")
+	c := b.controller(t, nil, canned(t, oneAgent(), listed("fake-2", anyServer(t), registry.Serving, 0)))
+	if st := c.Step(context.Background(), time.Now()); len(st.Steps) != 0 || state(st, "fake-2") != "ready" {
+		t.Fatalf("with one server serving the look shows %+v and took the steps %+v, want fake-2 ready and no step", st.Servers, st.Steps)
+	}
+	if err := b.pool.Stop("fake-2"); err != nil { // the server dies
+		t.Fatal(err)
+	}
+	st := c.Step(context.Background(), time.Now())
+	if len(st.Steps) != 1 || st.Steps[0].Step != "start" || st.Steps[0].Server != "fake-2" || st.Steps[0].Error != "" {
+		t.Errorf("after the serving server died the steps were %+v, want it started again", st.Steps)
+	}
+	if len(st.Closed) != 0 {
+		t.Errorf("the clouds left alone are %+v, want none", st.Closed)
+	}
+}
+
+// A server the autoscaler stopped itself before any gateway listed it, here
+// because the money ran out, did not go away by itself. Its cloud is not
+// left alone for it.
+func TestAServerTheAutoscalerStoppedBeforeItWasReadyDoesNotCountAgainstItsCloud(t *testing.T) {
+	b := newBench(t)
+	dollarASecond(b)
+	b.cfg.SpendingCap, b.opt.Retry = 2, time.Minute
+	c := b.controller(t, nil, canned(t, oneAgent()))
+	t0 := time.Now()
+	if st := c.Step(context.Background(), t0); len(st.Steps) != 1 || st.Steps[0].Server != "fake-2" || st.Steps[0].Error != "" {
+		t.Fatalf("the first look took the steps %+v, want fake-2 started in aws", st.Steps)
+	}
+	if st := c.Step(context.Background(), t0.Add(3*time.Second)); len(st.Steps) != 1 || st.Steps[0].Step != "stop" || st.Steps[0].Error != "" {
+		t.Fatalf("with $3 spent of $2 the steps were %+v, want fake-2 stopped", st.Steps)
+	}
+	if st := c.Step(context.Background(), t0.Add(4*time.Second)); len(st.Closed) != 0 {
+		t.Errorf("the clouds left alone are %+v, want none: the autoscaler stopped that server itself", st.Closed)
+	}
+}
+
 // The rule is told how long the next start is expected to take. That is
 // the startup time of the cloud the start would go to.
 func TestTheStartupTimeGivenIsThatOfTheCloudTheNextStartGoesTo(t *testing.T) {

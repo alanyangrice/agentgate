@@ -62,7 +62,7 @@ func (c *cluster) announce(t *testing.T, id core.ServerID, loading time.Duration
 			return registry.Serving
 		}
 	}
-	go registry.Announce(ctx, c.gateway.URL, serverKey, self, state, heartbeat, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	go registry.Announce(ctx, c.gateway.URL, serverKey, self, state, heartbeat, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
 	return fake, silence
 }
 

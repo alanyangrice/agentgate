@@ -32,7 +32,7 @@ func TestGatewayShowsEachServersCloudAndItsMeasuredDelay(t *testing.T) {
 	t.Cleanup(cancel)
 	self := core.Server{ID: "far-1", URL: ts.URL, Slots: serverSlots, CacheTokens: serverCacheTokens, Cloud: "azure"}
 	serving := func() registry.State { return registry.Serving }
-	go registry.Announce(ctx, c.gateway.URL, serverKey, self, serving, heartbeat, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	go registry.Announce(ctx, c.gateway.URL, serverKey, self, serving, heartbeat, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
 
 	// where is the cloud and the delay the page shows for each server.
 	// The cloud is nil for a server shown without one.
@@ -114,7 +114,7 @@ func TestShortRequestsGoToTheNearerServerAndLongOnesAreStillSpread(t *testing.T)
 	// A heartbeat must be answered before the next is due, and the first
 	// also opens the connection, which is two more crossings of the link.
 	// So this server's heartbeats are further apart than the other tests'.
-	go registry.Announce(ctx, "http://"+toGateway, serverKey, self, serving, 4*heartbeat, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	go registry.Announce(ctx, "http://"+toGateway, serverKey, self, serving, 4*heartbeat, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
 	eventually(t, "the gateway shows far-1 at least 20 ms away", func() bool { return c.servers(t)["far-1"].DelayMS >= 20 })
 
 	ask := func(body string) {

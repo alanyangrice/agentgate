@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -137,7 +138,7 @@ func announce(t *testing.T, g *gatewayStub, self core.Server) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	serving := func() registry.State { return registry.Serving }
-	go registry.Announce(ctx, ts.URL, "server-key", self, serving, 20*time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	go registry.Announce(ctx, ts.URL, "server-key", self, serving, 20*time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
 }
 
 // The server times its own heartbeats and reports how long they take. The
@@ -155,7 +156,7 @@ func TestServerMeasuresItsDelayToTheGatewayWithItsHeartbeats(t *testing.T) {
 	self := server("far")
 	self.Cloud = "azure"
 	serving := func() registry.State { return registry.Serving }
-	go registry.Announce(ctx, ts.URL, "server-key", self, serving, 150*time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	go registry.Announce(ctx, ts.URL, "server-key", self, serving, 150*time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
 
 	deadline := time.Now().Add(5 * time.Second)
 	for len(g.delaysSent()) < 4 && time.Now().Before(deadline) {
@@ -220,4 +221,45 @@ func TestTheDelayReportedFollowsAPathThatGetsLonger(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Errorf("after 5 s of heartbeats that each take %v the delay reported is still %v ms", added, g.delaysSent())
+}
+
+// A server is told each time a gateway took its heartbeat, and not when the
+// gateway refused one. That is how it knows it is still in touch.
+func TestTheServerIsToldOfEachHeartbeatTheGatewayTook(t *testing.T) {
+	var refuse, sent atomic.Int64
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		sent.Add(1)
+		if refuse.Load() == 1 {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer ts.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var taken atomic.Int64
+	serving := func() registry.State { return registry.Serving }
+	go registry.Announce(ctx, ts.URL, "server-key", server("s1"), serving, 10*time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)), func() { taken.Add(1) })
+
+	wait := func(what string, ok func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); !ok(); time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting until %s", what)
+			}
+		}
+	}
+	wait("the server is told of three heartbeats taken", func() bool { return taken.Load() >= 3 })
+
+	refuse.Store(1)
+	// One heartbeat may have been on its way when the gateway began to
+	// refuse. After the next one arrives, every one is refused.
+	at := sent.Load()
+	wait("a heartbeat has been refused", func() bool { return sent.Load() >= at+2 })
+	before := taken.Load()
+	wait("five more heartbeats have been refused", func() bool { return sent.Load() >= at+7 })
+	if got := taken.Load(); got != before {
+		t.Errorf("the server was told of %d heartbeats taken while the gateway refused every one", got-before)
+	}
 }

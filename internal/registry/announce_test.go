@@ -77,7 +77,7 @@ func announce(t *testing.T, n *names) {
 	go func() {
 		defer close(done)
 		self := core.Server{ID: "s1", URL: "http://s1:8000", Slots: 2, CacheTokens: 1000}
-		Announce(ctx, "http://gateway:8080", "server-key", self, func() State { return Serving }, beat, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		Announce(ctx, "http://gateway:8080", "server-key", self, func() State { return Serving }, beat, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
 	}()
 	t.Cleanup(func() { cancel(); <-done; resolve = old })
 }
@@ -204,7 +204,7 @@ func TestAHeartbeatAsksForTheGatewayByItsName(t *testing.T) {
 	go func() {
 		defer close(done)
 		self := core.Server{ID: "s1", URL: "http://s1:8000", Slots: 2, CacheTokens: 1000}
-		Announce(ctx, "https://example.com:8443", "server-key", self, func() State { return Serving }, beat, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		Announce(ctx, "https://example.com:8443", "server-key", self, func() State { return Serving }, beat, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
 	}()
 	t.Cleanup(func() { cancel(); <-done; resolve, newTransport = oldResolve, oldTransport })
 
@@ -249,7 +249,7 @@ func TestEachGatewayIsToldTheDelayToItself(t *testing.T) {
 	go func() {
 		defer close(done)
 		self := core.Server{ID: "s1", URL: "http://s1:8000", Slots: 2, CacheTokens: 1000}
-		Announce(ctx, "http://gateway:8080", "server-key", self, func() State { return Serving }, interval, quiet)
+		Announce(ctx, "http://gateway:8080", "server-key", self, func() State { return Serving }, interval, quiet, nil)
 	}()
 	t.Cleanup(func() { cancel(); <-done; resolve = old })
 
