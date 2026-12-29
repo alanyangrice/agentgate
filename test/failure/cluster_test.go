@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -680,15 +681,31 @@ func get(url, key string, v any) error {
 	return json.NewDecoder(resp.Body).Decode(v)
 }
 
-// freeAddr returns a local address nothing is listening on.
+// freeAddr returns an address on this machine that nothing is listening
+// on, for a program the test is about to start.
+//
+// The port is not found by listening on port 0. A port found that way
+// comes from the range the kernel hands out by itself, and in the moment
+// between closing it here and the program binding it, the kernel can hand
+// it to someone else: these tests run beside other packages' tests, which
+// open listeners all the time. The program then stops with "address
+// already in use" and the test times out waiting for it. So the port is
+// drawn from below that range, where only an explicit choice lands. The
+// scripts use ports around 18000, 19000, 28000 and 29000, which are left
+// out.
 func freeAddr(t *testing.T) string {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	for range 200 {
+		addr := fmt.Sprintf("127.0.0.1:%d", 20000+rand.IntN(7000))
+		l, err := net.Listen("tcp", addr)
+		if err != nil {
+			continue
+		}
+		_ = l.Close()
+		return addr
 	}
-	defer func() { _ = l.Close() }()
-	return l.Addr().String()
+	t.Fatal("found no free port between 20000 and 26999")
+	return ""
 }
 
 // redisDB is the numbered database of the test Redis this package's
