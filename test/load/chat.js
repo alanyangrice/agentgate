@@ -22,6 +22,11 @@ import { check } from 'k6';
 const urls = (__ENV.GATEWAY_URL || 'http://localhost:8080').split(',');
 let sent = 0;
 const duration = __ENV.DURATION || '20s';
+// How long one request may take. When the run's time is up, k6 gives the
+// requests still running 30 seconds and then drops them without counting
+// them as failed. So a check that must notice a request that hangs sets
+// this below 30 seconds, and the hung request fails by itself.
+const requestTimeout = __ENV.REQUEST_TIMEOUT || '120s';
 
 export const options = {
   scenarios: {
@@ -50,7 +55,7 @@ function ask(key, messages, replyTokens) {
       max_tokens: replyTokens,
       messages: messages,
     }),
-    { headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, timeout: '120s' },
+    { headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, timeout: requestTimeout },
   );
   const body = res.body || '';
   check(res, {

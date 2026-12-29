@@ -1,0 +1,14 @@
+# A Secret holds the keys. It is kept apart from the config so that the
+# config can be read by anyone and the keys only by the pods that need them.
+# Each entry becomes an environment variable in those pods.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: gateway-keys
+type: Opaque
+stringData:
+  GATEWAY_KEY_LAPTOP: {{ .Values.keys.laptop | quote }}
+  GATEWAY_KEY_PHONE: {{ .Values.keys.phone | quote }}
+  GATEWAY_KEY_SWARM: {{ .Values.keys.swarm | quote }}
+  GATEWAY_KEY_SCALER: {{ .Values.keys.scaler | quote }}
+  GATEWAY_SERVER_KEY: {{ .Values.keys.server | quote }}

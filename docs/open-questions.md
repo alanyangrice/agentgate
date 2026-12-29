@@ -431,7 +431,7 @@ What settled it: the front door is the only option that needs no new machine, an
 - *A gateway that is up and cannot serve.* The health check asks only whether the process answers. A gateway that hears from no model server stays in use and answers `503`, or holds requests in line when `wait_for_server_seconds` is set. The front door could try the next gateway on a `503`. Not built, because it would also hide a `503` that is the honest answer.
 - *A reply cut off by a gateway's death is not carried on.* When a model server dies in mid-reply, the gateway has another server write on from the text the client holds, and the client sees one whole reply (question 15). When a gateway dies in mid-reply, the front door ends the reply with the error event and the client must ask again. The front door could do what the gateway does: keep the text it has passed on, and send the second gateway the request with that text as the start of the answer. Not built, for three reasons. It would put a second copy of the joining rules (tool calls held back, thinking, token counts) in the front door, and they are the hardest code in the gateway. A gateway dies far less often than one of many model servers. And whether a real model writes on cleanly is itself unproven until phase 2. If it does, and if OpenCode does not ask again by itself after the error event, this is the next thing to build here, with the joining rules moved to a package both programs use.
 - *Real OpenCode.* Checked with `curl`, the Go tests and k6. Whether OpenCode sends a request again after the error event is still unchecked (design note 7).
-- *A gateway told to stop, without a front door.* Its waiting requests can end in a `500` after 30 seconds (table of gaps in the design notes). That is in the gateway, and older than this piece.
+- *A gateway told to stop, without a front door.* Its waiting requests used to end in a `500` after 30 seconds. Closed in phase 5: a stopping gateway now keeps taking heartbeats and serves its line before it leaves (design note 28).
 
 ## 19. What do two gateways do while Redis is down, or when it comes back empty?
 
@@ -502,3 +502,82 @@ A is taken because the front door already keeps one gateway in use, and for that
 - The plan's exit test, a week with no orphaned servers, has not been run. What exists is one check in `make verify` that no server process is left after a scale-down.
 - An autoscaler killed in the instant between starting a server's process and writing down its number leaves a process the pool does not know: an orphan. Nothing finds it today. On AWS the same gap is closed by tagging the instance in the call that starts it and listing by tag, which is how the pool should work there.
 - On real GPUs a start costs minutes and money, so the retry of a server that never came up needs a limit on how often it is tried. Today it is tried again at once, for ever.
+## 21. On Kubernetes, how many gateway pods run, and how is one replaced?
+
+**Why it comes up.** Phase 5 asks that a rolling update of the gateway drops no request in flight. Kubernetes' usual answer for a program that must stay up is several copies behind a Service, which spreads connections over them. Question 18 chose the opposite for the gateway: one takes the requests, because the line, the turns and the cache account are in its memory. The two have to be made to fit.
+
+**What the chart does, and why.** One gateway pod. A rolling update starts the new pod first and tells the old one to stop only when the new one is ready (`maxSurge: 1`, `maxUnavailable: 0`), and the old one finishes what it has (design note 28). For the length of one hand-over two gateways hold slots, which is what the count in Redis is for (design note 25). Chosen on the evidence below, and Alan's to overrule.
+
+Measured on the local cluster, 20 agents and a person sending requests for 30 seconds, the gateway replaced at second 8:
+
+| | Requests | Failed | Replies whole |
+| --- | --- | --- | --- |
+| A plain Deployment and Service, before design notes 27 and 28 | 583 | 456 (78%) | 22% |
+| The chart, clients that keep their connections, 3 runs | 126 to 132 | 0 | 100% |
+| The chart, clients that connect anew for each request, 2 runs | 129, 130 | 0 | 100% |
+
+`make k8s-verify` repeats the last two on every pull request, with a 40-second reply running through the swap.
+
+| Option | Good | Costs |
+| --- | --- | --- |
+| **A. One pod, the new one started first** (taken) | Measures as above. One line and one cache account at all times but the hand-over. Nothing new to run: no front door pod, no second gateway. A crashed gateway is started again by Kubernetes | A crash is an outage of seconds: measured twice with 20 agents and the gateway's process killed at second 8, the replies that were running were cut, requests were refused until the gateway was back about six seconds later, and the first ones after that waited up to 15 seconds more for the dead gateway's slots to run out in Redis (question 7). 88 and 89 replies arrived whole in the 30 seconds, against about 130 with no crash. A lost machine is worse: Kubernetes by default waits five minutes before it gives up on a silent machine and starts the pod elsewhere. Cannot be measured on a one-machine cluster |
+| **B. Several pods behind the Service, all in use** | The Kubernetes default. A crash cuts only the replies of one pod | Question 18's option A: two lines and two cache accounts, 64% of prompt tokens found cached against 79% |
+| **C. Two gateway pods and the front door of design note 24**, as pods: a StatefulSet for two gateways with fixed names, and front door pods behind the Service | A crash or a lost machine costs no waiting request anything: the front door moves it to the standby. It is the design question 18 already chose | Three more pods, and the front door becomes a program in every request's path that must itself be replaced without dropping a reply, which it was not built for (it was built to run beside one client). A rolling update of the gateways is no better than A. KEDA and the autoscaler must add up two gateways. Not built on Kubernetes |
+| **D. Two gateway pods, and Kubernetes picks the one in use**: a leader chosen with a Kubernetes Lease, and the Service pointed at it by a label | No front door | A Service change does not move requests that are already waiting at the old leader, and nothing ends a cut reply with the error event. The gateway would need a Kubernetes client. Not built |
+
+A was taken because the finish line of this phase is the planned restart, and for that A is as good as C with fewer parts. C is the answer to a different failure, a gateway or machine that dies, and its benefit can only be shown with more than one machine. It is the natural next step in part B of this phase, on a real cluster.
+
+**The choices inside A.**
+
+| Choice | Taken | Evidence, and what else was weighed |
+| --- | --- | --- |
+| How a model server's heartbeat reaches a gateway pod that has just started | A headless Service that lists every gateway pod, ready or not, looked up every second (design note 27) | With heartbeats through the ordinary Service the new gateway listed no server when it became ready (`make k8s-verify` fails with that change). Asking the Kubernetes API for the pods was weighed: exact, and it puts a Kubernetes client into every model server |
+| Whether the old gateway stays on that list while it finishes | Yes (`publishNotReadyAddresses`) | Without it the old gateway lost its servers about four seconds after it was marked for removal, and the requests that reached it afterwards hung: 53 requests done in the 30 seconds against 136. `make k8s-verify` fails with that change |
+| When a new gateway counts as ready | When it answers `/healthz`, and not before it is three seconds old, so that it has heard from the model servers | Without the wait, Kubernetes called a new gateway ready when it listed 1 and 2 of the 3 model servers (two runs), and `make k8s-verify` fails. No request was refused then, in four runs under load, even with `wait_for_server_seconds` at 0, because the others registered within a second. What the wait protects is the choice of server, which the gateway would otherwise make from a partial list. A `/readyz` that says "I have heard from a server" was weighed and not built: with scaling to zero, no server at all is a normal state, and a gateway must be ready then to hold the request in its line |
+| How the cluster is given time to stop sending to the old gateway | The gateway's own handover: told to stop, it serves new requests for five more seconds (`shutdown_handover`, design note 28). No `preStop` sleep | With no wait at all, 8, 11 and 9 of 300 requests to an idle gateway were refused during a replacement. With the handover at a millisecond, `make k8s-verify` fails on a refused request. With five seconds it passed four runs of four. The first version used a `preStop` sleep of five seconds, which measured the same (none refused in five runs). It was taken out when the review showed that the gateway needs a handover of its own for clients that Kubernetes does not steer. Two waits for one job would cover for each other, so that taking either out fails no check (reasoned, not measured). Under load the wait is not what saves requests: a gateway with work to finish stays anyway |
+| What a gateway told to stop does with a request that still arrives | Serves it during the handover. After it, a chat request on a new connection is refused with `503` and `Retry-After`, and a connection that was already open brings one last request (design note 28) | Serving everything, the first version, never ends while clients send straight to the gateway: with six such clients it served 71 more requests and cut 6 replies at the 30-second limit (the review's run). Refusing from the first moment hands a `503` to clients behind the front door for the two seconds it needs to notice. Refusing by the clock alone, also on connections already open, failed 3 of 135 requests in the replacement under load. Making the front door send a refused request to the other gateway was weighed: it would allow refusing at once, and it would put a new agreement between the two programs where a few seconds of waiting do the same |
+| How long the old gateway may take | 15 minutes, and its own limit a little under that | A reply of 40 seconds arrives whole in the checks. With the limit at 1 second the check fails. 15 minutes is a placeholder: OpenCode waits that long between pieces of a reply (question 2) |
+| Starting the new pod before the old one is told to go | Yes | With the old pod removed first, `make k8s-verify` fails: one of 300 requests to an idle gateway was refused, in three runs of three. The old gateway says "not ready" once it is told to stop, Kubernetes stops sending to it after three failed checks, and the new one is not ready yet. In the first version, which paused before telling the old gateway, no check caught the other order, because the pause outlasted the new pod's start. With a gateway made to take nine seconds to be ready, old-first then lost 4 and 5 of 400 requests and new-first none (two runs each) |
+
+**Still open.**
+
+- *Option C on a real cluster*, and with it what a crash costs there.
+- *The order between two gateways during the hand-over.* While the old gateway finishes its line, both hold slots, and between two gateways it is whoever asks Redis first (question 1). In practice the old one wins: it hands each freed slot to its own next request at once, and the new one asks every 100 ms. So requests at the new gateway wait until the old one's line is empty. That is close to arrival order, and in one replacement it cost nothing that shows: the longest agent's request took 10.8 s where the median was 10.5 s under that load, and a person's question 0.26 s. With the gateway replaced twice ten seconds apart, three gateways stood in that chain, and 1 to 10 of about 135 requests took more than 20 seconds. A person's question still took 1.8 s at most. Seen only when requests always outnumber slots, which this load does on purpose.
+- *A gateway restarted in place waits out its own old lease.* After a crash Kubernetes restarts the gateway in the same pod. It comes back under a new gateway ID, and the dead one's slots stay booked in Redis for one lease, 15 seconds (question 7). On Kubernetes the pod's name could be the gateway's ID, so that a restarted gateway knows the old slots were its own and frees them at once. Not built: it is the waiting line's piece.
+- *Name lookups that are cached.* The local cluster's DNS does not cache answers for the cluster's own names. A cloud cluster may cache them for up to 30 seconds (for example with a DNS cache on every node), and a new gateway would then be found that much later. The three-second wait before a new gateway is ready would not cover it. To check in part B before this design is trusted there.
+- *A model server with nothing to do takes two heartbeats to leave.* Told to stop, it first says "draining" twice, so that the gateway has heard it before the door closes: two seconds at the default heartbeat, where it used to exit at once. The autoscaler's local pool stops servers one after another inside one look, so several stops in a look take that long each, and at the spending cap that is time paid for (question 20). A server that knows no reply is running and has had its "draining" answered could leave after one. Not built.
+- *A model server on Kubernetes that is a real vLLM.* It needs the heartbeat sender beside it and a step that drains it before it is told to stop (design note 28).
+
+## 22. On Kubernetes, who decides how many model servers run, and from what?
+
+**Why it comes up.** The plan's phase 5 says "KEDA scales on queue length". Phase 4 built an autoscaler of our own (question 12). Both want to set the number of model servers, and two controllers that each set the same number undo each other's work. The plan compares them later. What had to be settled now is how they share one Deployment, and which numbers KEDA reads.
+
+**What the chart does, and why.** One switch, `keda.enabled`. With it on, the Deployment of model servers states no number of copies and KEDA owns it. With it off, the number is `fakeserver.replicas`, and that is where our autoscaler would write. KEDA reads the gateway's `/debug/admission` every two seconds and aims for
+
+    servers with a reply running  +  requests waiting / slots per server
+
+Chosen on the measurement below, and Alan's to overrule.
+
+Measured on the local cluster with three agents and a person for 90 seconds, two slots per server, at most three servers, 20 seconds before a server is removed:
+
+| Rule | Servers it asked for | Pods started | Requests done | Agent's wait, average / 95th | Person's wait, average |
+| --- | --- | --- | --- | --- | --- |
+| **A. The line only**, as the plan says: `waiting / slots` | 1, 2, 0, 1, 3, 0, 1, 3 | 8 | 154 | 2.8 s / 9.76 s | 1.08 s |
+| **B. Busy servers plus the line** (taken): `busy + waiting / slots` | steady at 2 | 2 | 208 | 1.71 s / 1.75 s | 0.62 s |
+
+No request failed under either, because a model server that is removed drains first (design note 28).
+
+| Option | Good | Costs |
+| --- | --- | --- |
+| **A. KEDA on the line only** | One number. The plan's words | An empty line is read as "no servers needed" while every server is busy. It removes servers from under their replies and starts them again: four times the starts in the table. On GPUs each start is minutes of paid loading |
+| **B. KEDA on busy servers plus the line** (taken for the chart) | Steady when the load is steady. Still goes to zero when nothing runs, and still grows when anyone waits | It knows two numbers. It cannot see that agents are active and between requests, so it can remove a server whose cache they are about to need. It has no spending cap |
+| **C. Our autoscaler sets the Deployment's number** | The rule of question 12: sized by the agents' conversations, a quiet period, a spending cap. It picks which server to drain | Needs a way to tell Kubernetes which pod to remove, which a Deployment does not offer directly (below). Not built |
+| **D. Kubernetes' own autoscaler on CPU** | Built in | A model server's CPU says nothing about whether it has room. Not considered further |
+
+**Still open.**
+
+- *The comparison the plan asks for*, KEDA against our autoscaler on the same load. They can now both drive the same chart.
+- *Which server goes.* When KEDA lowers the number, Kubernetes picks the pod to remove by its own rules (not ready first, then newest). It does not know which server is idle or whose cache is warm. No reply is lost, because the pod drains and is given 15 minutes. The conversations cached on it are lost. Our autoscaler drains the server the gateway can best spare. On Kubernetes it could say which pod with the `controller.kubernetes.io/pod-deletion-cost` annotation, or by managing pods itself.
+- *The times.* A server is removed after the need has stayed lower for 30 seconds here (20 in the checks). With real servers that take minutes to load, that has to be minutes, as in question 12.
+- *Two gateways.* KEDA reads one address. With a standby gateway (question 21) it would have to add up both, as our autoscaler does.
+- *A request that arrives with no server running* waited 6 to 8 seconds here, 5 of them the fake server's pretended loading. Question 13 is the same question with real numbers.

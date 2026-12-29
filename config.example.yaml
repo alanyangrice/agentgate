@@ -3,6 +3,19 @@
 
 listen: ":8080"
 
+# A gateway that is told to stop (Ctrl-C, or a process manager's SIGTERM)
+# first finishes the requests it has, waiting ones included. This is how
+# long that may take. Requests still running after it are cut. A second
+# Ctrl-C stops it at once.
+# shutdown_timeout: 30s
+
+# For the first part of that time a stopping gateway still takes new
+# requests. Its health check already answers 503, and this is the time
+# whoever sends requests has to notice and send them elsewhere. After it a
+# new chat request is refused with 503 and Retry-After, so that the gateway
+# is sure to empty even if clients keep sending straight to it.
+# shutdown_handover: 5s
+
 # One gateway key per source. The key says who is asking, and the priority
 # says how urgent that source's requests are: interactive or background.
 # These are the gateway's own keys, not OpenAI or Anthropic keys.

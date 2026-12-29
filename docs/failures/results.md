@@ -311,11 +311,11 @@ All 24 replies arrived whole, and no model server ran more than two at once.
 | 4 that were waiting in line | A whole reply from the second gateway. After 2.3 seconds without Redis, 4.3 seconds with it |
 | 4 that asked during the shutdown | Whole replies from the second gateway |
 
-No client saw an error. The first gateway ended by itself once its four replies were done. With Redis, no model server ran more than two replies at once while both gateways held slots.
+No client saw an error. The first gateway ended by itself once its four replies were done and its handover of a few seconds was over. With Redis, no model server ran more than two replies at once while both gateways held slots.
 
-**Told to stop is not the same as killed.** A gateway that gets `SIGTERM` closes its door to new connections and finishes the replies it has begun. The front door sees the closed door, sends new requests to the other gateway, and leaves the running replies alone.
+**Told to stop is not the same as killed.** A gateway that gets `SIGTERM` answers its health check with `503` and finishes what it has (design note 28). The front door sees the refused checks, sends new requests to the other gateway, and leaves the running replies alone.
 
-**The waiting requests are moved, because they can be.** They had been sent nothing, so the front door took them to the second gateway, as in scenario 14. Left where they were, they would have had no future: a stopping gateway takes no heartbeats, so it soon lists no model server.
+**The waiting requests are moved, because they can be.** They had been sent nothing, so the front door took them to the second gateway, as in scenario 14. Left where they were, they would have been served as well, after the four running replies: since phase 5 a stopping gateway keeps taking heartbeats and serves its line before it leaves. With no front door that is what happens.
 
 **So the gateways can be upgraded one at a time while agents run.** Compare scenario 2, where the only gateway was killed and every client lost its request.
 

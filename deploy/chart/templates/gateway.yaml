@@ -1,0 +1,103 @@
+# The gateway: a Deployment that keeps one copy running, and a Service that
+# gives it one address that does not change when the copy is replaced.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+spec:
+  # One gateway takes the requests (docs/kubernetes.md, "Why there is one gateway pod").
+  replicas: 1
+  # A rolling update: start the new pod first (maxSurge: 1), and only when
+  # it is ready take the old one away (maxUnavailable: 0). So there is never
+  # a moment with no gateway.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels: {app: gateway}
+  template:
+    metadata:
+      labels: {app: gateway}
+      annotations:
+        # The gateway reads its config and keys once, when it starts. These
+        # two lines change whenever the config or the keys change, and a
+        # change to this template is what makes Kubernetes roll out new pods.
+        checksum/config: {{ include (print $.Template.BasePath "/gateway-config.yaml") . | sha256sum }}
+        checksum/keys: {{ include (print $.Template.BasePath "/keys.yaml") . | sha256sum }}
+    spec:
+      # How long the old pod may take to finish its replies once it is told
+      # to stop. After that it is killed, and a reply still running is cut.
+      terminationGracePeriodSeconds: {{ .Values.gateway.terminationGraceSeconds }}
+      containers:
+        - name: gateway
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          command: ["/gateway", "-config", "/etc/gateway/config.yaml"]
+          ports:
+            - {name: http, containerPort: 8080}
+          envFrom:
+            - secretRef: {name: gateway-keys}
+          volumeMounts:
+            - {name: config, mountPath: /etc/gateway, readOnly: true}
+          # Ready means "send me requests". The Service leaves out a pod
+          # that is not ready. A new gateway waits three seconds first: the
+          # model servers send a heartbeat every second, so by then it has
+          # heard from all of them and knows where to send a request.
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            initialDelaySeconds: 3
+            periodSeconds: 1
+          # Live means "do not restart me". A gateway that stops answering
+          # this is killed and started again.
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+            failureThreshold: 3
+          # requests: what the pod is promised, and what the scheduler
+          # counts when it picks a machine. limits: the most it may use.
+          # Over the CPU limit it is slowed down. Over the memory limit it
+          # is killed.
+          resources: {{ toJson .Values.gateway.resources }}
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+      volumes:
+        - name: config
+          configMap: {name: gateway-config}
+---
+# A pod's address changes every time the pod is replaced. The Service is the
+# address that stays: "gateway" inside the cluster, and a port on the node
+# (NodePort) for clients outside it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+spec:
+  type: NodePort
+  selector: {app: gateway}
+  ports:
+    - {name: http, port: 8080, targetPort: http, nodePort: {{ .Values.gateway.nodePort }}}
+---
+# A second Service over the same pods, for the model servers' heartbeats.
+#
+# The Service above hands each connection to one gateway that is ready. A
+# heartbeat needs the opposite: it must reach every gateway, the one that
+# has just started and is not ready yet, and the one that is finishing its
+# last replies. "clusterIP: None" makes this a headless Service: its name
+# does not lead to one address that picks a pod, it lists the address of
+# every pod. publishNotReadyAddresses keeps pods on the list that are not
+# ready. Each model server looks the name up every second and sends its
+# heartbeat to every address on the list.
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway-pods
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app: gateway}
+  ports:
+    - {name: http, port: 8080, targetPort: http}

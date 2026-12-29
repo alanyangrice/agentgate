@@ -1,0 +1,13 @@
+# The local cluster: one "node", which is a Docker container that plays the
+# part of a whole machine. kind (Kubernetes in Docker) creates it.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    # A pod's address only works inside the cluster. This opens one door
+    # from your machine: port 8480 here reaches port 30080 on the node,
+    # which the gateway's Service listens on (a "NodePort").
+    extraPortMappings:
+      - containerPort: 30080
+        hostPort: 8480
+        listenAddress: "127.0.0.1"
