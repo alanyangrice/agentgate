@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 540" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">
-<rect width="860" height="540" fill="#ffffff"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 558" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">
+<rect width="860" height="558" fill="#ffffff"/>
 <text x="64.0" y="30.0" text-anchor="start" fill="#191919" font-size="17">What each scaling rule costs, against how long a swarm request takes</text>
 <text x="64.0" y="52.0" text-anchor="start" fill="#666666" font-size="13">Simulated: ten loads, thirty hours of work, mean of 5 seeds, 3 minutes to start a server. Lower and further left is better.</text>
 <line x1="64.0" y1="440.0" x2="836.0" y2="440.0" stroke="#e6e6e6"/>
@@ -36,13 +36,17 @@
 <text x="836.0" y="460.0" text-anchor="middle" fill="#666666" font-size="12">$160</text>
 <text x="450.0" y="482.0" text-anchor="middle" fill="#666666" font-size="13">Cost of the servers over all ten loads</text>
 <text x="16.0" y="72.0" text-anchor="start" fill="#666666" font-size="13">A swarm request, from sent to the end of its reply (mean)</text>
-<circle cx="328.2" cy="113.2" r="4.5" fill="#8c8c8c" stroke="#ffffff" stroke-width="2"/>
-<text x="328.2" y="102.2" text-anchor="middle" fill="#666666" font-size="12">always 1: $101, 38.0 s</text>
-<text x="836.0" y="102.0" text-anchor="end" fill="#666666" font-size="12">always 3: $302, 18.3 s, off the chart to the right</text>
-<circle cx="609.0" cy="376.2" r="4.5" fill="#8c8c8c" stroke="#ffffff" stroke-width="2"/>
-<text x="609.0" y="398.2" text-anchor="middle" fill="#666666" font-size="12">forecast, never below 1: $134, 19.5 s</text>
-<circle cx="764.9" cy="372.6" r="4.5" fill="#8c8c8c" stroke="#ffffff" stroke-width="2"/>
-<text x="794.9" y="361.6" text-anchor="end" fill="#666666" font-size="12">forecast with a spare: $152, 19.7 s</text>
+<circle class="alone" cx="328.2" cy="113.2" r="4.5" fill="#8c8c8c" stroke="#ffffff" stroke-width="2"><title>always 1: $100.80, 38.0 s</title></circle>
+<text x="340.2" y="110.2" text-anchor="start" fill="#666666" font-size="12">always 1</text>
+<text x="340.2" y="125.2" text-anchor="start" fill="#666666" font-size="12">$101, 38.0 s</text>
+<line class="floor" x1="64.0" y1="393.0" x2="836.0" y2="393.0" stroke="#666666" stroke-dasharray="5 4"/>
+<text x="836.0" y="409.0" text-anchor="end" fill="#666666" font-size="12">always 3: 18.3 s for $302, off the chart to the right</text>
+<circle class="alone" cx="609.0" cy="376.2" r="4.5" fill="#8c8c8c" stroke="#ffffff" stroke-width="2"><title>forecast, never below 1: $133.54, 19.5 s</title></circle>
+<text x="609.0" y="350.2" text-anchor="middle" fill="#666666" font-size="12">forecast, never below 1</text>
+<text x="609.0" y="365.2" text-anchor="middle" fill="#666666" font-size="12">$134, 19.5 s</text>
+<circle class="alone" cx="764.9" cy="372.6" r="4.5" fill="#8c8c8c" stroke="#ffffff" stroke-width="2"><title>forecast with a spare: $151.71, 19.7 s</title></circle>
+<text x="764.9" y="346.6" text-anchor="middle" fill="#666666" font-size="12">forecast with a spare</text>
+<text x="764.9" y="361.6" text-anchor="middle" fill="#666666" font-size="12">$152, 19.7 s</text>
 <polyline points="99.7,152.6 126.0,203.1 148.7,292.6 169.1,313.7 215.0,359.5" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round"/>
 <circle cx="99.7" cy="152.6" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>what-if, cheapest: $74.16, 35.2 s</title></circle>
 <circle cx="126.0" cy="203.1" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>what-if, cheap: $77.23, 31.6 s</title></circle>
@@ -64,8 +68,9 @@
 <circle cx="294.3" cy="371.1" r="4.5" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>forecast, fast: $96.84, 19.8 s</title></circle>
 <circle cx="428.4" cy="371.2" r="4.5" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>forecast, fastest: $112.48, 19.8 s</title></circle>
 <text x="428.4" y="359.2" text-anchor="middle" fill="#191919" font-size="13">forecast, fastest: $112, 19.8 s</text>
-<circle cx="260.6" cy="371.0" r="8.5" fill="none" stroke="#191919" stroke-width="1.5"/>
-<text x="260.6" y="397.0" text-anchor="middle" fill="#191919" font-size="13">the default: $93, 19.8 s</text>
+<circle class="default" cx="260.6" cy="371.0" r="8.5" fill="none" stroke="#191919" stroke-width="1.5"/>
+<text x="260.6" y="415.0" text-anchor="middle" fill="#191919" font-size="13">the default: $93, 19.8 s</text>
 <text x="64.0" y="510.0" text-anchor="start" fill="#666666" font-size="12">Each line is one rule at the dial's five settings, from cheapest to fastest. Grey points are rules without a dial.</text>
-<text x="64.0" y="528.0" text-anchor="start" fill="#666666" font-size="12">The servers are simulated with unmeasured GPU speeds: the picture ranks rules, it does not predict a bill.</text>
+<text x="64.0" y="528.0" text-anchor="start" fill="#666666" font-size="12">The dashed line is every server always on: the best time there is.</text>
+<text x="64.0" y="546.0" text-anchor="start" fill="#666666" font-size="12">The servers are simulated with unmeasured GPU speeds: the picture ranks rules, it does not predict a bill.</text>
 </svg>

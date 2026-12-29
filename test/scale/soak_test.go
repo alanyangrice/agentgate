@@ -27,7 +27,10 @@ const (
 	soakActive   = 4 * time.Second
 	soakDeadline = 5 * time.Second
 	soakEmpty    = 500 * time.Millisecond
-	soakGiveUp   = 5 * time.Second
+	// A server that has not come up is given up on after two seconds.
+	// The autoscaler is killed about every six, and each new one begins
+	// its watch again, so a longer limit would seldom run out.
+	soakGiveUp = 2 * time.Second
 	// A server that nobody has written down may exist for the instant
 	// between its start and its record. Longer than this and it is left
 	// behind: nothing would ever stop it, and on a cloud it is paid for.
@@ -39,12 +42,14 @@ const (
 // TestNoServerIsLeftBehind is the plan's exit test for autoscaling, made
 // short: agents come and go in waves for as long as SOAK says, while the
 // autoscaler, the gateway and single servers are killed at random moments
-// with kill -9. The server processes are counted from outside, with ps,
-// the way a bill counts machines.
+// with kill -9, and servers are frozen, as a machine that hangs and is
+// still paid for. The server processes are counted from outside, with
+// ps, the way a bill counts machines.
 //
-// It holds the autoscaler to three promises: never more servers than the
-// limit, never a running server the autoscaler has no record of, and no
-// server left on once the work is over.
+// It holds the autoscaler to four promises: never more servers than the
+// limit, never a running server the autoscaler has no record of, a
+// request is still answered once the killing stops, and no server is
+// left on once the work is over.
 func TestNoServerIsLeftBehind(t *testing.T) {
 	length, err := time.ParseDuration(os.Getenv("SOAK"))
 	if err != nil {
@@ -184,6 +189,7 @@ routing:
 
 	// The disturbances: one every one to five seconds.
 	var kills [3]int
+	frozen := 0
 	disturbed := make(chan struct{})
 	go func() {
 		defer close(disturbed)
@@ -200,11 +206,19 @@ routing:
 				time.Sleep(rng.N(1500 * time.Millisecond))
 				programs["autoscaler"].start(t)
 				kills[0]++
-			case what < 8: // one server dies, as a machine that is lost
+			case what < 8: // one server is lost: it dies, or it hangs
 				alive := servers(t, server)
 				for pid := range alive {
-					_ = syscall.Kill(pid, syscall.SIGKILL)
-					kills[1]++
+					// A frozen server answers nothing and sends no
+					// heartbeat, and it is still running. Nothing but
+					// the autoscaler will ever stop it.
+					if rng.IntN(2) == 0 {
+						_ = syscall.Kill(pid, syscall.SIGSTOP)
+						frozen++
+					} else {
+						_ = syscall.Kill(pid, syscall.SIGKILL)
+						kills[1]++
+					}
 					break
 				}
 			default: // the gateway dies and is started again
@@ -256,6 +270,14 @@ routing:
 	for _, p := range programs {
 		p.start(t)
 	}
+	// The autoscaler must still do its job: with nothing killed any
+	// more, an agent's request is answered whole, on a server started
+	// for it if none is left.
+	answered := false
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline) && !answered; time.Sleep(200 * time.Millisecond) {
+		got, err := chat(gateway, ask([]byte("["), "the-last-agent", 3000), 20)
+		answered = err == nil && got.tokens == 20
+	}
 	limit := soakActive + soakQuiet + soakDeadline + soakGiveUp + 20*time.Second
 	stopped := false
 	for deadline := time.Now().Add(limit); time.Now().Before(deadline) && !stopped; time.Sleep(200 * time.Millisecond) {
@@ -266,10 +288,13 @@ routing:
 	mu.Lock()
 	defer mu.Unlock()
 	t.Logf("%v of work in %d waves: %d requests sent, %d answered whole", time.Since(began).Round(time.Second), waves, sent.Load(), whole.Load())
-	t.Logf("killed: the autoscaler %d times, a server %d times, the gateway %d times", kills[0], kills[1], kills[2])
+	t.Logf("killed: the autoscaler %d times, a server %d times, the gateway %d times; a server frozen %d times", kills[0], kills[1], kills[2], frozen)
 	t.Logf("server processes seen: %d in all, %d at most at once (over the limit in %d counts); the longest one ran with no record: %v", len(everSeen), most, over, longest.Round(100*time.Millisecond))
 	for _, line := range trouble {
 		t.Error(line)
+	}
+	if !answered {
+		t.Error("30s after the last kill, with the autoscaler and the gateway running, no request had been answered whole")
 	}
 	if !stopped {
 		t.Errorf("%v after the work ended, server processes %v were still running and the autoscaler had records for %v", limit, servers(t, server), recorded(pool))

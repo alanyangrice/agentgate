@@ -63,7 +63,9 @@ The same numbers as a picture, with each rule that has a dial drawn at all five 
 
 ![What each scaling rule costs, against how long a swarm request takes](autoscaling-cost.svg)
 
-Read from the bottom left. The what-if rule and the reacting rule trade cost for time along their dials and end close together, near $88 to $91 and 20.6 s. The forecast starts where they end and its dial buys nothing more: from cheapest to fastest it costs $92 to $112 and a request takes 19.8 or 19.9 s at every setting. Keeping a spare, or never going below one server, moves the point to the right and not down.
+Read from the bottom left. The what-if rule and the reacting rule trade cost for time along their dials and end close together, near $88 to $91 and 20.6 s. The forecast starts where they end and its dial buys nothing more: from cheapest to fastest it costs $92 to $112 and a request takes 19.8 or 19.9 s at every setting. Keeping a spare, or never going below one server, moves the point to the right and not down. The dashed line is every server always on, 18.3 s: every rule at its fastest is within 2.5 s of the best time there is.
+
+The points are means of five seeds, and the seeds differ by more than the rules do at the bottom of the picture: the forecast at balanced runs from $92.35 to $93.51 and 19.5 to 20.1 s, the reacting rule at fastest from $90.06 to $91.40 and 20.3 to 20.8 s. The order holds seed by seed all the same. In each of the five the forecast is 0.6 to 0.8 s faster than the reacting rule and costs $1.67 to $2.89 more.
 
 What the numbers say:
 
@@ -316,15 +318,16 @@ What this does not show. The servers are fakes, so nothing here says the reading
 
 The plan's exit test for autoscaling is a week with no orphaned server: no server that is running, and paid for, with nobody to stop it. A week was not run. What was run is the same question made short, with `make soak` (`test/scale/soak_test.go`).
 
-Agents arrive in waves of one to ten, with silences of up to twelve seconds between waves, some long enough for every server to be stopped and some not. Every time is short, so that minutes hold what weeks would: a server starts in one second, an agent counts for four, the quiet period is three seconds and the autoscaler looks four times a second. Every one to five seconds something is killed with `kill -9`, which gives a program no chance to tidy up: the autoscaler (half of the time; it is started again within a second and a half), one server, as a machine that is lost (three times in ten), or the gateway (two in ten, started again the same way).
+Agents arrive in waves of one to ten, with silences of up to twelve seconds between waves, some long enough for every server to be stopped and some not. Every time is short, so that minutes hold what weeks would: a server starts in one second, an agent counts for four, the quiet period is three seconds and the autoscaler looks four times a second. Every one to five seconds something is killed with `kill -9`, which gives a program no chance to tidy up: the autoscaler (half of the time; it is started again within a second and a half), one server, as a machine that is lost (three times in ten), or the gateway (two in ten, started again the same way). Half of the servers that are lost are frozen and not killed: a frozen server answers nothing, sends no heartbeat, and is still running, as a machine that hangs and is still paid for. Nothing but the autoscaler will ever stop it.
 
-The servers are counted five times a second from outside, with `ps`, the way a bill counts machines and not the way the autoscaler reports itself. Three promises are held:
+The servers are counted five times a second from outside, with `ps`, the way a bill counts machines and not the way the autoscaler reports itself. Four promises are held:
 
 | Promise | How it is checked |
 | --- | --- |
 | Never more than three servers | The count of server processes at every look |
 | No server the autoscaler has no record of | Every server process has its number in the autoscaler's directory within three seconds of being seen |
-| Nothing is left on when the work is over | After the last wave nothing more is killed, and within 37 seconds no server process is running and no record is left |
+| The autoscaler still does its job | After the last wave nothing more is killed, and within 30 seconds one more request is answered whole |
+| Nothing is left on when the work is over | Within 34 seconds of that request no server process is running and no record is left |
 
 What it found:
 
@@ -333,7 +336,11 @@ What it found:
 | 7.5 minutes | 57 times | 39 | 26 | 62 | 3 | none |
 | 25 minutes | 201 times | 121 | 90 | 185 | 3 | none |
 
-Broken on purpose, the run fails each time. With the record of a server written one second after its start, an autoscaler killed in that second leaves a server nobody knows, and the run reports it at 63 seconds. With a drained server never stopped, two servers are still on 37 seconds after the work ended. With one server more than the limit allowed, four are counted at once in the first second.
+Those two runs only killed. With servers also frozen, and the last request asked for, a run of 7.5 minutes killed the autoscaler 64 times, a server 22 times and the gateway 24 times, froze a server 20 times, saw 37 servers started and never more than 3 at once, answered the last request, and left none behind.
+
+Broken on purpose, the run fails each time. With the record of a server written one second after its start, an autoscaler killed in that second leaves a server nobody knows, and the run reports it at 63 seconds. With a drained server never stopped, two servers are still on after the work ended. With one server more than the limit allowed, four are counted at once in the first second.
+
+The pull request's reviewer built five more broken autoscalers. Two were caught as the run was: one that forgets every server while a gateway cannot be reached (47 seconds), and one that starts with an empty directory (14 seconds). Three passed, and they are why servers are now frozen and a last request is asked for. A kill makes no server that still needs stopping, so the two paths that stop a machine that will not go by itself never ran. An autoscaler that asks a server to stop and never kills it now leaves three frozen servers at the end. One that forgets a server that did not start, and leaves it running, is reported at 61 seconds; for that the run gives up on a start after 2 seconds, since the autoscaler is killed about every 6 and each new one begins its watch again. One that never starts a server again after its first restart leaves nothing behind and answers nothing, and fails on the last request.
 
 What this does not show:
 
