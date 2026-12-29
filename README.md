@@ -71,6 +71,7 @@ The keys in `config.example.yaml` are for local use only. For real keys, copy th
 | `cmd/frontdoor` | The program a client runs when there are two gateways |
 | `cmd/autoscaler` | Starts and stops fake model servers to follow the load, from the gateways' counts |
 | `cmd/scalesim` | Compares scaling rules on simulated load (`make scale`) |
+| `cmd/link` | Stands in for the network between two clouds: it holds what passes for a set time, and can be cut |
 | `internal/gateway` | The gateway's HTTP handlers and the path of one request |
 | `internal/frontdoor` | Which gateway a request goes to, and what a client sees when a gateway dies |
 | `internal/admission` | The waiting line: its interface, the line and its ordering rule, the Redis store, and the test suite every version must pass |

@@ -14,6 +14,8 @@
 #       server writes its reply and reads prompt it has not cached
 #       (default 200 and 20000)
 #   DURATION      how long the load runs (default 20s)
+#   THINK         seconds each agent pauses between turns, as a real agent
+#       does while it runs a tool (default none: every agent always asks)
 #   MOVE_MARGIN   routing.move_margin in the gateway's config
 #   LOAD_BROKEN=1 the first model server answers 500 to every request for
 #       the whole run, to see what a broken server costs
@@ -25,6 +27,11 @@
 #       With REDIS_URL the gateways record their slots in that Redis. An
 #       address nothing listens on, such as redis://127.0.0.1:1/0, shows
 #       what they do while Redis is down
+#   LOAD_FAR=2    the last two model servers are in another cloud: they are
+#       reached over a link that holds everything for LOAD_DELAY_MS
+#       (default 15) in each direction, and they put themselves on the
+#       gateway's list with heartbeats that cross it, so the gateway learns
+#       how far away they are (docs/design.md, note 16)
 #
 #   scripts/local.sh run      start them and leave them running until Ctrl-C
 #   scripts/local.sh verify   start them, check the request path from outside
@@ -98,9 +105,13 @@ if [ "$mode" = load ]; then
   # why these servers are listed in the config and do not register: a
   # server that registers reports its true size.
   memory="${LOAD_CACHE_TOKENS:-8000}"
+  # The far servers register themselves, so the first one that does is
+  # numbered after the last one in the config file.
+  near=$((${LOAD_SERVERS:-2} - ${LOAD_FAR:-0}))
   echo "servers:" >> "$work/config.yaml"
   for i in $(seq "${LOAD_SERVERS:-2}"); do
     ports[i-1]=$((f1 + i - 1))
+    [ "$i" -le "$near" ] || continue
     echo "  - {id: fake-$i, url: \"http://127.0.0.1:${ports[i-1]}\", slots: ${LOAD_SLOTS:-8}, cache_tokens: $memory}" >> "$work/config.yaml"
   done
   # These servers read faster than the ones "make run" starts, and the
@@ -115,13 +126,28 @@ start_fake() { # start_fake <number> <port>: runs one model server and sets $fak
   # The first server says it is in one cloud and the rest say another, so
   # that the gateway's list shows both.
   local cloud=azure; [ "$1" = 1 ] && cloud=aws
-  "$work/fakeserver" -addr "127.0.0.1:$2" -id "fake-$1" -url "http://127.0.0.1:$2" -cloud "$cloud" "${fake[@]}" 2>> "$work/fake-$1.log" &
+  local where=(-url "http://127.0.0.1:$2")
+  if [ "$mode" = load ] && [ "$1" -gt "$near" ]; then
+    # A server in the far cloud. The gateway reaches it through the link,
+    # on the port 100 above its own, and its heartbeats cross the link too.
+    where=(-url "http://127.0.0.1:$(($2 + 100))" -register "http://127.0.0.1:$((gw + 20))" -server-key dev-server-key -slots "${LOAD_SLOTS:-8}")
+  fi
+  "$work/fakeserver" -addr "127.0.0.1:$2" -id "fake-$1" -cloud "$cloud" "${fake[@]}" "${where[@]}" 2>> "$work/fake-$1.log" &
   fake_pid=$!; pids+=("$fake_pid")
 }
 start_fake 1 "$f1"; fake1=$fake_pid
 start_fake 2 "$f2"; fake2=$fake_pid
 for i in $(seq 3 "${#ports[@]}"); do start_fake "$i" "${ports[i-1]}"; done
 "$work/gateway" -config "$work/config.yaml" 2> "$work/gateway.log" & pids+=($!)
+if [ "$mode" = load ] && [ "${LOAD_FAR:-0}" -gt 0 ]; then
+  # The link between the two clouds: one way in for the far servers'
+  # heartbeats, and one way out to each far server.
+  forwards=(-forward "127.0.0.1:$((gw + 20))=127.0.0.1:$gw")
+  for i in $(seq $((near + 1)) "${LOAD_SERVERS:-2}"); do
+    forwards+=(-forward "127.0.0.1:$((ports[i-1] + 100))=127.0.0.1:${ports[i-1]}")
+  done
+  "$work/link" -delay "${LOAD_DELAY_MS:-15}ms" -control "127.0.0.1:$((gw + 21))" "${forwards[@]}" 2> "$work/link.log" & pids+=($!)
+fi
 gateways=("$url") # every gateway's address
 start_second_gateway() { # the same config on the next port; sets $second and $url2
   url2="http://127.0.0.1:$((gw + 1))"
@@ -156,7 +182,8 @@ for _ in $(seq 100); do
   up=yes
   for port in "${ports[@]}"; do curl -sf "http://127.0.0.1:$port/health" || up=no; done
   for g in "${gateways[@]}" ${door:-}; do curl -sf "$g/healthz" >/dev/null || up=no; done
-  [ "$up" = yes ] && listed fake-1 && listed fake-2 && break
+  for i in $(seq "${#ports[@]}"); do listed "fake-$i" || up=no; done
+  [ "$up" = yes ] && break
   sleep 0.1
 done
 
@@ -252,7 +279,7 @@ if [ "$mode" = load ]; then
   fi
   # k6 is built from source the first time, which takes a minute or two.
   # Set K6 to use an installed one, for example K6=k6.
-  ${K6:-go run go.k6.io/k6@v1.8.3} run --quiet --no-usage-report -e "GATEWAY_URL=$clients" -e "AGENTS=${LOAD_AGENTS:-20}" test/load/chat.js \
+  ${K6:-go run go.k6.io/k6@v1.8.3} run --quiet --no-usage-report -e "GATEWAY_URL=$clients" -e "AGENTS=${LOAD_AGENTS:-20}" ${THINK:+-e "THINK=$THINK"} test/load/chat.js \
     || fail "the k6 load test did not pass"
   pass "k6: no request failed and every reply arrived whole"
 
@@ -454,6 +481,38 @@ done
 ! grep -q '^gateway_requests_total{outcome="server_failed"' <<<"$metrics" \
   || fail "/metrics counts a failed request, and no client saw one: $(grep ^gateway_requests_total <<<"$metrics")"
 pass "/metrics counts seven completed and two canceled requests, and none failed"
+
+# Distance. A third model server joins as if from another cloud: it and the
+# gateway reach each other only through a link that holds everything for
+# 20 ms in each direction. Twelve short questions follow, each one a
+# conversation of its own. Reading one takes a few milliseconds on any
+# server and the far server adds 40 ms, so all twelve must be answered by
+# the two servers beside the gateway. With the delay left out, the hash that
+# spreads new conversations would send about four of them to the far server.
+f3=$((f2 + 1))
+"$work/link" -delay 20ms -control "127.0.0.1:$((gw + 21))" -forward "127.0.0.1:$((gw + 20))=127.0.0.1:$gw" \
+  -forward "127.0.0.1:$((f3 + 100))=127.0.0.1:$f3" 2> "$work/link.log" & link_pid=$!; pids+=("$link_pid")
+"$work/fakeserver" -addr "127.0.0.1:$f3" -id fake-far -cloud azure "${fake[@]}" -heartbeat 250ms \
+  -url "http://127.0.0.1:$((f3 + 100))" -register "http://127.0.0.1:$((gw + 20))" 2>> "$work/fake-far.log" & far_pid=$!; pids+=("$far_pid")
+far_away() { # the gateway shows the far server at least 40 ms away
+  local page; page="$(curl -s "$url/debug/servers" -H "Authorization: Bearer $key")"
+  grep -q '"id":"fake-far"[^}]*"cloud":"azure","delay_ms":[4-9][0-9][.,]' <<<"$page"
+}
+wait_until "the gateway shows fake-far in azure, 40 ms or more away" far_away
+wait_until "no slot is held before the short questions" idle
+fast "$f1"; fast "$f2"; fast "$f3"
+near_was=$(($(started "$f1") + $(started "$f2")))
+for i in $(seq 12); do
+  out="$(ask "Short question $i: what is $i plus $i?")"
+  [ "$(tail -n 1 <<<"$out")" = "data: [DONE]" ] || fail "short question $i was not answered whole: $(tail -c 200 <<<"$out")"
+done
+near_got=$(($(started "$f1") + $(started "$f2") - near_was)); far_got="$(started "$f3")"
+[ "$near_got" = 12 ] && [ "$far_got" = 0 ] \
+  || fail "of 12 short questions the servers beside the gateway answered $near_got and the far one $far_got, want 12 and 0"
+pass "a short question is answered by a server beside the gateway, not by the one $(curl -s "$url/debug/servers" -H "Authorization: Bearer $key" | grep -o '"id":"fake-far"[^}]*' | grep -o '"delay_ms":[0-9.]*' | cut -d: -f2) ms away: 12 of 12"
+kill "$far_pid" "$link_pid"
+far_gone() { ! listed fake-far; }
+wait_until "fake-far is dropped from the gateway's list once it is stopped" far_gone
 
 # Draining. A model server that is told to drain gets no new requests and
 # finishes the reply it is writing. Then it is idle, which is when whoever
