@@ -64,7 +64,7 @@ Each conversation keeps its prompt and reply sizes and the time each person took
 
 **What these do not show: coding agents.** BurstGPT is people typing. Its prompts are small (half under 530 tokens), so one server always has room and the only question is whether to keep one on. Whether to add a second or third server is tested on the made-up loads alone.
 
-**Looked at and not used: Mooncake.** Moonshot AI published an hour of requests to Kimi (FAST '25, Apache 2.0), one file of them called "tool and agent". It has no conversation IDs, but it has a hash of every 512 tokens of each prompt, and requests that share a prompt's start share hashes, so conversations can be put back together (`learn.ReadMooncake`). Of its 23,608 requests, 19,514 are the only request of their conversation: one-shot calls on a shared system prompt. The 2,200 conversations that do go on look like people chatting, with half of the pauses under two minutes. An hour is too short to try an autoscaler whose shortest wait is eight minutes, so it is not one of the loads. `go run ./cmd/scalelearn -mooncake toolagent_trace.jsonl` prints those numbers from a copy of the file. No public trace was found that shows coding agents pausing on tools.
+**Looked at and not used: Mooncake.** Moonshot AI published an hour of requests to Kimi (FAST '25, Apache 2.0), one file of them called "tool and agent". It has no conversation IDs, but it has a hash of every 512 tokens of each prompt, and requests that share a prompt's start share hashes, so conversations can be put back together (`learn.ReadMooncake`). Its 23,608 requests make 19,514 conversations, and 17,314 of the requests are the only one of their conversation: one-shot calls on a shared system prompt. The 2,200 conversations that do go on look like people chatting, with half of the pauses under two minutes. An hour is too short to try an autoscaler whose shortest wait is eight minutes, so it is not one of the loads. `go run ./cmd/scalelearn -mooncake toolagent_trace.jsonl` prints those numbers from a copy of the file. No public trace was found that shows coding agents pausing on tools.
 
 ## What was measured
 
@@ -90,7 +90,7 @@ What it says:
 - **The model's line sits just under the clock's, all the way along.** At the same wait it is 2% to 4% cheaper, and at the fast end it reaches waits the clock cannot (2.1 s for $1,770, where a clock of thirty minutes gives 2.7 s for $1,801).
 - **Tuning chose the clock's ten minutes again.** Nothing was gained by setting the clock's dial on data. Today's value is a good one for this trace.
 - **The hand-written rival is level with the clock.** Counting each conversation for a multiple of its own pause is no better than counting them all the same.
-- **The model gets about a quarter of what there is.** Knowing exactly who comes back is worth 8.6%. The model gets 2.1%.
+- **The model's 2.1% is not a share of the truth's 8.6%.** The 8.6% is what knowing exactly who comes back is worth. The model's gain does not come from guessing that (see "Where the 2% comes from" below).
 - **What nobody can know is worth more than what the model is guessing.** Seeing a new conversation three minutes before it begins would cut the wait to 0.2 s for $1,296: 16% cheaper than today and forty times faster. A server takes three minutes to start, and a person who has not started typing gives no warning.
 
 How good the guesses are, on the tuning days:
@@ -100,7 +100,18 @@ How good the guesses are, on the tuning days:
 | Coming back within 8 minutes | 42% | 0.73 | 0.588 against 0.680 |
 | A new conversation within 8 minutes | 29% | 0.80 | 0.478 against 0.601 |
 
-A ranking of 0.5 is guessing and 1.0 is perfect. The first guess leans on how long the conversation has been quiet (63% of what its trees use) and how many requests it has sent (18%): mostly a clock that has learned its own curve. The second leans on the hour of the day (76%), then on how many conversations began in the last hour and the weekday. That is where the 2% comes from: at four in the morning a server is let go sooner, and at four in the afternoon it is kept.
+A ranking of 0.5 is guessing and 1.0 is perfect. The first guess leans on how long the conversation has been quiet (63% of what its trees use) and how many requests it has sent (18%): mostly a clock that has learned its own curve. The second leans on the hour of the day (76%), then on how many conversations began in the last hour and the weekday. The hour turned out to be one way of knowing how busy it is, and not the only one.
+
+**Where the 2% comes from.** The review of this work took the model apart on the same thirty days, and the runs were repeated here with the same results:
+
+| The model | Where tuning put it | Cost at today's 8.1 s |
+| --- | --- | --- |
+| Whole, as above | bar 0.5, $1,499.81, 8.7 s | −2.1% |
+| Trained without the hour and the weekday | bar 0.5, $1,546.12, 7.2 s | −2.0% |
+| Only the first guess: who comes back, and no stand-in for new work | bar 0.15, $1,592.98, 7.2 s | +0.9% |
+| Only the second guess: the ten-minute clock says who counts, and the model adds the stand-in | bar 0.8, the same as the clock | 0.0% |
+
+Two things follow. The time of day is not needed: without it the second guess leans on how many conversations began (48%) and how many requests came (27%) in the last hour, and does as well, so recent traffic is enough. And neither guess gains anything alone. Guessing who comes back from timing is slightly worse than the clock, and the stand-in beside an unchanged clock is level with it at today's wait. The gain needs the two together. The likely reading, which was not measured further: the first guess lets quiet conversations go sooner than ten minutes, and the second keeps a server when someone, known or new, is likely.
 
 **It holds at other traffic levels, until there is too little to learn from.**
 
@@ -112,6 +123,8 @@ A ranking of 0.5 is guessing and 1.0 is perfect. The first guess leans on how lo
 | One in 100 | 30 | $384.00, 62.5 s | +1.6% | −40.8% |
 
 The quieter the system, the more a perfect guess is worth, because a server kept for nobody is a larger share of the bill. But the model has less to learn from, and at 18 requests a day of training it is worse than the clock. One person's use, which is what this gateway is for, is nearer the bottom of this table than the top.
+
+**It holds on other sessions and other days.** The review ran the same code on the half of the stored sessions that the table above does not use, and on two other ways of cutting the 110 days into training, tuning and test. At the same wait the model was 2.7% to 3.8% cheaper than the clock in those four, and in none was its tuned position both cheaper and faster.
 
 **The gain shrank between tuning and test.** On days 61 to 80 the bar of 0.5 cost 5.7% less than the clock for the same wait. On days 81 to 110, which are busier (340 requests a day against 200), it cost 3.3% less and waited 0.6 s longer. A model in use would be trained again as the load changes, and this one was not.
 
@@ -169,6 +182,7 @@ Two loads show what goes wrong. In load 9 a person asks every ten minutes in the
 - **It shows a small real gain on real conversations,** 2% at the same wait, steady along the dial, and it shows the ceiling for this kind of model: 9% on this trace, more on a quieter one.
 - **It shows that learning our own simulator is easy and worth nothing.** The 10% is the scripts. A result on made-up loads says how well the model fits what we wrote, and the held-out version says that what it fits does not carry over.
 - **It does not show anything about coding agents.** No public data has them. The real trace is people chatting, with small prompts and one server.
+- **The model is given one thing the clock is not, besides its guesses.** With a model in place, a conversation's history is kept for thirty minutes and not ten, so the growth the sizing rule expects differs a little for the same set of agents. The effect is small and was not measured apart.
 - **It does not predict a bill.** The servers are simulated, with the unmeasured GPU numbers of `docs/autoscaling.md`.
 - **The model was changed twice after test results had been seen,** so the test days are not as untouched as they should be. The first version had no measure of quiet time against a conversation's own pauses and no interval between new conversations. Those were added, and then the model was made smaller (see "What was tried"). On real conversations the three versions were about 2%, about 1% and 2.1% cheaper than the clock at the same wait, and on a made-up shape never seen they cost $88.71, $90.61 and $86.91 with the same 30.9 s wait. No conclusion moved. The spread between versions, about a point, is a fair measure of how far to trust the 2%.
 
@@ -179,7 +193,7 @@ Two loads show what goes wrong. In load 9 a person asks every ten minutes in the
 Three things would change that:
 
 1. **Our own logs.** The model can only be as good as its data is like the real thing. The gateway already sees every prompt, and `learn.Log` is the three fields a model needs (conversation, size, time). Writing that log costs nothing and settles the question on Alan's own agents, where the made-up loads and a university's chat users cannot. Not built: it adds a file the gateway writes, which is a decision about the request path.
-2. **A signal better than timing.** Every number the model sees is about when requests arrived. The reply itself says more: a reply that ends in a tool call means the agent will be back when the tool finishes, and one that ends in plain text means it is waiting for a person. The gateway streams that reply and could tell the autoscaler. This is not machine learning and may be worth more than the model: the gap between the model and the truth is 2% against 9%. Not measured, because the made-up agents have no such thing as a finished task.
+2. **A signal better than timing.** Every number the model sees is about when requests arrived. The reply itself says more: a reply that ends in a tool call means the agent will be back when the tool finishes, and one that ends in plain text means it is waiting for a person. The gateway streams that reply and could tell the autoscaler. This is not machine learning and may be worth more than the model: knowing who comes back is worth 9% on the real trace, and the model's guess at it from timing was worth nothing by itself. Not measured, because the made-up agents have no such thing as a finished task.
 3. **Starting faster.** The far end of the scale, 16% cheaper and no waiting, needs three minutes of warning that nobody can give. If a server started in thirty seconds, a wrong guess would cost a sixth as much and every way here would move toward that end. That is an engineering question about model loading, not about scaling rules.
 
 Amazon's published account of Redshift's scaling reads the same way: its models predict how long a query will take from the query itself, which is a signal with far more in it than arrival times.
@@ -197,7 +211,7 @@ Amazon's published account of Redshift's scaling reads the same way: its models 
 
 ## What is tested
 
-Each case is a test in `internal/autoscale/learn`, `internal/autoscale/sim` or `cmd/scalelearn`, and each was broken on purpose once to see a test fail (31 breaks, all caught, after four that were missed at first got a test).
+Each case is a test in `internal/autoscale/learn`, `internal/autoscale/sim` or `cmd/scalelearn`, and each was broken on purpose once to see a test fail (31 breaks, all caught, after four that were missed at first got a test). The review then made 72 breaks of its own and 28 passed every test, 13 of them in which runs train, tune and measure: the part the fairness of the comparison hangs on. Six tests were added for those, and 63 of the 72 are caught now. The nine that are not are listed under the table.
 
 | Where | Scenario | Expected |
 | --- | --- | --- |
@@ -215,6 +229,9 @@ Each case is a test in `internal/autoscale/learn`, `internal/autoscale/sim` or `
 | Counting | A new conversation is nine in ten likely, and one in five, with nobody active | One stand-in, and none |
 | Counting | A model trained without the time of day | Is not given it |
 | Counting | Own pause at three times: pauses of two minutes, five seconds, twenty minutes, and one request | Six minutes, the floor, the limit, and ten minutes as today |
+| Counting | Own pause at three times, pauses of two minutes and then thirty seconds | Counted for six minutes: the longest pause, not the last |
+| Training | A conversation that paused 100, 300 and 140 s, in a log that began two days and five hours earlier | The model is told a last pause of 140 s, a longest of 300, an average of 180, hour 5 and weekday 2 |
+| Training | A thousand examples cut down to a hundred | Taken from all along the log, the last from its end |
 | The traces | BurstGPT rows | Grouped by session, API rows dropped, times from midnight of the first day. A file with no session column is refused. One session in five keeps sessions whole |
 | The traces | The stored file | 11,139 conversations and 47,883 requests over 110 days: the ones the results were measured on |
 | The traces | A conversation replayed in a window | Its pauses are the recorded gap less the time the reply took, never under a second. Turns after the window are left out, and conversations that start outside it |
@@ -228,9 +245,14 @@ Each case is a test in `internal/autoscale/learn`, `internal/autoscale/sim` or `
 | The comparison | A dial with a cheaper position that is 1.5% slower, and one 2.1% slower | The first is taken and the second is not |
 | The comparison | Every position slower than today. One that slows only the swarm, one only the people | The least slow. Neither |
 | The comparison | The cost at a given wait | Read off the line between the two positions on either side, and not given outside them |
+| The comparison | The three kinds of split as the command builds them | No run is in two of training, tuning and test. A held-out load is in neither of the first two and is all of the third. No recorded conversation is in two windows, and each window knows which day of the trace it begins on |
+| The comparison | One small split run end to end: trained on agents that always return, tuned on five callers that never do, measured on one person's two requests | The model expects a return. It is scored on examples where nobody returned. Every way is tuned on five requests and measured on two. The truth is cheaper than a clock as long. The model's rows differ from the clock's. A second split with another model, measured on the same run, gets its own results |
+| The comparison | A table printed from results whose tuning runs cost near $100 and test runs near $200 | Every row is the test runs' cost at the position the tuning runs chose |
 | The chart | Today's clock at $1,550 and 8 s | Drawn where the axes put those numbers. One line for each way, no mark outside the axes |
 
 Not tested: a model written to a file and read back (there is no file yet), training on a log from the real gateway, and anything outside the simulator.
+
+Breaks that still pass every test, from the review's list. Four change nothing that can be seen: a chance exactly at the bar, own pause's upper limit (the list of conversations ends at thirty minutes anyway), the size of the stand-in, and API rows that carry a session, of which the published file has none. Five do: an agent held back by a stretch in which it sends nothing could send a minute late (`make scale` prints other numbers, and no test fails); the truth could leave out an agent whose request is waiting or running, or count it at the size of its first prompt; a recorded prompt that got shorter could be charged as wholly cached; and with both the truth and a counter set, either could be asked first, which no caller does.
 
 ## To repeat it
 
