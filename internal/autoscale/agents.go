@@ -75,7 +75,7 @@ func (t *Tracker) Agents(now time.Time, activeFor time.Duration) []Agent {
 	for _, id := range ids {
 		p := t.seen[id].points
 		first, last := p[0], p[len(p)-1]
-		a := Agent{Context: last.size}
+		a := Agent{ID: id, Last: last.at, Context: last.size}
 		if span := last.at.Sub(first.at).Seconds(); span > 0 {
 			a.Growth = float64(last.size-first.size) / span
 			sum += a.Growth
