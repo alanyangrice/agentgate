@@ -26,16 +26,24 @@ func TestScriptIsTheRequestsTheSimulatorSends(t *testing.T) {
 			Name: "fixed", Turns: 3, First: 500, Add: [2]autoscale.Tokens{100, 100},
 			Reply: [2]autoscale.Tokens{50, 50}, Pause: [2]time.Duration{time.Second, time.Second}, Seed: 9,
 		},
+		"a recorded conversation, with a prompt that gets shorter": {
+			Name: "recorded", Turns: 3, Recorded: []Turn{
+				{Prompt: 900, Reply: 120, Pause: 40 * time.Second},
+				{Prompt: 700, Reply: 30, Pause: 3 * time.Minute},
+				{Prompt: 1_500, Reply: 400, Pause: time.Second},
+			},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			m := Default()
 			w := &world{m: m, cfg: m.Config(autoscale.Balanced), now: epoch}
 			w.servers = []*server{{id: "gpu-1", state: autoscale.Ready, since: epoch, cache: map[string]*entry{}}}
 			one := &agent{Agent: a, rng: rand.New(rand.NewSource(a.Seed)), next: epoch}
+			w.due = due{one}
 
 			var sent []Turn
 			for range a.Turns {
-				w.arrive([]*agent{one})
+				w.arrive()
 				if len(w.queue) != 1 {
 					t.Fatalf("after %d requests the simulator has %d in line, want the agent's next one", len(sent), len(w.queue))
 				}
@@ -57,5 +65,20 @@ func TestScriptIsTheRequestsTheSimulatorSends(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Two agents whose requests fall in the same second send in the order the
+// load lists them, whichever fell due first inside that second. The
+// comparison's numbers were measured with that order.
+func TestAgentsDueInTheSameSecondSendInTheOrderOfTheLoad(t *testing.T) {
+	m := Default()
+	w := &world{m: m, cfg: m.Config(autoscale.Balanced), now: epoch.Add(time.Second)}
+	first := &agent{Agent: Agent{Name: "first", Turns: 1, First: 100}, index: 0, rng: rand.New(rand.NewSource(1)), next: epoch.Add(900 * time.Millisecond)}
+	second := &agent{Agent: Agent{Name: "second", Turns: 1, First: 100}, index: 1, rng: rand.New(rand.NewSource(2)), next: epoch.Add(100 * time.Millisecond)}
+	w.due = due{second, first}
+	w.arrive()
+	if len(w.queue) != 2 || w.queue[0].agent != first || w.queue[1].agent != second {
+		t.Errorf("the line is %d long and not first, second", len(w.queue))
 	}
 }
