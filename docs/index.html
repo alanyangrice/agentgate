@@ -6,8 +6,9 @@
   its two typefaces (Barlow and Barlow Condensed, under the licence in
   fonts/OFL.txt) are in the fonts folder.
 
-  It is kept short on purpose: a title, one moving diagram, four things the
-  gateway does, three numbers and a footer. The README has the rest. The
+  It is kept short on purpose: a title, a moving diagram of how it works,
+  four things the gateway does (with a second diagram for one of them),
+  three numbers and a footer. The README has the rest. The
   three numbers come from README.md and docs/kubernetes.md: change them
   there first, then here.
 -->
@@ -51,7 +52,7 @@
   body { margin: 0; background: var(--paper); color: var(--ink); font: 400 1.0625rem/1.55 var(--text); }
   a { color: inherit; text-underline-offset: 0.15em; }
   a:focus-visible { outline: 3px solid var(--marker); outline-offset: 3px; }
-  h1, h2, p, dl, dd { margin: 0; }
+  h1, h2, h3, p, ul, dl, dd { margin: 0; }
   .wrap { max-width: 1120px; margin: 0 auto; padding-left: max(22px, env(safe-area-inset-left)); padding-right: max(22px, env(safe-area-inset-right)); }
 
   /* ---------- The blue sheet ---------- */
@@ -75,63 +76,276 @@
     touch-action: manipulation;
   }
 
-  /* ---------- The diagram ---------- */
+  /* ---------- The two diagrams ---------- */
   .diagram { margin: 0; width: 100%; max-width: 540px; justify-self: center; }
   .diagram svg { display: block; width: 100%; height: auto; }
-  .diagram figcaption { margin-top: 14px; font: 500 1.35rem/1.2 var(--display); letter-spacing: 0.01em; }
+  .diagram figcaption { margin-top: 12px; font: 500 1.35rem/1.2 var(--display); letter-spacing: 0.01em; text-wrap: balance; }
 
   .wire { fill: none; stroke: var(--sheet-line); stroke-width: 1; opacity: 0.45; }
   .box { fill: var(--sheet); stroke: var(--sheet-line); stroke-width: 1.5; }
   .lbl { fill: var(--sheet-line); font: 600 17px var(--display); letter-spacing: 0.02em; text-anchor: middle; }
-  /* A line of round dots: requests in white going in, the reply in yellow
-     coming back. Moving the dash pattern makes the dots travel. */
-  .dots { fill: none; stroke-width: 5; stroke-linecap: round; stroke-dasharray: 0.1 16; }
-  .req { stroke: var(--sheet-line); opacity: 0.6; }
-  .reply { stroke: var(--marker); }
+  .left { text-anchor: start; }
+  .key { font-size: 15px; }
 
-  /* When nothing moves (the phone is set to reduce motion), the diagram
-     shows the moment after the failure: the middle server is out and the
-     bottom one is writing the reply. */
-  .s2 { stroke: var(--dead); stroke-dasharray: 5 4; }
-  .s2-x { fill: none; stroke: var(--dead); stroke-width: 2; stroke-linecap: round; }
-  .s2-reply, .s3-req { opacity: 0; }
-  .s3 { stroke: var(--marker); stroke-width: 2.5; }
+  /* The first diagram: how it works. A request is one large dot going in.
+     A reply is a stream of small dots coming back out to the agent that
+     asked, whose square is filled while it waits. */
+  .dot { fill: var(--sheet-line); }
+  .working { fill: var(--sheet-line); stroke: var(--sheet-line); stroke-width: 1.5; }
+  .out { fill: none; stroke: var(--sheet-line); stroke-width: 3; stroke-linecap: round; stroke-dasharray: 0.1 7.9; }
+  /* A slot is a ring on its server, and a dot in it is a request being
+     answered. Under the slots, each bar is a conversation the server has read. */
+  .slot { fill: var(--sheet); stroke: var(--sheet-line); stroke-width: 1; opacity: 0.75; }
+  .rows { fill: none; stroke: var(--sheet-line); stroke-width: 4; opacity: 0.12; }
+  .bar { fill: none; stroke: var(--sheet-line); stroke-width: 4; opacity: 0.55; }
 
-  /* The story, every ten seconds: the middle server writes the reply, it
-     fails, the bottom server carries the reply on, and it starts again. */
+  /* When nothing moves (the phone is set to reduce motion), the first
+     diagram is one still picture, 4.6 seconds into its loop. The rules
+     named p1a, here and further down, were written by a script from a
+     timeline in seconds: six requests, 1.6 seconds apart, in a loop of 9.6. */
+  .p1a-d0 { transform: translate(280px, 111px) scale(1); opacity: 1; }
+  .p1a-q1 { opacity: 1; }
+  .p1a-d2 { transform: translate(280px, 39px) scale(1); opacity: 1; }
+  .p1a-q3 { opacity: 1; }
+  .p1a-d4 { transform: translate(179.5px, 120px) scale(1); opacity: 1; }
+  .p1a-q5 { opacity: 1; }
+  .p1a-d6 { transform: translate(94.05px, 130.7px) scale(0.58); opacity: 0; }
+  .p1a-q7 { opacity: 0; }
+  .p1a-d8 { transform: translate(273.47px, 47.21px) scale(0.51); opacity: 0; }
+  .p1a-q9 { opacity: 0; }
+  .p1a-d10 { transform: translate(298px, 183px) scale(1); opacity: 1; }
+  .p1a-q11 { opacity: 1; }
+  .p1a-out1w { opacity: 1; }
+  .p1a-out0w { opacity: 1; }
+  .p1a-out2w { opacity: 1; }
+
+  /* The second diagram: one reply over time. Each server is a lane with two
+     slots, and a reply is a row of dots that grows from left to right. A
+     blue cover slides off each chart to uncover what has happened so far. */
+  .lanes .names text { fill: var(--sheet-line); font: 600 16px var(--display); letter-spacing: 0.02em; }
+  .lanes .names .gone { fill: var(--dead); }
+  .lanes .names .axis { text-anchor: end; font: 500 14px var(--display); opacity: 0.7; }
+  .lanes .ground { fill: var(--sheet); }
+  .lanes .frame { fill: none; stroke: var(--sheet-line); stroke-width: 1.5; }
+  .lanes .dots { fill: none; stroke-width: 5; stroke-linecap: round; stroke-dasharray: 0.1 9; }
+  .lanes .req { stroke: var(--sheet-line); opacity: 0.6; }
+  .lanes .reply { stroke: var(--marker); }
+  .lanes .now { fill: none; stroke: var(--sheet-line); stroke-width: 1; opacity: 0; }
+  .lanes .failed { fill: none; stroke: var(--dead); stroke-width: 1.5; stroke-dasharray: 5 4; }
+  .lanes .s2-x { fill: none; stroke: var(--dead); stroke-width: 2; stroke-linecap: round; }
+  .lanes .hop { fill: none; stroke: var(--marker); stroke-width: 2; stroke-dasharray: 1; }
+  .lanes .tick { fill: none; stroke: var(--marker); stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; }
+  /* When nothing moves, the second diagram shows the whole story at once:
+     server 2 out, and the yellow reply carried on in server 3's lane. */
+  .lanes .sweep, .lanes .asweep { transform: translateX(300px); }
+  .lanes .alive, .lanes .blank { opacity: 0; }
+
   @media (prefers-reduced-motion: no-preference) {
-    .dots { animation: flow 0.9s linear infinite; }
-    .s2 { animation: s2 10s linear infinite; }
-    .s2-x { animation: s2-x 10s linear infinite; }
-    .dots.s2-reply { animation: flow 0.9s linear infinite, s2-reply 10s linear infinite; }
-    .dots.s3-req { animation: flow 0.9s linear infinite, s3-req 10s linear infinite; }
-    .dots.s3-reply { animation: flow 0.9s linear infinite, s3-reply 10s linear infinite; }
-    .s3 { animation: s3 10s linear infinite; }
+    .out { animation: reply 0.4s linear infinite; }
+    .out.still { animation: none; }
+    .p1a-d0 { animation: p1a-d0 9.6s linear 0s infinite; }
+    .p1a-q1 { animation: p1a-q1 9.6s linear infinite; }
+    .p1a-d2 { animation: p1a-d2 9.6s linear 0s infinite; }
+    .p1a-q3 { animation: p1a-q3 9.6s linear infinite; }
+    .p1a-d4 { animation: p1a-d4 9.6s linear 0s infinite; }
+    .p1a-q5 { animation: p1a-q5 9.6s linear infinite; }
+    .p1a-d6 { animation: p1a-d6 9.6s linear 0s infinite; }
+    .p1a-q7 { animation: p1a-q7 9.6s linear infinite; }
+    .p1a-d8 { animation: p1a-d8 9.6s linear 0s infinite; }
+    .p1a-q9 { animation: p1a-q9 9.6s linear infinite; }
+    .p1a-d10 { animation: p1a-d10 9.6s linear 0s infinite; }
+    .p1a-q11 { animation: p1a-q11 9.6s linear infinite; }
+    .p1a-out1w { animation: reply 0.4s linear infinite, p1a-out1w 9.6s linear infinite; }
+    .p1a-out0w { animation: reply 0.4s linear infinite, p1a-out0w 9.6s linear infinite; }
+    .p1a-out2w { animation: reply 0.4s linear infinite, p1a-out2w 9.6s linear infinite; }
+    .lanes .sweep { animation: lanes-sweep 12s linear infinite; }
+    .lanes .asweep { animation: lanes-asweep 12s linear infinite; }
+    .lanes .now { animation: lanes-now 12s linear infinite; }
+    .lanes .blank { animation: lanes-blank 12s linear infinite; }
+    .lanes .fail { animation: lanes-fail 12s linear infinite; }
+    .lanes .alive { animation: lanes-alive 12s linear infinite; }
+    .lanes .hop { animation: lanes-hop 12s linear infinite; }
+    .lanes .done { animation: lanes-done 12s linear infinite; }
   }
-  @keyframes flow { to { stroke-dashoffset: -16.1; } }
-  @keyframes s2 {
-    0%, 38% { stroke: var(--marker); stroke-width: 2.5; stroke-dasharray: none; }
-    42%, 93% { stroke: var(--dead); stroke-width: 1.5; stroke-dasharray: 5 4; }
-    100% { stroke: var(--marker); stroke-width: 2.5; stroke-dasharray: none; }
+  @keyframes reply { to { stroke-dashoffset: -8; } }
+  @keyframes p1a-d0 {
+    0% { transform: translate(56px, 120px) scale(0.6); opacity: 0; animation-timing-function: linear; }
+    2.08% { transform: translate(56px, 120px) scale(0.6); opacity: 0; animation-timing-function: linear; }
+    4.69% { transform: translate(56px, 120px) scale(1); opacity: 1; animation-timing-function: ease-in; }
+    7.89% { transform: translate(96px, 120px) scale(1); opacity: 1; animation-timing-function: linear; }
+    15.58% { transform: translate(192px, 120px) scale(1); opacity: 1; animation-timing-function: linear; }
+    18.15% { transform: translate(224px, 120px) scale(1); opacity: 1; animation-timing-function: linear; }
+    21.35% { transform: translate(264px, 120px) scale(1); opacity: 1; animation-timing-function: ease-out; }
+    22.83% { transform: translate(280px, 111px) scale(1); opacity: 1; animation-timing-function: linear; }
+    68.66% { transform: translate(280px, 111px) scale(1); opacity: 1; animation-timing-function: ease-in; }
+    71.78% { transform: translate(280px, 111px) scale(0.5); opacity: 0; animation-timing-function: linear; }
+    100% { transform: translate(56px, 120px) scale(0.6); opacity: 0; animation-timing-function: linear; }
   }
-  @keyframes s2-x { 0%, 38% { opacity: 0; } 42%, 93% { opacity: 1; } 100% { opacity: 0; } }
-  @keyframes s2-reply { 0%, 38% { opacity: 1; } 42%, 93% { opacity: 0; } 100% { opacity: 1; } }
-  @keyframes s3-req { 0%, 44% { opacity: 0.6; } 48%, 93% { opacity: 0; } 100% { opacity: 0.6; } }
-  @keyframes s3-reply { 0%, 48% { opacity: 0; } 54%, 93% { opacity: 1; } 100% { opacity: 0; } }
-  @keyframes s3 {
-    0%, 48% { stroke: var(--sheet-line); stroke-width: 1.5; }
-    54%, 93% { stroke: var(--marker); stroke-width: 2.5; }
-    100% { stroke: var(--sheet-line); stroke-width: 1.5; }
+  @keyframes p1a-q1 {
+    0% { opacity: 0; }
+    2.08% { opacity: 0; }
+    3.65% { opacity: 1; }
+    68.66% { opacity: 1; }
+    70.22% { opacity: 0; }
+    100% { opacity: 0; }
   }
+  @keyframes p1a-d2 {
+    0% { transform: translate(56px, 120px) scale(0.6); opacity: 0; animation-timing-function: linear; }
+    18.75% { transform: translate(56px, 120px) scale(0.6); opacity: 0; animation-timing-function: linear; }
+    21.35% { transform: translate(56px, 120px) scale(1); opacity: 1; animation-timing-function: ease-in; }
+    24.56% { transform: translate(96px, 120px) scale(1); opacity: 1; animation-timing-function: linear; }
+    32.25% { transform: translate(192px, 120px) scale(1); opacity: 1; animation-timing-function: linear; }
+    34.82% { transform: translate(224px, 120px) scale(1); opacity: 1; animation-timing-function: linear; }
+    40.58% { transform: translate(224px, 48px) scale(1); opacity: 1; animation-timing-function: linear; }
+    43.79% { transform: translate(264px, 48px) scale(1); opacity: 1; animation-timing-function: ease-out; }
+    45.26% { transform: translate(280px, 39px) scale(1); opacity: 1; animation-timing-function: linear; }
+    91.09% { transform: translate(280px, 39px) scale(1); opacity: 1; animation-timing-function: ease-in; }
+    94.22% { transform: translate(280px, 39px) scale(0.5); opacity: 0; animation-timing-function: linear; }
+    100% { transform: translate(56px, 120px) scale(0.6); opacity: 0; animation-timing-function: linear; }
+  }
+  @keyframes p1a-q3 {
+    0% { opacity: 0; }
+    18.75% { opacity: 0; }
+    20.31% { opacity: 1; }
+    91.09% { opacity: 1; }
+    92.66% { opacity: 0; }
+    100% { opacity: 0; }
+  }
+  @keyframes p1a-d4 {
+    0% { transform: translate(298px, 111px) scale(1); opacity: 1; animation-timing-function: linear; }
+    3.34% { transform: translate(298px, 111px) scale(1); opacity: 1; animation-timing-function: ease-in; }
+    6.46% { transform: translate(298px, 111px) scale(0.5); opacity: 0; animation-timing-function: linear; }
+    35.42% { transform: translate(56px, 120px) scale(0.6); opacity: 0; animation-timing-function: linear; }
+    38.02% { transform: translate(56px, 120px) scale(1); opacity: 1; animation-timing-function: ease-in; }
+    41.23% { transform: translate(96px, 120px) scale(1); opacity: 1; animation-timing-function: linear; }
+    48.92% { transform: translate(192px, 120px) scale(1); opacity: 1; animation-timing-function: linear; }
+    51.48% { transform: translate(224px, 120px) scale(1); opacity: 1; animation-timing-function: linear; }
+    54.69% { transform: translate(264px, 120px) scale(1); opacity: 1; animation-timing-function: ease-out; }
+    57.51% { transform: translate(298px, 111px) scale(1); opacity: 1; animation-timing-function: linear; }
+    100% { transform: translate(298px, 111px) scale(1); opacity: 1; animation-timing-function: linear; }
+  }
+  @keyframes p1a-q5 {
+    0% { opacity: 1; }
+    3.34% { opacity: 1; }
+    4.9% { opacity: 0; }
+    35.42% { opacity: 0; }
+    36.98% { opacity: 1; }
+    100% { opacity: 1; }
+  }
+  @keyframes p1a-d6 {
+    0% { transform: translate(280px, 183px) scale(1); opacity: 1; animation-timing-function: linear; }
+    24.43% { transform: translate(280px, 183px) scale(1); opacity: 1; animation-timing-function: ease-in; }
+    27.55% { transform: translate(280px, 183px) scale(0.5); opacity: 0; animation-timing-function: linear; }
+    52.08% { transform: translate(56px, 120px) scale(0.6); opacity: 0; animation-timing-function: linear; }
+    54.69% { transform: translate(56px, 120px) scale(1); opacity: 1; animation-timing-function: ease-in; }
+    57.89% { transform: translate(96px, 120px) scale(1); opacity: 1; animation-timing-function: linear; }
+    65.58% { transform: translate(192px, 120px) scale(1); opacity: 1; animation-timing-function: linear; }
+    68.15% { transform: translate(224px, 120px) scale(1); opacity: 1; animation-timing-function: linear; }
+    73.92% { transform: translate(224px, 192px) scale(1); opacity: 1; animation-timing-function: linear; }
+    77.12% { transform: translate(264px, 192px) scale(1); opacity: 1; animation-timing-function: ease-out; }
+    78.59% { transform: translate(280px, 183px) scale(1); opacity: 1; animation-timing-function: linear; }
+    100% { transform: translate(280px, 183px) scale(1); opacity: 1; animation-timing-function: linear; }
+  }
+  @keyframes p1a-q7 {
+    0% { opacity: 1; }
+    24.43% { opacity: 1; }
+    25.99% { opacity: 0; }
+    52.08% { opacity: 0; }
+    53.65% { opacity: 1; }
+    100% { opacity: 1; }
+  }
+  @keyframes p1a-d8 {
+    0% { transform: translate(298px, 39px) scale(1); opacity: 1; animation-timing-function: linear; }
+    42.44% { transform: translate(298px, 39px) scale(1); opacity: 1; animation-timing-function: ease-in; }
+    45.57% { transform: translate(298px, 39px) scale(0.5); opacity: 0; animation-timing-function: linear; }
+    68.75% { transform: translate(56px, 120px) scale(0.6); opacity: 0; animation-timing-function: linear; }
+    71.35% { transform: translate(56px, 120px) scale(1); opacity: 1; animation-timing-function: ease-in; }
+    74.56% { transform: translate(96px, 120px) scale(1); opacity: 1; animation-timing-function: linear; }
+    82.25% { transform: translate(192px, 120px) scale(1); opacity: 1; animation-timing-function: linear; }
+    84.82% { transform: translate(224px, 120px) scale(1); opacity: 1; animation-timing-function: linear; }
+    90.58% { transform: translate(224px, 48px) scale(1); opacity: 1; animation-timing-function: linear; }
+    93.79% { transform: translate(264px, 48px) scale(1); opacity: 1; animation-timing-function: ease-out; }
+    96.61% { transform: translate(298px, 39px) scale(1); opacity: 1; animation-timing-function: linear; }
+    100% { transform: translate(298px, 39px) scale(1); opacity: 1; animation-timing-function: linear; }
+  }
+  @keyframes p1a-q9 {
+    0% { opacity: 1; }
+    42.44% { opacity: 1; }
+    44% { opacity: 0; }
+    68.75% { opacity: 0; }
+    70.31% { opacity: 1; }
+    100% { opacity: 1; }
+  }
+  @keyframes p1a-d10 {
+    0% { transform: translate(205.5px, 120px) scale(1); opacity: 1; animation-timing-function: linear; }
+    1.48% { transform: translate(224px, 120px) scale(1); opacity: 1; animation-timing-function: linear; }
+    7.25% { transform: translate(224px, 192px) scale(1); opacity: 1; animation-timing-function: linear; }
+    10.46% { transform: translate(264px, 192px) scale(1); opacity: 1; animation-timing-function: ease-out; }
+    13.27% { transform: translate(298px, 183px) scale(1); opacity: 1; animation-timing-function: linear; }
+    59.11% { transform: translate(298px, 183px) scale(1); opacity: 1; animation-timing-function: ease-in; }
+    62.23% { transform: translate(298px, 183px) scale(0.5); opacity: 0; animation-timing-function: linear; }
+    85.42% { transform: translate(56px, 120px) scale(0.6); opacity: 0; animation-timing-function: linear; }
+    88.02% { transform: translate(56px, 120px) scale(1); opacity: 1; animation-timing-function: ease-in; }
+    91.23% { transform: translate(96px, 120px) scale(1); opacity: 1; animation-timing-function: linear; }
+    98.92% { transform: translate(192px, 120px) scale(1); opacity: 1; animation-timing-function: linear; }
+    100% { transform: translate(205.5px, 120px) scale(1); opacity: 1; animation-timing-function: linear; }
+  }
+  @keyframes p1a-q11 {
+    0% { opacity: 1; }
+    59.11% { opacity: 1; }
+    60.67% { opacity: 0; }
+    85.42% { opacity: 0; }
+    86.98% { opacity: 1; }
+    100% { opacity: 1; }
+  }
+  @keyframes p1a-out1w {
+    0% { opacity: 1; }
+    3.34% { opacity: 1; }
+    4.9% { opacity: 0; }
+    24.91% { opacity: 0; }
+    26.47% { opacity: 1; }
+    100% { opacity: 1; }
+  }
+  @keyframes p1a-out0w {
+    0% { opacity: 1; }
+    42.44% { opacity: 1; }
+    44% { opacity: 0; }
+    47.34% { opacity: 0; }
+    48.91% { opacity: 1; }
+    91.09% { opacity: 1; }
+    92.66% { opacity: 0; }
+    98.69% { opacity: 0; }
+    100% { opacity: 1; }
+  }
+  @keyframes p1a-out2w {
+    0% { opacity: 1; }
+    59.11% { opacity: 1; }
+    60.67% { opacity: 0; }
+    80.68% { opacity: 0; }
+    82.24% { opacity: 1; }
+    100% { opacity: 1; }
+  }
+  @keyframes lanes-sweep { 0% {transform:translateX(0)} 80%,100% {transform:translateX(300px)} }
+  @keyframes lanes-asweep { 0%,6.4% {transform:translateX(24px)} 36.7%,38.8% {transform:translateX(137.8px)} 72% {transform:translateX(262.3px)} 72.5%,100% {transform:translateX(300px)} }
+  @keyframes lanes-now { 0%,79% {opacity:0.5} 82%,100% {opacity:0} }
+  @keyframes lanes-blank { 0%,94% {opacity:0} 98%,100% {opacity:1} }
+  @keyframes lanes-fail { 0%,36% {opacity:0} 36.6%,94% {opacity:1} 97%,100% {opacity:0} }
+  @keyframes lanes-alive { 0%,36% {opacity:1} 36.6%,94% {opacity:0} 97%,100% {opacity:1} }
+  @keyframes lanes-hop { 0%,36% {stroke-dashoffset:1; opacity:1} 40%,94% {stroke-dashoffset:0; opacity:1} 97%,100% {stroke-dashoffset:0; opacity:0} }
+  @keyframes lanes-done { 0%,72% {opacity:0} 73.5%,94% {opacity:1} 97%,100% {opacity:0} }
 
   /* ---------- What it does: four points along the bottom of the sheet ---------- */
   .does { border-top: 1.5px solid var(--sheet-line); padding-top: 26px; padding-bottom: 34px; }
   h2 { font: 600 1.9rem/1.05 var(--display); }
-  .does dl { display: grid; margin-top: 8px; }
-  .does dl > div { padding: 14px 0; border-bottom: 1px solid rgba(242, 246, 255, 0.3); }
-  .does dl > div:last-child { border-bottom: 0; }
-  .does dt { font: 600 1.45rem/1.15 var(--display); color: var(--marker); }
-  .does dd { line-height: 1.4; }
+  .points { list-style: none; margin-top: 8px; padding: 0; }
+  .points li { border-bottom: 1px solid rgba(242, 246, 255, 0.3); }
+  .points li:last-child { border-bottom: 0; }
+  .points .words { padding: 14px 0; }
+  .points h3 { font: 600 1.45rem/1.15 var(--display); color: var(--marker); }
+  .points p { line-height: 1.4; }
+  /* The second diagram belongs to "Recover". On a phone it sits under that
+     point. On a wide screen it sits beside the four points. */
+  .points .lanes { margin: 6px 0 24px; }
 
   /* ---------- Results ---------- */
   .results { padding-top: 44px; padding-bottom: 52px; }
@@ -144,13 +358,16 @@
   footer p + p { margin-top: 6px; }
 
   @media (min-width: 720px) {
-    .does dl { grid-template-columns: repeat(4, 1fr); gap: 0 28px; }
-    .does dl > div { border-bottom: 0; padding: 10px 0 0; }
     .results dl { grid-template-columns: repeat(3, 1fr); gap: 0 28px; }
   }
   @media (min-width: 940px) {
     .hero { grid-template-columns: minmax(0, 1.12fr) minmax(0, 0.88fr); align-items: center; gap: 56px; padding-top: 56px; padding-bottom: 64px; }
     .diagram { justify-self: end; }
+    .points { display: grid; grid-template-columns: minmax(0, 1.12fr) minmax(0, 0.88fr); column-gap: 56px; align-items: start; }
+    .points li { display: contents; }
+    .points .words { grid-column: 1; border-bottom: 1px solid rgba(242, 246, 255, 0.3); }
+    .points li:last-child .words { border-bottom: 0; }
+    .points .lanes { grid-column: 2; grid-row: 1 / span 4; align-self: center; margin: 0; }
   }
 </style>
 </head>
@@ -169,55 +386,87 @@
     </div>
 
     <figure class="diagram">
-      <svg viewBox="14 14 372 240" role="img" aria-labelledby="diagram-title diagram-desc">
-        <title id="diagram-title">Agents, the gateway and three GPU servers</title>
-        <desc id="diagram-desc">Requests go from the agents through the gateway to three GPU servers, and a reply comes back. The server writing the reply fails. Another server carries the reply on, and it keeps reaching the agents.</desc>
-
+      <svg viewBox="0 0 372 246" role="img" aria-label="Agents send requests one after another. The gateway sends each to one of three GPU servers, and each reply streams back to the agent that asked.">
         <g class="wire">
-          <path d="M80 114 H150 M80 130 H150"/>
-          <path d="M230 96 H270 V44 H310"/>
-          <path d="M230 122 H310"/>
-          <path d="M230 148 H270 V200 H310"/>
+          <path d="M56 120 H96"/>
+          <path d="M192 120 H224 M224 48 V192 M224 48 H264 M224 120 H264 M224 192 H264"/>
         </g>
 
-        <path class="dots req" d="M80 114 H150"/>
-        <path class="dots reply" d="M150 130 H80"/>
-        <path class="dots req" d="M230 96 H270 V44 H310"/>
-        <path class="dots reply s2-reply" d="M310 122 H230"/>
-        <path class="dots req s3-req" d="M230 148 H270 V200 H310"/>
-        <path class="dots reply s3-reply" d="M310 200 H270 V148 H230"/>
-
-        <!-- nine agents, as squares -->
+        <path class="out p1a-out1w" d="M264 120 H224 V120 H56"/><path class="out p1a-out0w" d="M264 48 H224 V120 H56"/><path class="out p1a-out2w" d="M264 192 H224 V120 H56"/>
         <g class="box">
-          <rect x="24" y="98" width="12" height="12"/><rect x="42" y="98" width="12" height="12"/><rect x="60" y="98" width="12" height="12"/>
-          <rect x="24" y="116" width="12" height="12"/><rect x="42" y="116" width="12" height="12"/><rect x="60" y="116" width="12" height="12"/>
-          <rect x="24" y="134" width="12" height="12"/><rect x="42" y="134" width="12" height="12"/><rect x="60" y="134" width="12" height="12"/>
+          <rect x="8" y="96" width="12" height="12"/><rect x="26" y="96" width="12" height="12"/><rect x="44" y="96" width="12" height="12"/><rect x="8" y="114" width="12" height="12"/><rect x="26" y="114" width="12" height="12"/><rect x="44" y="114" width="12" height="12"/><rect x="8" y="132" width="12" height="12"/><rect x="26" y="132" width="12" height="12"/><rect x="44" y="132" width="12" height="12"/>
         </g>
-        <rect class="box" x="150" y="72" width="80" height="100"/>
-        <rect class="box" x="310" y="22" width="66" height="44"/>
-        <rect class="box s2" x="310" y="100" width="66" height="44"/>
-        <path class="s2-x" d="M331 111 L355 133 M355 111 L331 133"/>
-        <rect class="box s3" x="310" y="178" width="66" height="44"/>
-
+        <rect class="box p1a-gw" x="96" y="82" width="96" height="60"/><path class="wire" d="M96 120 H192"/>
+        <rect class="box p1a-s0" x="264" y="25" width="96" height="46"/><g class="p1a-in0"><circle class="slot" cx="280" cy="39" r="6"/><circle class="slot" cx="298" cy="39" r="6"/><path class="rows" d="M272 56 h80 M272 64 h80"/></g>
+        <rect class="box p1a-s1" x="264" y="97" width="96" height="46"/><g class="p1a-in1"><circle class="slot" cx="280" cy="111" r="6"/><circle class="slot" cx="298" cy="111" r="6"/><path class="rows" d="M272 128 h80 M272 136 h80"/></g>
+        <rect class="box p1a-s2" x="264" y="169" width="96" height="46"/><g class="p1a-in2"><circle class="slot" cx="280" cy="183" r="6"/><circle class="slot" cx="298" cy="183" r="6"/><path class="rows" d="M272 200 h80 M272 208 h80"/></g>
+        <path class="bar" d="M272 56 h34"/><path class="bar" d="M272 64 h20"/><path class="bar" d="M272 128 h46"/><path class="bar" d="M272 136 h24"/><path class="bar" d="M272 200 h54"/><path class="bar" d="M272 208 h30"/><circle class="dot p1a-d0" r="4.5"/><rect class="working p1a-q1" x="44" y="114" width="12" height="12"/><circle class="dot p1a-d2" r="4.5"/><rect class="working p1a-q3" x="44" y="96" width="12" height="12"/><circle class="dot p1a-d4" r="4.5"/><rect class="working p1a-q5" x="26" y="114" width="12" height="12"/><circle class="dot p1a-d6" r="4.5"/><rect class="working p1a-q7" x="44" y="132" width="12" height="12"/><circle class="dot p1a-d8" r="4.5"/><rect class="working p1a-q9" x="8" y="96" width="12" height="12"/><circle class="dot p1a-d10" r="4.5"/><rect class="working p1a-q11" x="26" y="132" width="12" height="12"/>
+        <circle class="dot" cx="13" cy="13" r="4.5"/><path class="out still" d="M92 13 h18"/>
         <g class="lbl">
-          <text x="48" y="172">Agents</text>
-          <text x="190" y="128">Gateway</text>
-          <text x="343" y="246">GPU servers</text>
+          <text class="left key" x="23" y="18">Request</text>
+          <text class="left key" x="116" y="18">Reply</text>
+          <text x="32" y="170">Agents</text>
+          <text x="144" y="103">Gateway</text>
+          <text x="312" y="238">GPU servers</text>
         </g>
       </svg>
-      <figcaption>A server fails. The reply keeps going.</figcaption>
+      <figcaption>The gateway spreads requests over the servers. Every reply streams back.</figcaption>
     </figure>
   </div>
 
   <div class="does">
     <div class="wrap">
       <h2>What it does</h2>
-      <dl>
-        <div><dt>Queue</dt><dd>Urgent requests go first.</dd></div>
-        <div><dt>Route</dt><dd>Each request goes where it will be answered soonest.</dd></div>
-        <div><dt>Recover</dt><dd>If a server fails, another finishes the reply.</dd></div>
-        <div><dt>Scale</dt><dd>Servers start with demand and stop when idle.</dd></div>
-      </dl>
+      <ul class="points">
+        <li><div class="words"><h3>Queue</h3><p>Urgent requests go first.</p></div></li>
+        <li><div class="words"><h3>Route</h3><p>Each request goes where it will be answered soonest.</p></div></li>
+        <li>
+          <div class="words"><h3>Recover</h3><p>If a server fails, another finishes the reply.</p></div>
+          <figure class="diagram lanes">
+            <svg viewBox="0 0 374 226" role="img" aria-labelledby="lanes-title lanes-desc">
+                <title id="lanes-title">Replies on three GPU servers over time</title>
+                <desc id="lanes-desc">Each server is a lane with two slots, and each reply is a row of dots that grows from left to right. The server writing the yellow reply fails. The reply crosses to another server's lane and carries on, and the agent's own row at the top shows one unbroken reply.</desc>
+    
+                <g class="names">
+                  <text x="0" y="31">Agent</text>
+                  <text x="0" y="75">Server 1</text>
+                  <text class="alive" x="0" y="127">Server 2</text>
+                  <text class="fail gone" x="0" y="127">Server 2</text>
+                  <text x="0" y="179">Server 3</text>
+                  <text class="axis" x="372" y="220">time &#8594;</text>
+                </g>
+    
+                <!-- what the agent receives: one row of dots, whatever happens below -->
+                <svg x="72" y="8" width="300" height="36" viewBox="0 0 300 36">
+                  <rect class="ground" width="300" height="36"/>
+                  <path class="dots reply" d="M24 18H262.3"/>
+                  <rect class="ground asweep" width="300" height="36"/>
+                  <path class="tick done" d="M270.3 18l4 4.5 8-10"/>
+                  <rect class="ground blank" width="300" height="36"/>
+                </svg>
+    
+                <!-- the three servers: a lane each, two slots to a lane -->
+                <svg x="72" y="44" width="300" height="156" viewBox="0 0 300 156">
+                  <rect class="ground" width="300" height="156"/>
+                  <path class="dots req" d="M2 17H92M108 17H300M2 35H176M192 35H300M2 87H112M2 121H118M2 139H40M56 139H214M230 139H300"/>
+                  <path class="dots reply" d="M24 69H135"/>
+                  <path class="dots reply" d="M150 121H270"/>
+                  <g class="sweep"><rect class="ground" width="300" height="156"/><path class="now" d="M0 0V156"/></g>
+                  <rect class="ground blank" width="300" height="156"/>
+                  <path class="wire" d="M0 52H300M0 104H300"/>
+                  <g class="fail">
+                    <rect class="failed" x="151" y="59" width="142" height="38"/>
+                    <path class="s2-x" d="M213.5 69l20 18m0-18l-20 18"/>
+                  </g>
+                  <path class="hop" pathLength="1" d="M133.2 69C157 69 128 121 150 121"/>
+                </svg>
+                <path class="frame" d="M72 8H372V200H72ZM72 44H372"/>
+              </svg>
+            <figcaption>A server fails. The reply keeps going.</figcaption>
+          </figure>
+        </li>
+        <li><div class="words"><h3>Scale</h3><p>Servers start with demand and stop when idle.</p></div></li>
+      </ul>
     </div>
   </div>
 </header>
