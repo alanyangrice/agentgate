@@ -1,6 +1,6 @@
 # Everyday commands. "make check" is what CI runs.
 
-.PHONY: build test test-redis redis redis-down lint verify verify-redis load scale scale-real soak model check run k8s-up k8s-verify k8s-down dashboards dashboards-demo dashboards-test dashboards-verify dashboards-down
+.PHONY: build test test-redis redis redis-down lint verify verify-redis load scale scale-learn scale-real soak model check run k8s-up k8s-verify k8s-down dashboards dashboards-demo dashboards-test dashboards-verify dashboards-down
 
 build: ## Build both programs into bin/
 	go build -o bin/ ./cmd/...
@@ -33,6 +33,9 @@ load: ## Run the real programs under a k6 load test
 
 scale: ## Compare the scaling rules on simulated load (docs/autoscaling.md)
 	go run ./cmd/scalesim
+
+scale-learn: ## Train a model to say which quiet agents count, and compare it with the clock (docs/autoscaling-ml.md, three minutes)
+	go run ./cmd/scalelearn -chart docs/autoscaling-ml.svg
 
 scale-real: ## Play the same load against the simulator and the real programs, and compare (six minutes)
 	SCALE_REAL=1 go test -count=1 -timeout 15m -v ./test/scale
