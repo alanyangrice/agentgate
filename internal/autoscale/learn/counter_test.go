@@ -156,6 +156,22 @@ func TestOwnPauseGivesEachConversationAMultipleOfItsLongestPause(t *testing.T) {
 	}
 }
 
+// An agent that once paused two minutes may do so again, though its last
+// pause was thirty seconds.
+func TestOwnPauseGoesByTheLongestPauseAndNotTheLast(t *testing.T) {
+	o := &OwnPause{Times: 3}
+	o.Saw("a", 1000, t0)
+	o.Saw("a", 1000, t0.Add(2*time.Minute))
+	last := t0.Add(2*time.Minute + 30*time.Second)
+	o.Saw("a", 1000, last)
+	if got := o.Agents(last.Add(5 * time.Minute)); len(got) != 1 {
+		t.Errorf("five minutes on, %v count: want a, for three times its longest pause of two minutes", ids(got))
+	}
+	if got := o.Agents(last.Add(7 * time.Minute)); len(got) != 0 {
+		t.Errorf("seven minutes on, %v still count, want nobody", ids(got))
+	}
+}
+
 func TestRecorderCountsAsTodayAndKeepsEveryPrompt(t *testing.T) {
 	r := &Recorder{}
 	r.Saw("a", 1000, t0)

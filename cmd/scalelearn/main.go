@@ -420,12 +420,12 @@ func main() {
 		for _, s := range madeUp() {
 			folds = append(folds, b.try(s, *soon))
 		}
-		report("Made-up loads, each held out in turn: the model never saw a load of the shape it is tested on", folds, *sweep)
-		report("Made-up loads, every shape seen in training: only the seeds are new", []*result{b.try(sameShapes(), *soon)}, *sweep)
+		fmt.Print(report("Made-up loads, each held out in turn: the model never saw a load of the shape it is tested on", folds, *sweep))
+		fmt.Print(report("Made-up loads, every shape seen in training: only the seeds are new", []*result{b.try(sameShapes(), *soon)}, *sweep))
 	}
 	if strings.Contains("recorded", *only) {
 		res := b.try(recorded(*thin), *soon)
-		report("Recorded conversations: trained on days 1 to 60, dials set on days 61 to 80, tested on days 81 to 110", []*result{res}, *sweep)
+		fmt.Print(report("Recorded conversations: trained on days 1 to 60, dials set on days 61 to 80, tested on days 81 to 110", []*result{res}, *sweep))
 		if *picture != "" {
 			if err := os.WriteFile(*picture, []byte(chart(res)), 0o644); err != nil {
 				fmt.Fprintln(os.Stderr, err)
@@ -437,15 +437,16 @@ func main() {
 
 const columns = "%-20s %-18s %9s %13s %14s %7s %7s %11s"
 
-// report prints one table for a group of splits, added up: today's clock,
+// report is one table, as text, for a group of splits, added up: today's clock,
 // and each way with its dial where the tuning runs put it.
-func report(title string, results []*result, sweep bool) {
-	fmt.Printf("\n%s\n", title)
+func report(title string, results []*result, sweep bool) string {
+	var out strings.Builder
+	fmt.Fprintf(&out, "\n%s\n", title)
 	for _, r := range results {
-		fmt.Printf("  model for %-26s coming back: %s   a new one: %s\n", r.split.name, score(r.back), score(r.fresh))
+		fmt.Fprintf(&out, "  model for %-26s coming back: %s   a new one: %s\n", r.split.name, score(r.back), score(r.fresh))
 		if len(results) == 1 {
 			back, fresh := r.model.Uses(4)
-			fmt.Printf("  %-36s leans on: %s\n  %-36s leans on: %s\n", "coming back", strings.Join(back, ", "), "a new one", strings.Join(fresh, ", "))
+			fmt.Fprintf(&out, "  %-36s leans on: %s\n  %-36s leans on: %s\n", "coming back", strings.Join(back, ", "), "a new one", strings.Join(fresh, ", "))
 		}
 	}
 	n := seeds(results)
@@ -479,9 +480,9 @@ func report(title string, results []*result, sweep bool) {
 		}
 	}
 
-	fmt.Println(fmt.Sprintf(columns, "way", "dial", "dollars", "person first", "swarm request", "reread", "starts", "unfinished"))
+	fmt.Fprintln(&out, fmt.Sprintf(columns, "way", "dial", "dollars", "person first", "swarm request", "reread", "starts", "unfinished"))
 	now, _ := total(position(clock, today), test)
-	fmt.Println(cells("today", today, now))
+	fmt.Fprintln(&out, cells("today", today, now))
 	for _, kind := range kinds {
 		got, dials := total(func(r *result) int { return r.chosen(kind) }, test)
 		line := cells(kind, picked(results, kind, dials), got)
@@ -499,21 +500,21 @@ func report(title string, results []*result, sweep bool) {
 				line += fmt.Sprintf("   at today's %.1f s: $%.2f (%+.1f%%)", now.first(), at, (at/(now.dollars/n)-1)*100)
 			}
 		}
-		fmt.Println(line)
+		fmt.Fprintln(&out, line)
 	}
 	if len(results) > 1 {
-		fmt.Println("  load by load on the test runs: today, then the model")
+		fmt.Fprintln(&out, "  load by load on the test runs: today, then the model")
 		for _, r := range results {
 			i := r.chosen(model)
 			now, got := r.test[position(clock, today)(r)], r.test[i]
-			fmt.Printf("  %-26s $%6.2f %6.1f s %5.1f s    $%6.2f %6.1f s %5.1f s  (%s)\n", r.split.name,
+			fmt.Fprintf(&out, "  %-26s $%6.2f %6.1f s %5.1f s    $%6.2f %6.1f s %5.1f s  (%s)\n", r.split.name,
 				now.dollars/n, now.first(), now.took(), got.dollars/n, got.first(), got.took(), r.ways[i].dial)
 		}
 	}
 	if !sweep {
-		return
+		return out.String()
 	}
-	fmt.Println("  every position of every dial: on the tuning runs, then on the test runs")
+	fmt.Fprintln(&out, "  every position of every dial: on the tuning runs, then on the test runs")
 	tuned := 0.0
 	seen := map[int]bool{}
 	for _, r := range results[0].split.tune {
@@ -523,9 +524,10 @@ func report(title string, results []*result, sweep bool) {
 	for _, w := range results[0].ways {
 		a, _ := total(position(w.kind, w.dial), tune)
 		b, _ := total(position(w.kind, w.dial), test)
-		fmt.Printf("  %-20s %-9s $%8.2f %6.1f s %5.1f s    $%8.2f %6.1f s %5.1f s %4.0fM\n", w.kind, w.dial,
+		fmt.Fprintf(&out, "  %-20s %-9s $%8.2f %6.1f s %5.1f s    $%8.2f %6.1f s %5.1f s %4.0fM\n", w.kind, w.dial,
 			a.dollars/tuned, a.first(), a.took(), b.dollars/n, b.first(), b.took(), b.reread/n/1e6)
 	}
+	return out.String()
 }
 
 // costAt reads the cost at a given time off points of (time, cost), by a

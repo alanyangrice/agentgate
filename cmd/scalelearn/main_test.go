@@ -2,12 +2,18 @@ package main
 
 import (
 	"encoding/xml"
+	"fmt"
 	"io"
 	"math"
 	"regexp"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/alanyangrice/agentgate/internal/autoscale"
+	"github.com/alanyangrice/agentgate/internal/autoscale/learn"
+	"github.com/alanyangrice/agentgate/internal/autoscale/sim"
 )
 
 // made builds a result with one tuning sum for each of the given ways.
@@ -148,6 +154,205 @@ func TestTheChartPutsTodayWhereTheAxesSayItIs(t *testing.T) {
 	for _, c := range regexp.MustCompile(`<circle cx="([0-9.]+)" cy="([0-9.]+)"`).FindAllStringSubmatch(picture, -1) {
 		if cx, cy := num(c[1]), num(c[2]); cx < left-1 || cx > right+1 || cy < top-1 || cy > bottom+1 {
 			t.Errorf("a mark at (%v, %v) is outside the chart", cx, cy)
+		}
+	}
+}
+
+// The comparison is only fair while the runs a model learns from, the runs
+// the dials are set on and the runs the result is read from stay apart.
+func TestNoRunIsInTwoPartsOfASplit(t *testing.T) {
+	parts := func(s *split) map[string][]run {
+		return map[string][]run{"train": s.train, "tune": s.tune, "test": s.test}
+	}
+	apart := func(s *split) {
+		where := map[string]string{}
+		for part, runs := range parts(s) {
+			if len(runs) == 0 {
+				t.Errorf("%s: no runs to %s on", s.name, part)
+			}
+			for _, r := range runs {
+				name := fmt.Sprintf("%s, seed %d", r.load.Name, r.seed)
+				if was, ok := where[name]; ok && was != part {
+					t.Errorf("%s: the run %s is in %s and in %s", s.name, name, was, part)
+				}
+				where[name] = part
+			}
+		}
+	}
+	folds := madeUp()
+	if len(folds) != len(sim.Loads(1)) {
+		t.Fatalf("%d folds, want one for each of the %d loads", len(folds), len(sim.Loads(1)))
+	}
+	for _, s := range folds {
+		apart(s)
+		for _, r := range append(append([]run{}, s.train...), s.tune...) {
+			if r.load.Name == s.name {
+				t.Fatalf("the load held out, %s, is among the runs the model or the dials are fitted to", s.name)
+			}
+		}
+		for _, r := range s.test {
+			if r.load.Name != s.name {
+				t.Fatalf("the fold that holds out %s is measured on %s", s.name, r.load.Name)
+			}
+		}
+	}
+	apart(sameShapes())
+
+	// Recorded: no conversation is in two of the windows, and each window
+	// knows which day of the trace it begins on, for the day of the week.
+	s := recorded(2)
+	where := map[string]string{}
+	for part, runs := range parts(s) {
+		for _, r := range runs {
+			for _, a := range r.load.Agents {
+				if was, ok := where[a.Name]; ok {
+					t.Fatalf("the conversation %s is in %s and in %s", a.Name, was, part)
+				}
+				where[a.Name] = part
+			}
+		}
+	}
+	for part, begins := range map[string]time.Duration{"train": 0, "tune": 60 * day, "test": 80 * day} {
+		if got := sim.Start().Sub(parts(s)[part][0].zero); got != begins {
+			t.Errorf("the %s days are said to begin %v into the trace, want %v", part, got, begins)
+		}
+	}
+}
+
+// builders is n agents that each send six requests four minutes apart.
+func builders(n int) sim.Load {
+	l := sim.Load{Name: "builders", Length: 3 * time.Hour}
+	for i := range n {
+		turns := make([]sim.Turn, 6)
+		for j := range turns {
+			turns[j] = sim.Turn{Prompt: autoscale.Tokens(10_000 + 2_000*j), Reply: 100, Pause: 4 * time.Minute}
+		}
+		l.Agents = append(l.Agents, sim.Agent{Name: fmt.Sprintf("builder-%02d", i), Start: time.Duration(i) * 97 * time.Second, Recorded: turns})
+	}
+	return l
+}
+
+// callers is n people who each ask one thing and never come back.
+func callers(n int) sim.Load {
+	l := sim.Load{Name: "callers", Length: time.Duration(n)*7*time.Minute + time.Hour}
+	for i := range n {
+		l.Agents = append(l.Agents, sim.Agent{
+			Name: fmt.Sprintf("caller-%02d", i), Person: true, Start: time.Duration(i) * 7 * time.Minute,
+			Recorded: []sim.Turn{{Prompt: 5_000, Reply: 100}},
+		})
+	}
+	return l
+}
+
+// twice is one person who asks, and asks again twenty minutes later.
+func twice() sim.Load {
+	return sim.Load{Name: "twice", Length: 2 * time.Hour, Agents: []sim.Agent{{
+		Name: "a", Person: true, Recorded: []sim.Turn{{Prompt: 10_000, Reply: 100, Pause: 20 * time.Minute}, {Prompt: 10_200, Reply: 100}},
+	}}}
+}
+
+// One small split, made so that each of its three parts can be told from
+// the others by what comes out: the training runs are agents that always
+// come back, the tuning runs are five callers that never do, and the test
+// run is one person with two requests.
+func TestASplitIsTrainedTunedAndMeasuredOnItsOwnRuns(t *testing.T) {
+	one := func(l sim.Load) []run { return []run{{load: l, seed: 1, zero: sim.Start()}} }
+	b := newBench()
+	res := b.try(&split{name: "builders first", train: one(builders(40)), tune: one(callers(5)), test: one(twice())}, 8*time.Minute)
+
+	// Trained on the training runs: three minutes after a request, a
+	// conversation is expected back, as every builder was.
+	g := &learn.Guess{Model: res.model, Bar: 0.5, Zero: sim.Start()}
+	g.Saw("x", 10_000, sim.Start())
+	if got := g.Agents(sim.Start().Add(3 * time.Minute)); len(got) != 1 || got[0].ID != "x" {
+		t.Errorf("three minutes after a request the model counts %v, want the conversation: it was trained on agents that pause four minutes", got)
+	}
+	// Scored on the tuning runs, where nobody came back.
+	if res.back.N == 0 || res.back.Share != 0 {
+		t.Errorf("the model was scored on %d examples of which %.0f%% came back, want some and none: the tuning runs are callers that never return", res.back.N, res.back.Share*100)
+	}
+	at := func(k kind, dial string) int {
+		for i, w := range res.ways {
+			if w.kind == k && w.dial == dial {
+				return i
+			}
+		}
+		t.Fatalf("no way %s %s", k, dial)
+		return 0
+	}
+	// Every way is tuned on the five callers and measured on the two
+	// requests of the test run.
+	for i, w := range res.ways {
+		if tuned, measured := res.tune[i].people+res.tune[i].swarm, res.test[i].people+res.test[i].swarm; tuned != 5 || measured != 2 {
+			t.Fatalf("%s %s was tuned on %v requests and measured on %v, want the tuning runs' 5 and the test run's 2", w.kind, w.dial, tuned, measured)
+		}
+	}
+	// The truth, thirty minutes ahead, lets the server go after the last
+	// request. A clock of thirty minutes keeps it for thirty more.
+	if truth, clock := res.test[at(truth, "30m0s")].dollars, res.test[at(clock, "30m0s")].dollars; truth >= clock {
+		t.Errorf("the truth thirty minutes ahead cost $%.2f and a clock of thirty minutes $%.2f, want the truth cheaper", truth, clock)
+	}
+	// The model's rows are played with the model: at some position of its
+	// dial it does what today's clock does not.
+	differs := false
+	for i, w := range res.ways {
+		if w.kind == model && math.Abs(res.test[i].dollars-res.test[at(clock, today)].dollars) > 0.01 {
+			differs = true
+		}
+	}
+	if !differs {
+		t.Error("at every bar the model cost what today's clock costs, as if no model had been given")
+	}
+
+	// A second split with another model, measured on the same run with the
+	// same bench: its results are its own, not the first split's again.
+	other := b.try(&split{name: "callers first", train: one(callers(40)), tune: one(callers(5)), test: one(twice())}, 8*time.Minute)
+	same := true
+	for i, w := range res.ways {
+		if w.kind == model && res.test[i] != other.test[i] {
+			same = false
+		}
+	}
+	if same {
+		t.Error("a model trained on callers that never return did exactly what one trained on agents that always do")
+	}
+}
+
+// The table is read off the test runs, at the position the tuning runs
+// chose. Here every way's cheapest tuned position is its first, tuning
+// costs are near $100 and test costs near $200.
+func TestTheReportReadsTheTestRunsAtThePositionTheTuningRunsChose(t *testing.T) {
+	ws := ways()
+	fold := func(name string) *result {
+		r := &result{split: &split{name: name, test: []run{{seed: 1}}, tune: []run{{seed: 1}}}, ways: ws}
+		for i := range ws {
+			r.tune = append(r.tune, people(100+float64(i), 10))
+			r.test = append(r.test, people(200+float64(i), 20))
+		}
+		return r
+	}
+	rows := map[string]string{}
+	for _, line := range strings.Split(report("a title", []*result{fold("one"), fold("two")}, false), "\n") {
+		for _, k := range append([]kind{"today"}, kinds...) {
+			if strings.HasPrefix(line, string(k)+" ") {
+				// Only the row's own columns: the cost at today's
+				// wait, which follows them, is another reading.
+				rows[string(k)], _, _ = strings.Cut(line, "   at today's")
+			}
+		}
+	}
+	first := map[kind]int{}
+	for i := len(ws) - 1; i >= 0; i-- {
+		first[ws[i].kind] = i
+		if ws[i].kind == clock && ws[i].dial == today {
+			first["today"] = i
+		}
+	}
+	for _, k := range append([]kind{"today"}, kinds...) {
+		// Two folds, so the dollars shown are both folds' added up.
+		want := fmt.Sprintf("$%.2f", 2*(200+float64(first[k])))
+		if !strings.Contains(rows[string(k)], want) || !strings.Contains(rows[string(k)], "20.0 s") {
+			t.Errorf("the row for %s is %q, want the test runs' %s and 20.0 s", k, rows[string(k)], want)
 		}
 	}
 }

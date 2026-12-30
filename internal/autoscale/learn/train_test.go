@@ -66,6 +66,56 @@ func TestAnExampleHoldsOnlyWhatWasKnownAndItsAnswerComesFromLater(t *testing.T) 
 	}
 }
 
+// The model is told a conversation's own pauses and the time of day. "a"
+// pauses 100, 300 and 140 s, in a log that began two days and five hours
+// before its first request.
+func TestAnExampleTellsTheModelTheConversationsPausesAndTheTimeOfDay(t *testing.T) {
+	zero := t0.Add(-(2*24 + 5) * time.Hour)
+	log := Log{End: at(5000), Zero: zero, Events: []Event{{"a", 500, at(0)}, {"a", 600, at(100)}, {"a", 700, at(400)}, {"a", 800, at(540)}}}
+	back, _ := Learn([]Log{log}, time.Minute, true)
+	number := func(row []float64, name string) float64 {
+		for i, n := range convFeatures {
+			if n == name {
+				return row[i]
+			}
+		}
+		t.Fatalf("no number called %q", name)
+		return 0
+	}
+	for _, row := range back.Rows {
+		if number(row, "requests so far") != 4 || number(row, "seconds quiet") != 5 {
+			continue
+		}
+		for name, want := range map[string]float64{
+			"its last pause": 140, "its longest pause": 300, "its average pause": 180,
+			"tokens its last request added": 100,
+			"hour of the day":               5 + 545.0/3600, "day of the week": 2,
+		} {
+			if got := number(row, name); math.Abs(got-want) > 1e-9 {
+				t.Errorf("%s: the model is told %v, want %v", name, got, want)
+			}
+		}
+		return
+	}
+	t.Fatal("no example for five seconds after the fourth request")
+}
+
+// Too many examples are cut down by taking some from all along the log,
+// not the first ones: the first days of a trace are not like the last.
+func TestExamplesAreThinnedFromAllAlongTheLog(t *testing.T) {
+	var e Examples
+	for i := range 1000 {
+		e.Rows, e.Yes = append(e.Rows, []float64{float64(i)}), append(e.Yes, false)
+	}
+	got := thin(e, 100)
+	if n := len(got.Rows); n < 50 || n > 100 {
+		t.Fatalf("thinned 1000 examples to %d, want at most 100 and not far fewer", n)
+	}
+	if last := got.Rows[len(got.Rows)-1][0]; last < 900 {
+		t.Errorf("the last example kept is number %v of 1000, want one from the end of the log", last)
+	}
+}
+
 func TestANewConversationSoonIsAYes(t *testing.T) {
 	// "a" begins at 0 s and "b" at 300 s. Asked every 30 s whether a new
 	// conversation begins within a minute.
