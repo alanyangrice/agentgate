@@ -319,15 +319,21 @@ func TestASplitIsTrainedTunedAndMeasuredOnItsOwnRuns(t *testing.T) {
 }
 
 // The table is read off the test runs, at the position the tuning runs
-// chose. Here every way's cheapest tuned position is its first, tuning
-// costs are near $100 and test costs near $200.
+// chose. Here the tuning runs cost near $100 and rise along each dial, so
+// every way's first position is chosen: it is 1% slower than the rest,
+// which the slack allows. The test runs cost near $300, fall along each
+// dial and are faster, so a choice made from them would be another one.
 func TestTheReportReadsTheTestRunsAtThePositionTheTuningRunsChose(t *testing.T) {
 	ws := ways()
 	fold := func(name string) *result {
 		r := &result{split: &split{name: name, test: []run{{seed: 1}}, tune: []run{{seed: 1}}}, ways: ws}
 		for i := range ws {
-			r.tune = append(r.tune, people(100+float64(i), 10))
-			r.test = append(r.test, people(200+float64(i), 20))
+			seconds := 10.0
+			if i == 0 || ws[i].kind != ws[i-1].kind {
+				seconds = 10.1
+			}
+			r.tune = append(r.tune, people(100+float64(i), seconds))
+			r.test = append(r.test, people(300-float64(i), 9))
 		}
 		return r
 	}
@@ -350,9 +356,9 @@ func TestTheReportReadsTheTestRunsAtThePositionTheTuningRunsChose(t *testing.T) 
 	}
 	for _, k := range append([]kind{"today"}, kinds...) {
 		// Two folds, so the dollars shown are both folds' added up.
-		want := fmt.Sprintf("$%.2f", 2*(200+float64(first[k])))
-		if !strings.Contains(rows[string(k)], want) || !strings.Contains(rows[string(k)], "20.0 s") {
-			t.Errorf("the row for %s is %q, want the test runs' %s and 20.0 s", k, rows[string(k)], want)
+		want := fmt.Sprintf("$%.2f", 2*(300-float64(first[k])))
+		if !strings.Contains(rows[string(k)], want) || !strings.Contains(rows[string(k)], "9.0 s") {
+			t.Errorf("the row for %s is %q, want the test runs' %s and 9.0 s", k, rows[string(k)], want)
 		}
 	}
 }
