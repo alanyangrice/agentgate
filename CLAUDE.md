@@ -9,6 +9,7 @@ AgentGate is a Go gateway in front of GPU model servers. Read `README.md` for wh
 - `make load`: runs the real programs under a k6 load test, then checks nothing is left held.
 - `go test ./test/failure -v`: kills the real programs in mid-request and shows what clients see.
 - `make scale`: compares the scaling rules on simulated load. Run it after a change to `internal/autoscale`.
+- `make scale-learn`: trains a model to say which quiet agents still count and compares it with the ten-minute clock, on made-up loads and on recorded conversations (`docs/autoscaling-ml.md`). An experiment: the autoscaler does not use it. Three minutes. Run it after a change to `internal/autoscale/learn`.
 - `make scale-real`: plays the same load against the simulator and against the real gateway, autoscaler and fake servers, and fails where they differ. Takes six minutes. Run it after a change to the simulator, the autoscaler's loop, or how the gateway admits and routes.
 - `make soak`: kills the real autoscaler, the gateway and servers at random under load, and fails if a server is left running with nobody to stop it. Eight minutes, or `SOAK=1h make soak`. Run it after a change to the autoscaler's loop or to how it records the servers it started.
 - `make lint`: gofmt, `go vet`, golangci-lint.

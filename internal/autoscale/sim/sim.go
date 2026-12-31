@@ -36,6 +36,7 @@ package sim
 
 import (
 	"cmp"
+	"container/heap"
 	"fmt"
 	"math/rand"
 	"slices"
@@ -67,6 +68,19 @@ type Model struct {
 	Interval time.Duration
 	// ActiveFor is how long an agent may be quiet and still count.
 	ActiveFor time.Duration
+	// Counter, when set, replaces that clock: it makes the thing that is
+	// told of every prompt and says which conversations count. A run
+	// makes one for itself.
+	Counter func() Counter
+	// Foresight, when above zero, replaces both with the truth, which
+	// only a simulator has: an agent counts when it has a request under
+	// way or will send its next one within this long. No autoscaler can
+	// know that. It is here to show the most that any way of guessing
+	// it could gain. With Arrivals set, a conversation that has not
+	// started yet counts that long ahead too, as if new work could be
+	// seen coming.
+	Foresight time.Duration
+	Arrivals  bool
 	// Clouds are the places servers can be started in. With none there
 	// is one place, with Startup and PricePerHour above and as many
 	// servers as the autoscaler may run.
@@ -130,6 +144,13 @@ func (m Model) Config(setting autoscale.Setting) autoscale.Config {
 	return cfg
 }
 
+// Counter decides which conversations count as active. Saw is called with
+// every prompt as it arrives, and Agents is called at every look.
+type Counter interface {
+	Saw(id autoscale.ConversationID, size autoscale.Tokens, at time.Time)
+	Agents(now time.Time) []autoscale.Agent
+}
+
 // Agent is one agent's script. The sizes and pauses of its turns are drawn
 // from the ranges with its own seed, so a run can be repeated exactly.
 type Agent struct {
@@ -153,6 +174,10 @@ type Agent struct {
 	Add, Reply [2]autoscale.Tokens
 	Pause      [2]time.Duration
 	Seed       int64
+	// Recorded, when set, is played turn for turn, and nothing is drawn:
+	// Turns, First, Limit, Add, Reply, Pause and Seed are not read. It is
+	// how a conversation from a recorded trace is replayed.
+	Recorded []Turn
 }
 
 // Load is a set of agents and how long to watch them.
@@ -209,6 +234,10 @@ type Event struct {
 // epoch is the moment a run starts. Any fixed time would do.
 var epoch = time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
 
+// Start is the moment every run starts at, for whoever reads the times a
+// Counter was given.
+func Start() time.Time { return epoch }
+
 const step = time.Second
 
 type server struct {
@@ -232,11 +261,30 @@ type entry struct {
 
 type agent struct {
 	Agent
+	index   int // its place in the load, which settles who goes first in one second
 	rng     *rand.Rand
 	context autoscale.Tokens // size of the conversation so far
+	prompt  autoscale.Tokens // size of its latest prompt
 	next    time.Time        // when its next request is due
 	sent    int              // requests sent so far
 	waiting bool             // a request is in line or running
+}
+
+// due is the agents with a request still to send and none under way, the
+// one whose request is due soonest first. A trace has thousands of
+// conversations, nearly all of them between two requests at any moment, so
+// they are not all looked at every second.
+type due []*agent
+
+func (d due) Len() int           { return len(d) }
+func (d due) Less(i, j int) bool { return d[i].next.Before(d[j].next) }
+func (d due) Swap(i, j int)      { d[i], d[j] = d[j], d[i] }
+func (d *due) Push(a any)        { *d = append(*d, a.(*agent)) }
+func (d *due) Pop() any {
+	old := *d
+	a := old[len(old)-1]
+	*d = old[:len(old)-1]
+	return a
 }
 
 type request struct {
@@ -256,6 +304,8 @@ type world struct {
 	queue   []*request
 	running []*request
 	tracker autoscale.Tracker
+	counter Counter
+	due     due
 	startup map[core.CloudName][]time.Duration // measured starts, by cloud
 	closed  autoscale.Closures                 // the clouds that refused a start lately
 	service float64                            // seconds a request holds a slot, a running average
@@ -292,14 +342,24 @@ func Run(m Model, cfg autoscale.Config, rule autoscale.Rule, load Load) Result {
 			w.servers = append(w.servers, s)
 		}
 	}
+	if m.Counter != nil {
+		w.counter = m.Counter()
+	}
 	agents := make([]*agent, len(load.Agents))
 	for i, a := range load.Agents {
-		agents[i] = &agent{Agent: a, rng: rand.New(rand.NewSource(a.Seed)), next: epoch.Add(a.Start)}
+		if len(a.Recorded) > 0 {
+			a.Turns = len(a.Recorded)
+		}
+		agents[i] = &agent{Agent: a, index: i, rng: rand.New(rand.NewSource(a.Seed)), next: epoch.Add(a.Start)}
+		if a.Turns > 0 {
+			w.due = append(w.due, agents[i])
+		}
 	}
+	heap.Init(&w.due)
 
 	var mem autoscale.Memory
 	for end := epoch.Add(load.Length); w.now.Before(end); w.now = w.now.Add(step) {
-		w.arrive(agents)
+		w.arrive()
 		w.finishStarts()
 		w.finishReplies()
 		w.admit()
@@ -334,23 +394,33 @@ func Run(m Model, cfg autoscale.Config, rule autoscale.Rule, load Load) Result {
 	return w.res
 }
 
-// arrive sends the next request of every agent whose pause is over.
-func (w *world) arrive(agents []*agent) {
-	for _, a := range agents {
-		if a.waiting || a.sent == a.Turns || w.now.Before(a.next) {
+// arrive sends the next request of every agent whose pause is over. Agents
+// whose requests fall in the same second send in the order of the load.
+func (w *world) arrive() {
+	var now []*agent
+	for len(w.due) > 0 && !w.due[0].next.After(w.now) {
+		a := w.due[0]
+		if until, off := a.offUntil(w.now); off {
+			a.next = until
+			heap.Fix(&w.due, 0)
 			continue
 		}
-		off := false
-		for _, o := range a.Off {
-			off = off || (!w.now.Before(epoch.Add(o[0])) && w.now.Before(epoch.Add(o[1])))
-		}
-		if off {
-			continue
-		}
-		r := &request{agent: a, before: a.context, arrived: w.now, reply: between(a.rng, a.Reply)}
-		if a.context == 0 {
-			r.prompt = a.First
-		} else {
+		heap.Pop(&w.due)
+		now = append(now, a)
+	}
+	slices.SortFunc(now, func(a, b *agent) int { return cmp.Compare(a.index, b.index) })
+	for _, a := range now {
+		r := &request{agent: a, before: a.context, arrived: w.now}
+		switch {
+		case len(a.Recorded) > 0:
+			// A recorded prompt can be shorter than the conversation
+			// was: the person edited it, or the client cut it.
+			r.prompt, r.reply = a.Recorded[a.sent].Prompt, a.Recorded[a.sent].Reply
+			r.before = min(r.before, r.prompt)
+		case a.context == 0:
+			r.prompt, r.reply = a.First, between(a.rng, a.Reply)
+		default:
+			r.reply = between(a.rng, a.Reply)
 			r.prompt = a.context + between(a.rng, a.Add)
 			if a.Limit > 0 {
 				r.prompt = min(r.prompt, a.Limit)
@@ -358,9 +428,24 @@ func (w *world) arrive(agents []*agent) {
 		}
 		a.waiting = true
 		a.sent++
+		a.prompt = r.prompt
 		w.queue = append(w.queue, r)
 		w.tracker.Saw(autoscale.ConversationID(a.Name), r.prompt, w.now)
+		if w.counter != nil {
+			w.counter.Saw(autoscale.ConversationID(a.Name), r.prompt, w.now)
+		}
 	}
+}
+
+// offUntil reports whether the agent sends nothing new at that moment, and
+// if so when that stretch ends.
+func (a *agent) offUntil(at time.Time) (time.Time, bool) {
+	for _, o := range a.Off {
+		if !at.Before(epoch.Add(o[0])) && at.Before(epoch.Add(o[1])) {
+			return epoch.Add(o[1]), true
+		}
+	}
+	return time.Time{}, false
 }
 
 func between[T ~int | ~int64](rng *rand.Rand, r [2]T) T {
@@ -401,7 +486,14 @@ func (w *world) finishReplies() {
 			a.context = min(a.context, a.Limit)
 		}
 		a.waiting = false
-		a.next = r.done.Add(between(a.rng, a.Pause))
+		if len(a.Recorded) > 0 {
+			a.next = r.done.Add(a.Recorded[a.sent-1].Pause)
+		} else {
+			a.next = r.done.Add(between(a.rng, a.Pause))
+		}
+		if a.sent < a.Turns {
+			heap.Push(&w.due, a)
+		}
 
 		hold := r.done.Sub(r.started).Seconds()
 		if w.service == 0 {
@@ -537,7 +629,7 @@ func (w *world) observe() autoscale.Observation {
 	obs := autoscale.Observation{
 		At:      w.now,
 		Waiting: len(w.queue),
-		Agents:  w.tracker.Agents(w.now, w.m.ActiveFor),
+		Agents:  w.agents(),
 		Service: time.Duration(w.service * float64(time.Second)),
 	}
 	for _, r := range w.queue {
@@ -574,6 +666,58 @@ func (w *world) observe() autoscale.Observation {
 		}
 	}
 	return obs
+}
+
+// agents is the conversations that count as active at this look.
+func (w *world) agents() []autoscale.Agent {
+	switch {
+	case w.m.Foresight > 0:
+		return w.foreseen()
+	case w.counter != nil:
+		return w.counter.Agents(w.now)
+	}
+	return w.tracker.Agents(w.now, w.m.ActiveFor)
+}
+
+// foreseen is the conversations with a request under way, and those whose
+// next request is truly coming within Model.Foresight.
+func (w *world) foreseen() []autoscale.Agent {
+	// How fast each has grown is still measured the ordinary way. A
+	// conversation quiet for over an hour is taken not to be growing.
+	growth := map[autoscale.ConversationID]float64{}
+	for _, a := range w.tracker.Agents(w.now, time.Hour) {
+		growth[a.ID] = a.Growth
+	}
+	var out []autoscale.Agent
+	count := func(a *agent, size autoscale.Tokens) {
+		id := autoscale.ConversationID(a.Name)
+		out = append(out, autoscale.Agent{ID: id, Context: size, Growth: growth[id]})
+	}
+	for _, r := range w.queue {
+		count(r.agent, r.prompt)
+	}
+	for _, r := range w.running {
+		count(r.agent, r.prompt)
+	}
+	for _, a := range w.due {
+		// A request that falls due in a stretch in which the agent
+		// sends nothing has already been moved to the end of the
+		// stretch (arrive). One still to fall due there has not, so
+		// such an agent counts for up to one pause too long.
+		if a.next.Sub(w.now) > w.m.Foresight {
+			continue
+		}
+		switch {
+		case a.sent > 0:
+			count(a, a.prompt)
+		case w.m.Arrivals && len(a.Recorded) > 0:
+			count(a, a.Recorded[0].Prompt)
+		case w.m.Arrivals:
+			count(a, a.First)
+		}
+	}
+	slices.SortFunc(out, func(a, b autoscale.Agent) int { return cmp.Compare(a.ID, b.ID) })
+	return out
 }
 
 // full reports whether the server's cloud has no machine to give now.

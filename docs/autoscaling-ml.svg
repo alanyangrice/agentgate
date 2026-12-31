@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 566" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">
+<rect width="860" height="566" fill="#ffffff"/>
+<text x="64.0" y="30.0" text-anchor="start" fill="#191919" font-size="17">Counting quiet conversations by a clock, by a trained model, and by the truth</text>
+<text x="64.0" y="52.0" text-anchor="start" fill="#666666" font-size="13">Simulated servers, real conversations: 30 days of BurstGPT that the model was not trained on. Lower and further left is better.</text>
+<line x1="64.0" y1="440.0" x2="836.0" y2="440.0" stroke="#e6e6e6"/>
+<text x="56.0" y="444.0" text-anchor="end" fill="#666666" font-size="12">0 s</text>
+<line x1="64.0" y1="368.8" x2="836.0" y2="368.8" stroke="#e6e6e6"/>
+<text x="56.0" y="372.8" text-anchor="end" fill="#666666" font-size="12">5 s</text>
+<line x1="64.0" y1="297.6" x2="836.0" y2="297.6" stroke="#e6e6e6"/>
+<text x="56.0" y="301.6" text-anchor="end" fill="#666666" font-size="12">10 s</text>
+<line x1="64.0" y1="226.4" x2="836.0" y2="226.4" stroke="#e6e6e6"/>
+<text x="56.0" y="230.4" text-anchor="end" fill="#666666" font-size="12">15 s</text>
+<line x1="64.0" y1="155.2" x2="836.0" y2="155.2" stroke="#e6e6e6"/>
+<text x="56.0" y="159.2" text-anchor="end" fill="#666666" font-size="12">20 s</text>
+<line x1="64.0" y1="84.0" x2="836.0" y2="84.0" stroke="#e6e6e6"/>
+<text x="56.0" y="88.0" text-anchor="end" fill="#666666" font-size="12">25 s</text>
+<line x1="64.0" y1="440.0" x2="64.0" y2="445.0" stroke="#666666"/>
+<text x="64.0" y="460.0" text-anchor="middle" fill="#666666" font-size="12">$1200</text>
+<line x1="149.8" y1="440.0" x2="149.8" y2="445.0" stroke="#666666"/>
+<text x="149.8" y="460.0" text-anchor="middle" fill="#666666" font-size="12">$1300</text>
+<line x1="235.6" y1="440.0" x2="235.6" y2="445.0" stroke="#666666"/>
+<text x="235.6" y="460.0" text-anchor="middle" fill="#666666" font-size="12">$1400</text>
+<line x1="321.3" y1="440.0" x2="321.3" y2="445.0" stroke="#666666"/>
+<text x="321.3" y="460.0" text-anchor="middle" fill="#666666" font-size="12">$1500</text>
+<line x1="407.1" y1="440.0" x2="407.1" y2="445.0" stroke="#666666"/>
+<text x="407.1" y="460.0" text-anchor="middle" fill="#666666" font-size="12">$1600</text>
+<line x1="492.9" y1="440.0" x2="492.9" y2="445.0" stroke="#666666"/>
+<text x="492.9" y="460.0" text-anchor="middle" fill="#666666" font-size="12">$1700</text>
+<line x1="578.7" y1="440.0" x2="578.7" y2="445.0" stroke="#666666"/>
+<text x="578.7" y="460.0" text-anchor="middle" fill="#666666" font-size="12">$1800</text>
+<line x1="664.4" y1="440.0" x2="664.4" y2="445.0" stroke="#666666"/>
+<text x="664.4" y="460.0" text-anchor="middle" fill="#666666" font-size="12">$1900</text>
+<line x1="750.2" y1="440.0" x2="750.2" y2="445.0" stroke="#666666"/>
+<text x="750.2" y="460.0" text-anchor="middle" fill="#666666" font-size="12">$2000</text>
+<line x1="836.0" y1="440.0" x2="836.0" y2="445.0" stroke="#666666"/>
+<text x="836.0" y="460.0" text-anchor="middle" fill="#666666" font-size="12">$2100</text>
+<text x="450.0" y="482.0" text-anchor="middle" fill="#666666" font-size="13">Cost of the servers over the 30 days</text>
+<text x="16.0" y="72.0" text-anchor="start" fill="#666666" font-size="13">A person's wait for the first token (mean)</text>
+<polyline class="way" points="100.5,218.4 123.9,346.4 146.5,437.1 223.4,439.6 309.3,439.7 391.3,439.7 437.0,439.8 495.1,439.8 577.2,439.8" fill="none" stroke="#b0b0b0" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="100.5" cy="218.4" r="4" fill="#b0b0b0" stroke="#ffffff" stroke-width="1.5"><title>the truth, new conversations too, 1m0s: $1243, 15.6 s</title></circle>
+<circle cx="123.9" cy="346.4" r="4" fill="#b0b0b0" stroke="#ffffff" stroke-width="1.5"><title>the truth, new conversations too, 2m0s: $1270, 6.6 s</title></circle>
+<circle cx="146.5" cy="437.1" r="4" fill="#b0b0b0" stroke="#ffffff" stroke-width="1.5"><title>the truth, new conversations too, 3m0s: $1296, 0.2 s</title></circle>
+<circle cx="223.4" cy="439.6" r="4" fill="#b0b0b0" stroke="#ffffff" stroke-width="1.5"><title>the truth, new conversations too, 5m0s: $1386, 0.0 s</title></circle>
+<circle cx="309.3" cy="439.7" r="4" fill="#b0b0b0" stroke="#ffffff" stroke-width="1.5"><title>the truth, new conversations too, 8m0s: $1486, 0.0 s</title></circle>
+<circle cx="391.3" cy="439.7" r="4" fill="#b0b0b0" stroke="#ffffff" stroke-width="1.5"><title>the truth, new conversations too, 12m0s: $1582, 0.0 s</title></circle>
+<circle cx="437.0" cy="439.8" r="4" fill="#b0b0b0" stroke="#ffffff" stroke-width="1.5"><title>the truth, new conversations too, 15m0s: $1635, 0.0 s</title></circle>
+<circle cx="495.1" cy="439.8" r="4" fill="#b0b0b0" stroke="#ffffff" stroke-width="1.5"><title>the truth, new conversations too, 20m0s: $1703, 0.0 s</title></circle>
+<circle cx="577.2" cy="439.8" r="4" fill="#b0b0b0" stroke="#ffffff" stroke-width="1.5"><title>the truth, new conversations too, 30m0s: $1798, 0.0 s</title></circle>
+<line x1="506.0" y1="88.0" x2="530.0" y2="88.0" stroke="#b0b0b0" stroke-width="2"/>
+<text x="538.0" y="92.0" text-anchor="start" fill="#191919" font-size="13">the truth, new conversations too</text>
+<polyline class="way" points="80.3,121.2 89.8,196.3 100.9,248.9 136.3,271.5 178.0,293.9 217.3,309.8 240.2,320.9 270.9,333.3 319.1,347.3" fill="none" stroke="#00b894" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="80.3" cy="121.2" r="4" fill="#00b894" stroke="#ffffff" stroke-width="1.5"><title>the truth about who comes back, 1m0s: $1219, 22.4 s</title></circle>
+<circle cx="89.8" cy="196.3" r="4" fill="#00b894" stroke="#ffffff" stroke-width="1.5"><title>the truth about who comes back, 2m0s: $1230, 17.1 s</title></circle>
+<circle cx="100.9" cy="248.9" r="4" fill="#00b894" stroke="#ffffff" stroke-width="1.5"><title>the truth about who comes back, 3m0s: $1243, 13.4 s</title></circle>
+<circle cx="136.3" cy="271.5" r="4" fill="#00b894" stroke="#ffffff" stroke-width="1.5"><title>the truth about who comes back, 5m0s: $1284, 11.8 s</title></circle>
+<circle cx="178.0" cy="293.9" r="4" fill="#00b894" stroke="#ffffff" stroke-width="1.5"><title>the truth about who comes back, 8m0s: $1333, 10.3 s</title></circle>
+<circle cx="217.3" cy="309.8" r="4" fill="#00b894" stroke="#ffffff" stroke-width="1.5"><title>the truth about who comes back, 12m0s: $1379, 9.1 s</title></circle>
+<circle cx="240.2" cy="320.9" r="4" fill="#00b894" stroke="#ffffff" stroke-width="1.5"><title>the truth about who comes back, 15m0s: $1405, 8.4 s</title></circle>
+<circle cx="270.9" cy="333.3" r="4" fill="#00b894" stroke="#ffffff" stroke-width="1.5"><title>the truth about who comes back, 20m0s: $1441, 7.5 s</title></circle>
+<circle cx="319.1" cy="347.3" r="4" fill="#00b894" stroke="#ffffff" stroke-width="1.5"><title>the truth about who comes back, 30m0s: $1497, 6.5 s</title></circle>
+<line x1="506.0" y1="108.0" x2="530.0" y2="108.0" stroke="#00b894" stroke-width="2"/>
+<text x="538.0" y="112.0" text-anchor="start" fill="#191919" font-size="13">the truth about who comes back</text>
+<polyline class="way" points="110.7,88.0 144.0,140.6 173.0,179.9 244.5,243.7 300.3,287.9 364.9,325.1 444.2,365.1 499.4,384.5 579.7,402.1" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="110.7" cy="88.0" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"><title>the clock, 1m0s: $1254, 24.7 s</title></circle>
+<circle cx="144.0" cy="140.6" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"><title>the clock, 2m0s: $1293, 21.0 s</title></circle>
+<circle cx="173.0" cy="179.9" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"><title>the clock, 3m0s: $1327, 18.3 s</title></circle>
+<circle cx="244.5" cy="243.7" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"><title>the clock, 5m0s: $1410, 13.8 s</title></circle>
+<circle cx="300.3" cy="287.9" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"><title>the clock, 7m0s: $1475, 10.7 s</title></circle>
+<circle cx="364.9" cy="325.1" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"><title>the clock, 10m0s: $1551, 8.1 s</title></circle>
+<circle cx="444.2" cy="365.1" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"><title>the clock, 15m0s: $1643, 5.3 s</title></circle>
+<circle cx="499.4" cy="384.5" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"><title>the clock, 20m0s: $1708, 3.9 s</title></circle>
+<circle cx="579.7" cy="402.1" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"><title>the clock, 30m0s: $1801, 2.7 s</title></circle>
+<line x1="506.0" y1="128.0" x2="530.0" y2="128.0" stroke="#257de0" stroke-width="2"/>
+<text x="538.0" y="132.0" text-anchor="start" fill="#191919" font-size="13">the clock</text>
+<polyline class="way" points="793.6,432.8 673.6,426.3 641.0,421.7 592.2,415.6 552.5,410.5 478.0,389.2 400.4,361.0 321.2,316.3 243.9,274.3 191.8,228.0 153.9,183.9" fill="none" stroke="#f47230" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="793.6" cy="432.8" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"><title>the model, bar 0.03: $2051, 0.5 s</title></circle>
+<circle cx="673.6" cy="426.3" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"><title>the model, bar 0.06: $1911, 1.0 s</title></circle>
+<circle cx="641.0" cy="421.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"><title>the model, bar 0.1: $1873, 1.3 s</title></circle>
+<circle cx="592.2" cy="415.6" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"><title>the model, bar 0.15: $1816, 1.7 s</title></circle>
+<circle cx="552.5" cy="410.5" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"><title>the model, bar 0.2: $1770, 2.1 s</title></circle>
+<circle cx="478.0" cy="389.2" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"><title>the model, bar 0.3: $1683, 3.6 s</title></circle>
+<circle cx="400.4" cy="361.0" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"><title>the model, bar 0.4: $1592, 5.5 s</title></circle>
+<circle cx="321.2" cy="316.3" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"><title>the model, bar 0.5: $1500, 8.7 s</title></circle>
+<circle cx="243.9" cy="274.3" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"><title>the model, bar 0.6: $1410, 11.6 s</title></circle>
+<circle cx="191.8" cy="228.0" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"><title>the model, bar 0.7: $1349, 14.9 s</title></circle>
+<circle cx="153.9" cy="183.9" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"><title>the model, bar 0.8: $1305, 18.0 s</title></circle>
+<line x1="506.0" y1="148.0" x2="530.0" y2="148.0" stroke="#f47230" stroke-width="2"/>
+<text x="538.0" y="152.0" text-anchor="start" fill="#191919" font-size="13">the model</text>
+<circle class="today" cx="364.9" cy="325.1" r="8.5" fill="none" stroke="#191919" stroke-width="1.5"/>
+<text x="378.9" y="315.1" text-anchor="start" fill="#191919" font-size="13">today, a clock of ten minutes: $1551, 8.1 s</text>
+<text x="64.0" y="518.0" text-anchor="start" fill="#666666" font-size="12">Each line is one way at every position of its dial. The clock runs from 1 to 30 minutes, the model from a bar of 0.8 down to 0.03.</text>
+<text x="64.0" y="536.0" text-anchor="start" fill="#666666" font-size="12">The two lines of the truth can only be drawn in a simulator. They show how much there is to gain, not something to build.</text>
+<text x="64.0" y="554.0" text-anchor="start" fill="#666666" font-size="12">The servers are simulated with unmeasured GPU speeds: the picture ranks the ways, it does not predict a bill.</text>
+</svg>

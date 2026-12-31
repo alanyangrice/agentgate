@@ -22,8 +22,11 @@ type Turn struct {
 // and the two runs compared request for request.
 //
 // It draws from the seed in the order Run does. A test holds the two
-// together.
+// together. An agent with recorded turns sends exactly those.
 func Script(a Agent) []Turn {
+	if len(a.Recorded) > 0 {
+		return a.Recorded
+	}
 	rng := rand.New(rand.NewSource(a.Seed))
 	turns := make([]Turn, 0, a.Turns)
 	var context autoscale.Tokens

@@ -113,6 +113,12 @@ type Server struct {
 
 // Agent is one active conversation.
 type Agent struct {
+	// ID names the conversation, and Last is when its latest prompt
+	// arrived. No rule reads them. They are for whoever decides which
+	// quiet conversations still count (Tracker.Agents does it by time
+	// alone).
+	ID   ConversationID
+	Last time.Time
 	// Context is the size of its last prompt.
 	Context Tokens
 	// Growth is how many tokens a second the conversation has been

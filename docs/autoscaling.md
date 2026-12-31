@@ -106,6 +106,8 @@ The numbers that were swept, each for every rule:
 | How long the what-if rule assumes an overload lasts | 1, 5, 10, 30 min | At balanced: 37.8, 32.6, 25.4, 24.2 s a request. At fastest it changes nothing | 10 min. It is a made-up constant, and at the middle of the dial the rule leans on it |
 | The forecast without growth | growth counted, growth ignored | $92.92 and 19.8 s with it, $91.34 and 20.0 s without. Forecasting how conversations grow adds about 1% on these loads. Nearly all of the forecast's result comes from adding up the conversations as they are | Kept, because it is cheap. No load here shows that it is needed |
 
+The first row is one number for every agent. `docs/autoscaling-ml.md` is an experiment that puts a trained model in its place, to guess which quiet agents are coming back. It was 2% cheaper on real conversations and worse on a load it had not seen, so the ten minutes stay.
+
 To repeat any of it: `go run ./cmd/scalesim -setting fastest`, `-quiet 10m`, `-active 5m`, `-startup 5m`, `-cache 4000000`, `-load 6 -events` for each server's changes on one load, `-seeds 20` for more seeds.
 
 ## The program that carries it out
